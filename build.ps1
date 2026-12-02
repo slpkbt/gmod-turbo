@@ -65,6 +65,7 @@ Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "READ
 Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
 New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
 Copy-Item (Join-Path $Root "assets\benchmark.svg")     (Join-Path $DistDir "assets\benchmark.svg") -Force
+Copy-Item (Join-Path $Root "assets\architecture.svg")  (Join-Path $DistDir "assets\architecture.svg") -Force
 
 Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $BinDir "d3d9_proxy.lib") -ErrorAction SilentlyContinue

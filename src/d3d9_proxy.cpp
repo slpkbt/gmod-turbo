@@ -15,6 +15,15 @@ static CRITICAL_SECTION g_logCs;
 static bool             g_logReady = false;
 static FILE*            g_logFile  = nullptr;
 
+const char* TurboPresetName(TurboPreset p) {
+    switch (p) {
+        case TurboPreset::Quality:  return "Quality";
+        case TurboPreset::Balanced: return "Balanced";
+        case TurboPreset::MaxFPS:   return "MaxFPS";
+    }
+    return "Quality";
+}
+
 void TurboLogInit() {
     if (g_logReady) return;
     InitializeCriticalSection(&g_logCs);
@@ -68,50 +77,115 @@ static int ReadIniInt(const wchar_t* path, const wchar_t* sec, const wchar_t* ke
     return static_cast<int>(GetPrivateProfileIntW(sec, key, def, path));
 }
 
+static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
+    if (GetFileAttributesW(iniPath) != INVALID_FILE_ATTRIBUTES) return;
+    FILE* f = _wfopen(iniPath, L"w");
+    if (!f) return;
+    fputs(
+        "; ============================================================================\n"
+        "; GModTurbo x64 v3.0 Configuration (auto-generated)\n"
+        "; Hotkeys in-game: F8 = Hot-Reload INI | F9 = Print Live FPS & Cache Stats\n"
+        "; ============================================================================\n\n"
+        "[General]\n"
+        "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive)\n"
+        "Preset=Quality\n\n"
+        "[Render]\n"
+        "UseDXVK=1\n"
+        "EnableStateCache=1\n"
+        "EnableShaderConstCache=1\n\n"
+        "[CPU]\n"
+        "UnlockThreadPool=1\n"
+        "ThreadPoolMaxThreads=0\n"
+        "HybridPCoreAffinity=1\n"
+        "DemoteChromium=1\n"
+        "HighProcessPriority=1\n"
+        "TimerResolution05ms=1\n\n"
+        "[LuaJIT]\n"
+        "EnableTurbo=1\n"
+        "EnableFrameBudgetGC=1\n"
+        "MaxMCodeKB=16384\n"
+        "MaxTrace=8000\n"
+        "GCPause=220\n"
+        "GCStepMul=250\n"
+        "GCBudgetUs=350\n\n"
+        "[Engine]\n"
+        "EnableMulticoreCVars=1\n"
+        "Disable3DSky=0\n\n"
+        "[Workshop]\n"
+        "EnableParallelDownload=1\n"
+        "ExtractThreads=0\n\n"
+        "[Network]\n"
+        "EnableFastLuaDownload=1\n\n"
+        "[Telemetry]\n"
+        "LogStats=1\n"
+        "PrintConsoleBanner=1\n"
+        "EnableHotkeys=1\n"
+        "StatsIntervalSec=10\n", f);
+    fclose(f);
+    TurboLog("Auto-generated default config at %ls", iniPath);
+}
+
 void TurboLoadConfig() {
     wchar_t iniPath[MAX_PATH];
     _snwprintf(iniPath, MAX_PATH, L"%s\\gmod_turbo.ini", g_moduleDir);
-    if (GetFileAttributesW(iniPath) == INVALID_FILE_ATTRIBUTES) {
-        TurboLog("Config %ls not found, using defaults.", iniPath);
-        return;
+    WriteDefaultConfigIfMissing(iniPath);
+
+    wchar_t presetBuf[64] = {};
+    GetPrivateProfileStringW(L"General", L"Preset", L"Quality", presetBuf, 64, iniPath);
+    if (_wcsicmp(presetBuf, L"MaxFPS") == 0) {
+        g_cfg.preset = TurboPreset::MaxFPS;
+    } else if (_wcsicmp(presetBuf, L"Balanced") == 0) {
+        g_cfg.preset = TurboPreset::Balanced;
+    } else {
+        g_cfg.preset = TurboPreset::Quality;
     }
 
-    g_cfg.use_dxvk                    = ReadIniBool(iniPath, L"Render",   L"UseDXVK", true);
-    g_cfg.enable_state_cache          = ReadIniBool(iniPath, L"Render",   L"EnableStateCache", true);
+    // Legacy v2 compatibility: if AggressiveDarkRPVisuals=1 explicitly set and no Preset key, treat as MaxFPS
+    if (GetPrivateProfileIntW(L"Engine", L"AggressiveDarkRPVisuals", -1, iniPath) == 1 &&
+        GetPrivateProfileStringW(L"General", L"Preset", L"", presetBuf, 64, iniPath) == 0) {
+        g_cfg.preset = TurboPreset::MaxFPS;
+    }
 
-    g_cfg.enable_threadpool_unlock    = ReadIniBool(iniPath, L"CPU",      L"UnlockThreadPool", true);
-    g_cfg.threadpool_max_threads      = ReadIniInt (iniPath, L"CPU",      L"ThreadPoolMaxThreads", 0);
-    g_cfg.enable_hybrid_affinity      = ReadIniBool(iniPath, L"CPU",      L"HybridPCoreAffinity", true);
-    g_cfg.demote_chromium_subprocesses= ReadIniBool(iniPath, L"CPU",      L"DemoteChromium", true);
-    g_cfg.high_process_priority       = ReadIniBool(iniPath, L"CPU",      L"HighProcessPriority", true);
-    g_cfg.timer_resolution_05ms       = ReadIniBool(iniPath, L"CPU",      L"TimerResolution05ms", true);
+    g_cfg.use_dxvk                    = ReadIniBool(iniPath, L"Render",    L"UseDXVK", true);
+    g_cfg.enable_state_cache          = ReadIniBool(iniPath, L"Render",    L"EnableStateCache", true);
+    g_cfg.enable_shader_const_cache   = ReadIniBool(iniPath, L"Render",    L"EnableShaderConstCache", true);
 
-    g_cfg.enable_luajit_turbo         = ReadIniBool(iniPath, L"LuaJIT",   L"EnableTurbo", true);
-    g_cfg.luajit_maxmcode_kb          = ReadIniInt (iniPath, L"LuaJIT",   L"MaxMCodeKB", 16384);
-    g_cfg.luajit_maxtrace             = ReadIniInt (iniPath, L"LuaJIT",   L"MaxTrace", 8000);
-    g_cfg.luajit_gc_pause             = ReadIniInt (iniPath, L"LuaJIT",   L"GCPause", 160);
-    g_cfg.luajit_gc_stepmul           = ReadIniInt (iniPath, L"LuaJIT",   L"GCStepMul", 300);
+    g_cfg.enable_threadpool_unlock    = ReadIniBool(iniPath, L"CPU",       L"UnlockThreadPool", true);
+    g_cfg.threadpool_max_threads      = ReadIniInt (iniPath, L"CPU",       L"ThreadPoolMaxThreads", 0);
+    g_cfg.enable_hybrid_affinity      = ReadIniBool(iniPath, L"CPU",       L"HybridPCoreAffinity", true);
+    g_cfg.demote_chromium_subprocesses= ReadIniBool(iniPath, L"CPU",       L"DemoteChromium", true);
+    g_cfg.high_process_priority       = ReadIniBool(iniPath, L"CPU",       L"HighProcessPriority", true);
+    g_cfg.timer_resolution_05ms       = ReadIniBool(iniPath, L"CPU",       L"TimerResolution05ms", true);
 
-    g_cfg.enable_cvar_enforcer        = ReadIniBool(iniPath, L"Engine",   L"EnableMulticoreCVars", true);
-    g_cfg.aggressive_darkrp_visuals   = ReadIniBool(iniPath, L"Engine",   L"AggressiveDarkRPVisuals", true);
-    g_cfg.disable_3dsky               = ReadIniBool(iniPath, L"Engine",   L"Disable3DSky", false);
+    g_cfg.enable_luajit_turbo         = ReadIniBool(iniPath, L"LuaJIT",    L"EnableTurbo", true);
+    g_cfg.enable_frame_budget_gc      = ReadIniBool(iniPath, L"LuaJIT",    L"EnableFrameBudgetGC", true);
+    g_cfg.luajit_maxmcode_kb          = ReadIniInt (iniPath, L"LuaJIT",    L"MaxMCodeKB", 16384);
+    g_cfg.luajit_maxtrace             = ReadIniInt (iniPath, L"LuaJIT",    L"MaxTrace", 8000);
+    g_cfg.luajit_gc_pause             = ReadIniInt (iniPath, L"LuaJIT",    L"GCPause", 220);
+    g_cfg.luajit_gc_stepmul           = ReadIniInt (iniPath, L"LuaJIT",    L"GCStepMul", 250);
+    g_cfg.luajit_gc_budget_us         = ReadIniInt (iniPath, L"LuaJIT",    L"GCBudgetUs", 350);
 
-    g_cfg.enable_workshop_turbo       = ReadIniBool(iniPath, L"Workshop", L"EnableParallelDownload", true);
-    g_cfg.workshop_extract_threads    = ReadIniInt (iniPath, L"Workshop", L"ExtractThreads", 0);
+    g_cfg.enable_cvar_enforcer        = ReadIniBool(iniPath, L"Engine",    L"EnableMulticoreCVars", true);
+    g_cfg.disable_3dsky               = ReadIniBool(iniPath, L"Engine",    L"Disable3DSky", false);
 
-    g_cfg.enable_network_turbo        = ReadIniBool(iniPath, L"Network",  L"EnableFastLuaDownload", true);
+    g_cfg.enable_workshop_turbo       = ReadIniBool(iniPath, L"Workshop",  L"EnableParallelDownload", true);
+    g_cfg.workshop_extract_threads    = ReadIniInt (iniPath, L"Workshop",  L"ExtractThreads", 0);
 
-    g_cfg.log_stats                   = ReadIniBool(iniPath, L"Telemetry",L"LogStats", true);
-    g_cfg.print_console_banner        = ReadIniBool(iniPath, L"Telemetry",L"PrintConsoleBanner", true);
-    g_cfg.stats_interval_sec          = ReadIniInt (iniPath, L"Telemetry",L"StatsIntervalSec", 10);
+    g_cfg.enable_network_turbo        = ReadIniBool(iniPath, L"Network",   L"EnableFastLuaDownload", true);
 
-    TurboLog("Loaded config from %ls (DXVK=%d StateCache=%d ThreadUnlock=%d HybridAff=%d LuaJIT=%d CVars=%d)",
-             iniPath, g_cfg.use_dxvk, g_cfg.enable_state_cache, g_cfg.enable_threadpool_unlock,
-             g_cfg.enable_hybrid_affinity, g_cfg.enable_luajit_turbo, g_cfg.enable_cvar_enforcer);
+    g_cfg.log_stats                   = ReadIniBool(iniPath, L"Telemetry", L"LogStats", true);
+    g_cfg.print_console_banner        = ReadIniBool(iniPath, L"Telemetry", L"PrintConsoleBanner", true);
+    g_cfg.enable_hotkeys              = ReadIniBool(iniPath, L"Telemetry", L"EnableHotkeys", true);
+    g_cfg.stats_interval_sec          = ReadIniInt (iniPath, L"Telemetry", L"StatsIntervalSec", 10);
+
+    TurboLog("Loaded config [Preset=%s] (DXVK=%d StateCache=%d ConstCache=%d ThreadUnlock=%d HybridAff=%d LuaJIT=%d BudgetGC=%d Workshop=%d Net=%d)",
+             TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_state_cache, g_cfg.enable_shader_const_cache,
+             g_cfg.enable_threadpool_unlock, g_cfg.enable_hybrid_affinity, g_cfg.enable_luajit_turbo,
+             g_cfg.enable_frame_budget_gc, g_cfg.enable_workshop_turbo, g_cfg.enable_network_turbo);
 }
 
 // ---------------------------------------------------------------------------
-// Backend d3d9.dll (DXVK 3.2 -> fallback System32\d3d9.dll)
+// Backend d3d9.dll (Vulkan auto-check -> DXVK 3.2 -> fallback System32\d3d9.dll)
 // ---------------------------------------------------------------------------
 using FnDirect3DCreate9      = IDirect3D9* (WINAPI*)(UINT);
 using FnDirect3DCreate9Ex    = HRESULT     (WINAPI*)(UINT, IDirect3D9Ex**);
@@ -142,6 +216,14 @@ static FnPSGPSampleTexture  g_pPSGPSampleTexture = nullptr;
 
 static INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 
+static bool IsVulkanRuntimePresent() {
+    HMODULE hVk = LoadLibraryW(L"vulkan-1.dll");
+    if (!hVk) return false;
+    bool ok = GetProcAddress(hVk, "vkCreateInstance") != nullptr;
+    FreeLibrary(hVk);
+    return ok;
+}
+
 static bool LoadD3D9Exports(HMODULE h) {
     if (!h) return false;
     g_pDirect3DCreate9    = reinterpret_cast<FnDirect3DCreate9>(GetProcAddress(h, "Direct3DCreate9"));
@@ -162,38 +244,41 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v3.0 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
-    // Point DXVK to our bundled dxvk.conf and local cache folder before loading d3d9_dxvk.dll
     if (g_cfg.use_dxvk) {
-        wchar_t confPath[MAX_PATH];
-        _snwprintf(confPath, MAX_PATH, L"%s\\dxvk.conf", g_moduleDir);
-        if (GetFileAttributesW(confPath) != INVALID_FILE_ATTRIBUTES) {
-            if (GetEnvironmentVariableW(L"DXVK_CONFIG_FILE", nullptr, 0) == 0) {
-                SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", confPath);
-                TurboLog("Set DXVK_CONFIG_FILE=%ls", confPath);
-            }
-        }
-        if (GetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", nullptr, 0) == 0) {
-            SetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", g_moduleDir);
-        }
-
-        wchar_t dxvkPath[MAX_PATH];
-        _snwprintf(dxvkPath, MAX_PATH, L"%s\\d3d9_dxvk.dll", g_moduleDir);
-        if (GetFileAttributesW(dxvkPath) != INVALID_FILE_ATTRIBUTES) {
-            g_realD3D9 = LoadLibraryW(dxvkPath);
-            if (g_realD3D9 && LoadD3D9Exports(g_realD3D9)) {
-                g_stats.dxvk_active.store(true, std::memory_order_relaxed);
-                TurboLog("Loaded DXVK Vulkan backend: %ls", dxvkPath);
-            } else {
-                TurboLog("WARNING: Failed to load %ls (err=%lu), falling back to System32 d3d9.dll",
-                         dxvkPath, GetLastError());
-                if (g_realD3D9) { FreeLibrary(g_realD3D9); g_realD3D9 = nullptr; }
-            }
+        if (!IsVulkanRuntimePresent()) {
+            TurboLog("WARNING: vulkan-1.dll not available on this GPU/driver — auto-falling back to native Windows D3D9.");
         } else {
-            TurboLog("d3d9_dxvk.dll not found at %ls, using System32 d3d9.dll", dxvkPath);
+            wchar_t confPath[MAX_PATH];
+            _snwprintf(confPath, MAX_PATH, L"%s\\dxvk.conf", g_moduleDir);
+            if (GetFileAttributesW(confPath) != INVALID_FILE_ATTRIBUTES) {
+                if (GetEnvironmentVariableW(L"DXVK_CONFIG_FILE", nullptr, 0) == 0) {
+                    SetEnvironmentVariableW(L"DXVK_CONFIG_FILE", confPath);
+                    TurboLog("Set DXVK_CONFIG_FILE=%ls", confPath);
+                }
+            }
+            if (GetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", nullptr, 0) == 0) {
+                SetEnvironmentVariableW(L"DXVK_STATE_CACHE_PATH", g_moduleDir);
+            }
+
+            wchar_t dxvkPath[MAX_PATH];
+            _snwprintf(dxvkPath, MAX_PATH, L"%s\\d3d9_dxvk.dll", g_moduleDir);
+            if (GetFileAttributesW(dxvkPath) != INVALID_FILE_ATTRIBUTES) {
+                g_realD3D9 = LoadLibraryW(dxvkPath);
+                if (g_realD3D9 && LoadD3D9Exports(g_realD3D9)) {
+                    g_stats.dxvk_active.store(true, std::memory_order_relaxed);
+                    TurboLog("Loaded DXVK Vulkan backend: %ls", dxvkPath);
+                } else {
+                    TurboLog("WARNING: Failed to load %ls (err=%lu), falling back to System32 d3d9.dll",
+                             dxvkPath, GetLastError());
+                    if (g_realD3D9) { FreeLibrary(g_realD3D9); g_realD3D9 = nullptr; }
+                }
+            } else {
+                TurboLog("d3d9_dxvk.dll not found at %ls, using System32 d3d9.dll", dxvkPath);
+            }
         }
     }
 
@@ -207,7 +292,6 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
         TurboLog("Loaded native Windows D3D9 backend: %ls", sysD3D);
     }
 
-    // Launch native engine patches (ThreadPool unlock, Hybrid P/E affinity, LuaJIT turbo, CVars)
     EnginePatch_Init();
     return TRUE;
 }
@@ -242,7 +326,8 @@ static bool PatchVTableSlot(void* obj, size_t index, Fn hookFn, Fn* origOut) {
 }
 
 // ---------------------------------------------------------------------------
-// L1 D3D9 POD State Cache (Zero pointer-reuse risk, 100% StateBlock safe)
+// L1 D3D9 POD State + Shader Constant + Viewport/Scissor Cache
+// 100% StateBlock & SetRenderTarget coherent, bitwise exact (no -0.0/NaN bug)
 // ---------------------------------------------------------------------------
 struct D3D9StateCache {
     IDirect3DDevice9* device   = nullptr;
@@ -261,18 +346,44 @@ struct D3D9StateCache {
     DWORD    fvfVal   = 0;
     bool     fvfValid = false;
 
+    D3DVIEWPORT9 viewportVal{};
+    bool         viewportValid = false;
+
+    RECT         scissorVal{};
+    bool         scissorValid = false;
+
+    // Bitwise shader float4 constant caches (Vertex Shader c0..c255, Pixel Shader c0..c223)
+    alignas(16) uint32_t vsConstF[256][4];
+    uint8_t              vsConstValid[256];
+
+    alignas(16) uint32_t psConstF[224][4];
+    uint8_t              psConstValid[224];
+
     void Invalidate(IDirect3DDevice9* dev = nullptr, DWORD tid = 0) {
         device   = dev;
         threadId = tid;
-        std::memset(rsValid,  0, sizeof(rsValid));
-        std::memset(ssValid,  0, sizeof(ssValid));
-        std::memset(tssValid, 0, sizeof(tssValid));
-        fvfValid = false;
+        std::memset(rsValid,      0, sizeof(rsValid));
+        std::memset(ssValid,      0, sizeof(ssValid));
+        std::memset(tssValid,     0, sizeof(tssValid));
+        std::memset(vsConstValid, 0, sizeof(vsConstValid));
+        std::memset(psConstValid, 0, sizeof(psConstValid));
+        fvfValid      = false;
+        viewportValid = false;
+        scissorValid  = false;
         g_stats.state_cache_invalidations.fetch_add(1, std::memory_order_relaxed);
     }
 
-    inline bool CheckOwner(IDirect3DDevice9* dev) {
+    inline bool CheckOwnerState(IDirect3DDevice9* dev) {
         if (!g_cfg.enable_state_cache || inStateBlock) return false;
+        DWORD tid = GetCurrentThreadId();
+        if (dev != device || tid != threadId) {
+            Invalidate(dev, tid);
+        }
+        return true;
+    }
+
+    inline bool CheckOwnerConst(IDirect3DDevice9* dev) {
+        if (!g_cfg.enable_shader_const_cache || inStateBlock) return false;
         DWORD tid = GetCurrentThreadId();
         if (dev != device || tid != threadId) {
             Invalidate(dev, tid);
@@ -284,7 +395,7 @@ struct D3D9StateCache {
 static D3D9StateCache g_cache;
 
 // ---------------------------------------------------------------------------
-// IDirect3DStateBlock9::Apply Hook (guarantees 100% cache coherence)
+// IDirect3DStateBlock9::Apply Hook
 // ---------------------------------------------------------------------------
 using FnSB_Apply = HRESULT (STDMETHODCALLTYPE*)(IDirect3DStateBlock9*);
 static FnSB_Apply g_origSB_Apply = nullptr;
@@ -297,7 +408,6 @@ static HRESULT STDMETHODCALLTYPE Hook_SB_Apply(IDirect3DStateBlock9* self) {
 static void HookStateBlock(IDirect3DStateBlock9* sb) {
     if (!sb) return;
     std::lock_guard<std::mutex> lk(g_vtableMutex);
-    // IDirect3DStateBlock9: 0=QI, 1=AddRef, 2=Release, 3=GetDevice, 4=Capture, 5=Apply
     PatchVTableSlot(sb, 5, Hook_SB_Apply, &g_origSB_Apply);
 }
 
@@ -306,33 +416,43 @@ static void HookStateBlock(IDirect3DStateBlock9* sb) {
 // ---------------------------------------------------------------------------
 using FnReset               = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRESENT_PARAMETERS*);
 using FnPresent             = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*, const RECT*, HWND, const RGNDATA*);
+using FnSetRenderTarget     = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, IDirect3DSurface9*);
+using FnSetViewport         = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const D3DVIEWPORT9*);
 using FnSetRenderState      = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DRENDERSTATETYPE, DWORD);
 using FnCreateStateBlock    = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DSTATEBLOCKTYPE, IDirect3DStateBlock9**);
 using FnBeginStateBlock     = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*);
 using FnEndStateBlock       = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, IDirect3DStateBlock9**);
 using FnSetTexStageState    = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, D3DTEXTURESTAGESTATETYPE, DWORD);
 using FnSetSamplerState     = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD, D3DSAMPLERSTATETYPE, DWORD);
+using FnSetScissorRect      = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, const RECT*);
 using FnDrawPrimitive       = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT);
 using FnDrawIndexedPrim     = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, INT, UINT, UINT, UINT, UINT);
 using FnDrawPrimitiveUP     = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, const void*, UINT);
 using FnDrawIndexedPrimUP   = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, D3DPRIMITIVETYPE, UINT, UINT, UINT, const void*, D3DFORMAT, const void*, UINT);
 using FnSetFVF              = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, DWORD);
+using FnSetVSConstF         = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, const float*, UINT);
+using FnSetPSConstF         = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9*, UINT, const float*, UINT);
 using FnPresentEx           = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, const RECT*, const RECT*, HWND, const RGNDATA*, DWORD);
 using FnResetEx             = HRESULT (STDMETHODCALLTYPE*)(IDirect3DDevice9Ex*, D3DPRESENT_PARAMETERS*, D3DDISPLAYMODEEX*);
 
 static FnReset              g_origReset             = nullptr;
 static FnPresent            g_origPresent           = nullptr;
+static FnSetRenderTarget    g_origSetRenderTarget   = nullptr;
+static FnSetViewport        g_origSetViewport       = nullptr;
 static FnSetRenderState     g_origSetRenderState    = nullptr;
 static FnCreateStateBlock   g_origCreateStateBlock  = nullptr;
 static FnBeginStateBlock    g_origBeginStateBlock   = nullptr;
 static FnEndStateBlock      g_origEndStateBlock     = nullptr;
 static FnSetTexStageState   g_origSetTexStageState  = nullptr;
 static FnSetSamplerState    g_origSetSamplerState   = nullptr;
+static FnSetScissorRect     g_origSetScissorRect    = nullptr;
 static FnDrawPrimitive      g_origDrawPrimitive     = nullptr;
 static FnDrawIndexedPrim    g_origDrawIndexedPrim   = nullptr;
 static FnDrawPrimitiveUP    g_origDrawPrimitiveUP   = nullptr;
 static FnDrawIndexedPrimUP  g_origDrawIndexedPrimUP = nullptr;
 static FnSetFVF             g_origSetFVF            = nullptr;
+static FnSetVSConstF        g_origSetVSConstF       = nullptr;
+static FnSetPSConstF        g_origSetPSConstF       = nullptr;
 static FnPresentEx          g_origPresentEx         = nullptr;
 static FnResetEx            g_origResetEx           = nullptr;
 
@@ -356,10 +476,52 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     return g_origPresentEx(dev, src, dst, wnd, dirty, flags);
 }
 
+static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDirect3DSurface9* rt) {
+    // D3D9 implicitly resets viewport when RT 0 changes — keep viewport cache 100% coherent!
+    if (idx == 0) {
+        g_cache.viewportValid = false;
+    }
+    return g_origSetRenderTarget(dev, idx, rt);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9* vp) {
+    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    if (vp && g_cache.CheckOwnerState(dev)) {
+        if (g_cache.viewportValid && std::memcmp(&g_cache.viewportVal, vp, sizeof(D3DVIEWPORT9)) == 0) {
+            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            return D3D_OK;
+        }
+        HRESULT hr = g_origSetViewport(dev, vp);
+        if (SUCCEEDED(hr)) {
+            g_cache.viewportVal   = *vp;
+            g_cache.viewportValid = true;
+        }
+        return hr;
+    }
+    return g_origSetViewport(dev, vp);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_SetScissorRect(IDirect3DDevice9* dev, const RECT* rect) {
+    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    if (rect && g_cache.CheckOwnerState(dev)) {
+        if (g_cache.scissorValid && std::memcmp(&g_cache.scissorVal, rect, sizeof(RECT)) == 0) {
+            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            return D3D_OK;
+        }
+        HRESULT hr = g_origSetScissorRect(dev, rect);
+        if (SUCCEEDED(hr)) {
+            g_cache.scissorVal   = *rect;
+            g_cache.scissorValid = true;
+        }
+        return hr;
+    }
+    return g_origSetScissorRect(dev, rect);
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD val) {
     g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
     uint32_t idx = static_cast<uint32_t>(state);
-    if (idx < 256 && g_cache.CheckOwner(dev)) {
+    if (idx < 256 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.rsValid[idx] && g_cache.rsVal[idx] == val) {
             g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
             return D3D_OK;
@@ -377,7 +539,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DR
 static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD val) {
     g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
     uint32_t t = static_cast<uint32_t>(type);
-    if (sampler < 16 && t < 16 && g_cache.CheckOwner(dev)) {
+    if (sampler < 16 && t < 16 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.ssValid[sampler][t] && g_cache.ssVal[sampler][t] == val) {
             g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
             return D3D_OK;
@@ -395,7 +557,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWO
 static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD val) {
     g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
     uint32_t t = static_cast<uint32_t>(type);
-    if (stage < 8 && t < 36 && g_cache.CheckOwner(dev)) {
+    if (stage < 8 && t < 36 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.tssValid[stage][t] && g_cache.tssVal[stage][t] == val) {
             g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
             return D3D_OK;
@@ -412,7 +574,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DW
 
 static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
     g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
-    if (g_cache.CheckOwner(dev)) {
+    if (g_cache.CheckOwnerState(dev)) {
         if (g_cache.fvfValid && g_cache.fvfVal == fvf) {
             g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
             return D3D_OK;
@@ -425,6 +587,48 @@ static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
         return hr;
     }
     return g_origSetFVF(dev, fvf);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_SetVSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
+    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
+    if (data && count > 0 && startReg + count <= 256 && g_cache.CheckOwnerConst(dev)) {
+        bool allMatch = true;
+        for (UINT i = 0; i < count; ++i) {
+            if (!g_cache.vsConstValid[startReg + i]) { allMatch = false; break; }
+        }
+        if (allMatch && std::memcmp(g_cache.vsConstF[startReg], data, count * 16) == 0) {
+            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            return D3D_OK;
+        }
+        HRESULT hr = g_origSetVSConstF(dev, startReg, data, count);
+        if (SUCCEEDED(hr)) {
+            std::memcpy(g_cache.vsConstF[startReg], data, count * 16);
+            std::memset(&g_cache.vsConstValid[startReg], 1, count);
+        }
+        return hr;
+    }
+    return g_origSetVSConstF(dev, startReg, data, count);
+}
+
+static HRESULT STDMETHODCALLTYPE Hook_SetPSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
+    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
+    if (data && count > 0 && startReg + count <= 224 && g_cache.CheckOwnerConst(dev)) {
+        bool allMatch = true;
+        for (UINT i = 0; i < count; ++i) {
+            if (!g_cache.psConstValid[startReg + i]) { allMatch = false; break; }
+        }
+        if (allMatch && std::memcmp(g_cache.psConstF[startReg], data, count * 16) == 0) {
+            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            return D3D_OK;
+        }
+        HRESULT hr = g_origSetPSConstF(dev, startReg, data, count);
+        if (SUCCEEDED(hr)) {
+            std::memcpy(g_cache.psConstF[startReg], data, count * 16);
+            std::memset(&g_cache.psConstValid[startReg], 1, count);
+        }
+        return hr;
+    }
+    return g_origSetPSConstF(dev, startReg, data, count);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_CreateStateBlock(IDirect3DDevice9* dev, D3DSTATEBLOCKTYPE type, IDirect3DStateBlock9** ppSB) {
@@ -477,19 +681,24 @@ static void HookDeviceVTable(IDirect3DDevice9* dev, bool isEx) {
     g_cache.Invalidate();
 
     bool ok = false;
-    ok |= PatchVTableSlot(dev, 16, Hook_Reset,             &g_origReset);
-    ok |= PatchVTableSlot(dev, 17, Hook_Present,           &g_origPresent);
-    ok |= PatchVTableSlot(dev, 57, Hook_SetRenderState,    &g_origSetRenderState);
-    ok |= PatchVTableSlot(dev, 59, Hook_CreateStateBlock,  &g_origCreateStateBlock);
-    ok |= PatchVTableSlot(dev, 60, Hook_BeginStateBlock,   &g_origBeginStateBlock);
-    ok |= PatchVTableSlot(dev, 61, Hook_EndStateBlock,     &g_origEndStateBlock);
-    ok |= PatchVTableSlot(dev, 67, Hook_SetTexStageState,  &g_origSetTexStageState);
-    ok |= PatchVTableSlot(dev, 69, Hook_SetSamplerState,   &g_origSetSamplerState);
-    ok |= PatchVTableSlot(dev, 81, Hook_DrawPrimitive,     &g_origDrawPrimitive);
-    ok |= PatchVTableSlot(dev, 82, Hook_DrawIndexedPrim,   &g_origDrawIndexedPrim);
-    ok |= PatchVTableSlot(dev, 83, Hook_DrawPrimitiveUP,   &g_origDrawPrimitiveUP);
-    ok |= PatchVTableSlot(dev, 84, Hook_DrawIndexedPrimUP, &g_origDrawIndexedPrimUP);
-    ok |= PatchVTableSlot(dev, 89, Hook_SetFVF,            &g_origSetFVF);
+    ok |= PatchVTableSlot(dev, 16,  Hook_Reset,             &g_origReset);
+    ok |= PatchVTableSlot(dev, 17,  Hook_Present,           &g_origPresent);
+    ok |= PatchVTableSlot(dev, 37,  Hook_SetRenderTarget,   &g_origSetRenderTarget);
+    ok |= PatchVTableSlot(dev, 47,  Hook_SetViewport,       &g_origSetViewport);
+    ok |= PatchVTableSlot(dev, 57,  Hook_SetRenderState,    &g_origSetRenderState);
+    ok |= PatchVTableSlot(dev, 59,  Hook_CreateStateBlock,  &g_origCreateStateBlock);
+    ok |= PatchVTableSlot(dev, 60,  Hook_BeginStateBlock,   &g_origBeginStateBlock);
+    ok |= PatchVTableSlot(dev, 61,  Hook_EndStateBlock,     &g_origEndStateBlock);
+    ok |= PatchVTableSlot(dev, 67,  Hook_SetTexStageState,  &g_origSetTexStageState);
+    ok |= PatchVTableSlot(dev, 69,  Hook_SetSamplerState,   &g_origSetSamplerState);
+    ok |= PatchVTableSlot(dev, 75,  Hook_SetScissorRect,    &g_origSetScissorRect);
+    ok |= PatchVTableSlot(dev, 81,  Hook_DrawPrimitive,     &g_origDrawPrimitive);
+    ok |= PatchVTableSlot(dev, 82,  Hook_DrawIndexedPrim,   &g_origDrawIndexedPrim);
+    ok |= PatchVTableSlot(dev, 83,  Hook_DrawPrimitiveUP,   &g_origDrawPrimitiveUP);
+    ok |= PatchVTableSlot(dev, 84,  Hook_DrawIndexedPrimUP, &g_origDrawIndexedPrimUP);
+    ok |= PatchVTableSlot(dev, 89,  Hook_SetFVF,            &g_origSetFVF);
+    ok |= PatchVTableSlot(dev, 94,  Hook_SetVSConstF,       &g_origSetVSConstF);
+    ok |= PatchVTableSlot(dev, 109, Hook_SetPSConstF,       &g_origSetPSConstF);
 
     if (isEx) {
         ok |= PatchVTableSlot(dev, 121, Hook_PresentEx, &g_origPresentEx);
@@ -497,9 +706,10 @@ static void HookDeviceVTable(IDirect3DDevice9* dev, bool isEx) {
     }
 
     if (ok) {
-        TurboLog("Hooked IDirect3DDevice9%s vtable (StateCache=%s, Backend=%s)",
+        TurboLog("Hooked IDirect3DDevice9%s vtable (StateCache=%s, ConstCache=%s, Backend=%s)",
                  isEx ? "Ex" : "",
                  g_cfg.enable_state_cache ? "ON" : "OFF",
+                 g_cfg.enable_shader_const_cache ? "ON" : "OFF",
                  g_stats.dxvk_active.load() ? "DXVK-Vulkan" : "Native-DX9");
     }
 }

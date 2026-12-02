@@ -1,13 +1,14 @@
 ﻿param(
-    [string]$GModPath = ""
+    [string]$GModPath = "",
+    [ValidateSet("Quality", "Balanced", "MaxFPS")]
+    [string]$Preset = "Quality",
+    [switch]$AddDefenderExclusion
 )
 
 $ErrorActionPreference = "Stop"
 
 function Find-GModPath {
     $candidates = New-Object System.Collections.Generic.List[string]
-
-    # 1. Auto-detect via Steam registry + libraryfolders.vdf
     try {
         $steamPath = (Get-ItemProperty -Path "HKCU:\Software\Valve\Steam" -Name "SteamPath" -ErrorAction SilentlyContinue).SteamPath
         if ($steamPath) {
@@ -24,7 +25,6 @@ function Find-GModPath {
         }
     } catch {}
 
-    # 2. Fallback common paths
     foreach ($drive in @("C", "D", "E", "F", "G")) {
         $candidates.Add("${drive}:\SteamLibrary\steamapps\common\GarrysMod")
         $candidates.Add("${drive}:\Program Files (x86)\Steam\steamapps\common\GarrysMod")
@@ -40,7 +40,7 @@ if (-not $GModPath) {
     $GModPath = Find-GModPath
 }
 if (-not $GModPath -or -not (Test-Path (Join-Path $GModPath "bin\win64\launcher.dll"))) {
-    throw "Garry's Mod x86-64 installation not found! Make sure you opted into the 'x86-64' beta in Steam, or pass -GModPath '<path-to-GarrysMod>'."
+    throw "Garry's Mod x86-64 installation not found! Switch to the 'x86-64' beta branch in Steam (Properties -> Betas -> x86-64) or pass -GModPath '<path>'."
 }
 
 $TargetWin64 = Join-Path $GModPath "bin\win64"
@@ -50,11 +50,16 @@ if (-not (Test-Path $SourceWin64)) {
     throw "Source files not found at $SourceWin64. Run install.ps1 from the extracted release folder."
 }
 
+# Auto-check Vulkan runtime presence
+$hasVulkan = Test-Path (Join-Path $env:SystemRoot "System32\vulkan-1.dll")
+if (-not $hasVulkan) {
+    Write-Warning "vulkan-1.dll not found in System32. GModTurbo will automatically disable DXVK and use native D3D9 + CPU/LuaJIT/Workshop patches."
+}
+
 $files = @("d3d9.dll", "d3d9_dxvk.dll", "dxvk.conf", "gmod_turbo.ini")
 $backupDir = Join-Path $TargetWin64 "_gmod_turbo_backup"
 $needsRestart = $false
 
-# Clean up any leftover .turbo_old files from previous hot-install
 Get-ChildItem $TargetWin64 -Filter "*.turbo_old" -ErrorAction SilentlyContinue | Remove-Item -Force -ErrorAction SilentlyContinue
 
 foreach ($f in $files) {
@@ -76,10 +81,37 @@ foreach ($f in $files) {
     }
 }
 
+# Apply selected preset & Vulkan fallback automatically in gmod_turbo.ini
+$iniDst = Join-Path $TargetWin64 "gmod_turbo.ini"
+if (Test-Path $iniDst) {
+    $iniText = Get-Content $iniDst -Raw
+    $iniText = $iniText -replace '(?m)^Preset=.*$', "Preset=$Preset"
+    if (-not $hasVulkan) {
+        $iniText = $iniText -replace '(?m)^UseDXVK=.*$', "UseDXVK=0"
+    }
+    Set-Content $iniDst $iniText -NoNewline -Encoding ASCII
+    Write-Host "[install] Configured Preset=$Preset, UseDXVK=$(if ($hasVulkan) {'1 (Vulkan detected)'} else {'0 (Fallback DX9)'})"
+}
+
+# Optional Windows Defender exclusion for garrysmod/cache/lua & workshop (speeds up 1500+ Lua file joins)
+if ($AddDefenderExclusion) {
+    $isAdmin = ([Security.Principal.WindowsPrincipal] [Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+    if ($isAdmin) {
+        $luaCache = Join-Path $GModPath "garrysmod\cache\lua"
+        $wsCache  = Join-Path $GModPath "garrysmod\cache\workshop"
+        New-Item -ItemType Directory -Force $luaCache, $wsCache | Out-Null
+        Add-MpPreference -ExclusionPath $luaCache, $wsCache -ErrorAction SilentlyContinue
+        Write-Host "[install] Added Windows Defender exclusions for cache\lua and cache\workshop."
+    } else {
+        Write-Warning "Skipping -AddDefenderExclusion (re-run PowerShell as Administrator to enable it)."
+    }
+}
+
 Write-Host ""
 if ($needsRestart) {
-    Write-Host "GModTurbo installed (hot-replaced while game was running) — RESTART Garry's Mod to activate."
+    Write-Host "GModTurbo v3.0 installed (hot-replaced) — RESTART Garry's Mod to activate."
 } else {
-    Write-Host "GModTurbo installed successfully to: $TargetWin64"
+    Write-Host "GModTurbo v3.0 installed successfully to: $TargetWin64"
 }
-Write-Host "Launch Garry's Mod (64-bit). Live telemetry log: $TargetWin64\gmod_turbo.log"
+Write-Host "In-game hotkeys: F8 = Hot-Reload INI | F9 = Print Live FPS & 1% Low Stats"
+Write-Host "Telemetry log:   $TargetWin64\gmod_turbo.log"

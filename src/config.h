@@ -7,10 +7,20 @@
 #include <atomic>
 #include <string>
 
+enum class TurboPreset : int {
+    Quality  = 0, // Zero visual quality loss (default in v3.0)
+    Balanced = 1, // Slight shadow/decal trim, keeps water & facials
+    MaxFPS   = 2  // Competitive DarkRP maximum FPS
+};
+
 struct TurboConfig {
+    // Profile preset
+    TurboPreset preset = TurboPreset::Quality;
+
     // Rendering backend
     bool use_dxvk = true;
     bool enable_state_cache = true;
+    bool enable_shader_const_cache = true;
 
     // CPU & Threading
     bool enable_threadpool_unlock = true;
@@ -22,14 +32,15 @@ struct TurboConfig {
 
     // LuaJIT 2.1 native VM tuning
     bool enable_luajit_turbo = true;
+    bool enable_frame_budget_gc = true;
     int  luajit_maxmcode_kb = 16384; // default GMod is 512 KB
     int  luajit_maxtrace = 8000;     // default GMod is 1000
-    int  luajit_gc_pause = 160;
-    int  luajit_gc_stepmul = 300;
+    int  luajit_gc_pause = 220;
+    int  luajit_gc_stepmul = 250;
+    int  luajit_gc_budget_us = 350;  // max 0.35ms per fast frame
 
-    // Engine ConVar multithreading + DarkRP pipeline enforcer
+    // Engine ConVar multithreading + preset visual rules
     bool enable_cvar_enforcer = true;
-    bool aggressive_darkrp_visuals = true;
     bool disable_3dsky = false;
 
     // Multi-threaded Workshop Downloader & LZMA Pre-Extractor
@@ -39,9 +50,10 @@ struct TurboConfig {
     // Network & Lua file download throughput (CNetChan)
     bool enable_network_turbo = true;
 
-    // Telemetry
+    // Telemetry & hotkeys
     bool log_stats = true;
     bool print_console_banner = true;
+    bool enable_hotkeys = true; // F8 = hot-reload ini, F9 = print live stats to console
     int  stats_interval_sec = 10;
 };
 
@@ -50,11 +62,17 @@ struct TurboStats {
     std::atomic<uint64_t> draw_calls{0};
     std::atomic<uint64_t> state_calls_total{0};
     std::atomic<uint64_t> state_calls_filtered{0};
+    std::atomic<uint64_t> const_calls_total{0};
+    std::atomic<uint64_t> const_calls_filtered{0};
     std::atomic<uint64_t> state_cache_invalidations{0};
     std::atomic<uint64_t> luajit_states_patched{0};
+    std::atomic<uint64_t> luajit_gc_steps{0};
     std::atomic<uint32_t> threadpool_threads{0};
     std::atomic<uint64_t> workshop_queued{0};
     std::atomic<uint64_t> workshop_extracted{0};
+    std::atomic<double>   last_avg_fps{0.0};
+    std::atomic<double>   last_low1_fps{0.0};
+    std::atomic<double>   last_avg_draws{0.0};
     std::atomic<bool>     dxvk_active{false};
 };
 
@@ -62,12 +80,15 @@ extern TurboConfig g_cfg;
 extern TurboStats  g_stats;
 extern wchar_t     g_moduleDir[MAX_PATH];
 
+const char* TurboPresetName(TurboPreset p);
 void TurboLogInit();
 void TurboLog(const char* fmt, ...);
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
 void EnginePatch_Init();
 void EnginePatch_OnPresent(DWORD renderThreadId);
+void EnginePatch_OnHotReloadMainThread();
+void EnginePatch_PrintLiveStatus();
 void EnginePatch_Shutdown();
 
 // Workshop Turbo module
