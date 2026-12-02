@@ -2,11 +2,92 @@
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
+#include <thread>
 #include <algorithm>
 #include <mutex>
 #include <atomic>
 #include <cstring>
 #include <cstdio>
+
+// ---------------------------------------------------------------------------
+// FastBoot: Parallel NVMe OS Page-Cache Prewarmer (overlaps with Vulkan init!)
+// ---------------------------------------------------------------------------
+static std::atomic<bool> g_prewarmStarted{false};
+static std::atomic<bool> g_inGameClientActive{false};
+
+static uint64_t PrewarmSingleFile(const std::wstring& fullPath) {
+    HANDLE h = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+
+    constexpr DWORD kChunk = 1024 * 1024; // 1 MB sequential reads
+    std::vector<uint8_t> buf(kChunk);
+    uint64_t total = 0;
+    DWORD got = 0;
+    while (ReadFile(h, buf.data(), kChunk, &got, nullptr) && got > 0) {
+        total += got;
+    }
+    CloseHandle(h);
+    return total;
+}
+
+void FastBoot_StartPrewarmAsync() {
+    if (g_prewarmStarted.exchange(true)) return;
+
+    std::thread([]() {
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        // g_moduleDir is "<GarrysMod>\bin\win64"
+        std::wstring win64Dir(g_moduleDir);
+        std::wstring rootDir = win64Dir;
+        for (int i = 0; i < 2; ++i) {
+            size_t pos = rootDir.find_last_of(L"\\/");
+            if (pos != std::wstring::npos) rootDir.resize(pos);
+        }
+
+        // Biggest cold-boot stalls between gmod.exe launch and main menu (~175 MB total)
+        std::vector<std::wstring> files = {
+            win64Dir + L"\\libcef.dll",
+            win64Dir + L"\\client.dll",
+            win64Dir + L"\\server.dll",
+            win64Dir + L"\\menusystem.dll",
+            win64Dir + L"\\libGLESv2.dll",
+            win64Dir + L"\\lua_shared.dll",
+            win64Dir + L"\\vguimatsurface.dll",
+            win64Dir + L"\\studiorender.dll",
+            win64Dir + L"\\vphysics.dll",
+            rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_textures_dir.vpk",
+        };
+
+        std::atomic<size_t> nextIdx{0};
+        std::atomic<uint64_t> totalBytes{0};
+        constexpr int kWorkers = 6;
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&]() {
+                for (;;) {
+                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= files.size()) break;
+                    totalBytes.fetch_add(PrewarmSingleFile(files[idx]), std::memory_order_relaxed);
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+
+        QueryPerformanceCounter(&t1);
+        double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
+        uint64_t mb = totalBytes.load() / (1024 * 1024);
+        g_stats.prewarmed_mb.store(mb, std::memory_order_relaxed);
+        g_stats.prewarm_ms.store(ms, std::memory_order_relaxed);
+        TurboLog("FastBoot: Pre-warmed %llu MB of startup DLLs/VPKs into OS page cache in %.0f ms (%d threads)",
+                 (unsigned long long)mb, ms, kWorkers);
+    }).detach();
+}
 
 // ---------------------------------------------------------------------------
 // NT / Win32 Undocumented Helpers
@@ -190,7 +271,8 @@ static void PatchGlobalThreadPool() {
         return;
     }
 
-    static const int16_t kCapPattern[] = {
+    // Patch 1: CGlobalThreadPool::Start hardcoded 4-thread max cap
+    static const int16_t kCap4Pattern[] = {
         0x45, 0x85, -1,
         0x78, 0x07,
         0x44, 0x89, -1, 0x24, 0x20,
@@ -205,18 +287,37 @@ static void PatchGlobalThreadPool() {
         targetThreads = std::clamp(g_topo.pCorePhysicalCount + 2u, 6u, 12u);
     }
 
-    uint8_t* hit = FindPatternInModule(hVstd, kCapPattern, sizeof(kCapPattern) / sizeof(kCapPattern[0]));
-    if (hit) {
-        uint8_t* immPtr = hit + 16;
+    uint8_t* hit4 = FindPatternInModule(hVstd, kCap4Pattern, sizeof(kCap4Pattern) / sizeof(kCap4Pattern[0]));
+    if (hit4) {
+        uint8_t* immPtr = hit4 + 16;
         DWORD oldProt = 0;
         if (VirtualProtect(immPtr, sizeof(uint32_t), PAGE_EXECUTE_READWRITE, &oldProt)) {
             *reinterpret_cast<uint32_t*>(immPtr) = targetThreads;
             VirtualProtect(immPtr, sizeof(uint32_t), oldProt, &oldProt);
             FlushInstructionCache(GetCurrentProcess(), immPtr, sizeof(uint32_t));
-            TurboLog("ThreadPool: Patched vstdlib.dll CGlobalThreadPool::Start cap 4 -> %u at %p", targetThreads, immPtr);
+            TurboLog("ThreadPool: Patched CGlobalThreadPool::Start cap 4 -> %u at %p", targetThreads, immPtr);
         }
-    } else {
-        TurboLog("ThreadPool: CGlobalThreadPool::Start cap pattern not found (already patched or version differs).");
+    }
+
+    // Patch 2: CThreadPool::Start hidden 3-thread clamp ("Defaulting to limit of 3 worker threads"):
+    //   83 C5 FE  add ebp, -2
+    //   83 FD 03  cmp ebp, 3
+    //   7E 12     jle +0x12    --> patch to EB 12 (jmp +0x12) so CGlobalThreadPool's nThreadsMax applies!
+    static const int16_t kCap3Pattern[] = {
+        0x83, 0xC5, 0xFE,
+        0x83, 0xFD, 0x03,
+        0x7E, 0x12
+    };
+    uint8_t* hit3 = FindPatternInModule(hVstd, kCap3Pattern, sizeof(kCap3Pattern) / sizeof(kCap3Pattern[0]));
+    if (hit3) {
+        uint8_t* jlePtr = hit3 + 6;
+        DWORD oldProt = 0;
+        if (VirtualProtect(jlePtr, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
+            *jlePtr = 0xEB; // jle -> jmp (skips clamp to 3)
+            VirtualProtect(jlePtr, 1, oldProt, &oldProt);
+            FlushInstructionCache(GetCurrentProcess(), jlePtr, 1);
+            TurboLog("ThreadPool: Bypassed CThreadPool::Start hidden 3-thread clamp at %p (real cap=%u)", jlePtr, targetThreads);
+        }
     }
 
     RefreshThreadPoolCount();
@@ -275,20 +376,35 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     int applied = 0;
 
     // 1. Pure zero-visual-loss multicore & rendering pipeline unlocks (ALL presets including Quality):
+    //    NOTE: gmod_mcore_test=1 + mat_queue_mode=-1 enables full multithreaded queued rendering
+    //    automatically on multi-core CPUs while staying 100% safe across server joins & map transitions
+    //    (forcing mat_queue_mode=2 mid-LuaInit or r_queued_post_processing=1 causes engine.dll races!).
     SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_mcore_test",               1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode",                2, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode",               -1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "cl_threaded_bone_setup",        1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_threaded_particles",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_ropes",                1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_decals",               1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_post_processing",      1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "studio_queue_mode",             1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "snd_async_fullyasync",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_fastzreject",                 1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_occlusion",                   1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_software_aa_strength_vgui", 0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_powersavingsmode",          0, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "cl_forcepreload",               1, applied);
+
+    // 1b. FastBoot & Async Asset Loading (verified in datacache.dll, filesystem_stdio.dll, engine.dll):
+    //     cl_forcepreload=0 prevents synchronous main-thread stalls during boot & map loads!
+    if (g_cfg.enable_async_asset_load) {
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_forcepreload",             0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "sv_forcepreload",             0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_anims_async",        1,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_mesh_async",         1,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_vcollide_async",     1,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_forcedata",               0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "datacachesize",               256, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_use_overlapped_io",1,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_max_stdio_read",   64,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_native",           1,   applied);
+    }
 
     // 2. Preset-specific visual tuning:
     if (g_cfg.preset == TurboPreset::Quality) {
@@ -330,17 +446,18 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky", 0, applied);
     }
 
-    // 3. Maximize Source CNetChan bandwidth for fast Lua file downloads (0% visual impact)
+    // 3. Maximize Source CNetChan bandwidth for fast Lua file downloads (full 24KB fragments!)
     if (g_cfg.enable_network_turbo) {
-        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                     1048576, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",  1048576, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",            4,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",          1260,    applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxfragments",         1260,    applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread", 1,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",      1,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_cmdrate",               66,      applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_updaterate",            66,      applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       1048576, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxfragments",           24576,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",    1048576, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",              4,       applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            1260,    applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread",   1,       applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",        1,       applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",512,     applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_cmdrate",                 66,      applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_updaterate",              66,      applied);
     }
 
     if (applied > 0) {
@@ -351,8 +468,8 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
-    ApplyEngineCVarsMainThread("HotReload-F8");
-    TurboConsoleMsg("[GModTurbo] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ConstCache=%s | BudgetGC=%s",
+    ApplyEngineCVarsMainThread("HotReload-Shift+F11");
+    TurboConsoleMsg("[GModTurbo v3.1] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ConstCache=%s | BudgetGC=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_shader_const_cache ? "ON" : "OFF",
@@ -369,9 +486,9 @@ void EnginePatch_PrintLiveStatus() {
     double cPct  = cTot  > 0 ? (100.0 * (double)cFilt  / (double)cTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v3.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
-        "  CPU: %uP/%uE | ThreadPool=%u workers | StateCache=%.1f%% | ShaderConstCache=%.1f%%\n"
-        "  LuaJIT: %llu states (%dMB mcode, %llu budgeted GC steps) | Workshop: %llu queued, %llu extracted",
+        "[GModTurbo v3.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "  CPU: %uP/%uE | ThreadPool=%u workers | FastBoot=%lluMB (%.0fms) | StateCache=%.1f%% | ConstCache=%.1f%%\n"
+        "  LuaJIT: %llu states (%dMB mcode, %llu GC steps) | Workshop: %llu queued, %llu extracted",
         TurboPresetName(g_cfg.preset),
         g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
         g_stats.last_avg_fps.load(std::memory_order_relaxed),
@@ -379,6 +496,8 @@ void EnginePatch_PrintLiveStatus() {
         g_stats.last_avg_draws.load(std::memory_order_relaxed),
         g_topo.pCorePhysicalCount, g_topo.eCoreCount,
         g_stats.threadpool_threads.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
+        g_stats.prewarm_ms.load(std::memory_order_relaxed),
         stPct, cPct,
         (unsigned long long)g_stats.luajit_states_patched.load(std::memory_order_relaxed),
         g_cfg.luajit_maxmcode_kb / 1024,
@@ -391,6 +510,7 @@ void EnginePatch_PrintLiveStatus() {
 // 3. lua_shared.dll LuaJIT 2.1.0-beta3 Native VM + Frame-Budgeted GC Hook
 // ---------------------------------------------------------------------------
 using FnCreateLuaInterface = void*     (*)(void* pLuaShared, unsigned char stateType, bool renew);
+using FnCloseLuaInterface  = void      (*)(void* pLuaShared, void* pLuaIface);
 using FnGetLuaInterface    = void*     (*)(void* pLuaShared, unsigned char stateType);
 using FnLuaInterfaceInit   = uintptr_t (*)(void* pLuaIface, void* pCallback, bool bLoadStandardLibraries);
 using FnLuaInterfaceCycle  = void      (*)(void* pLuaIface);
@@ -410,6 +530,7 @@ static constexpr int kLUAJIT_MODE_ENGINE = 0x0000;
 static constexpr int kLUAJIT_MODE_ON     = 0x0100;
 
 static FnCreateLuaInterface g_origCreateLuaInterface = nullptr;
+static FnCloseLuaInterface  g_origCloseLuaInterface  = nullptr;
 static FnLuaInterfaceInit   g_origLuaInterfaceInit   = nullptr;
 static FnLuaInterfaceCycle  g_origLuaInterfaceCycle  = nullptr;
 static FnLuaGetTop          g_lua_gettop             = nullptr;
@@ -420,13 +541,14 @@ static FnLuaToLString       g_lua_tolstring          = nullptr;
 static FnLuaGC              g_lua_gc                 = nullptr;
 static FnLuaJITSetMode      g_luaJIT_setmode         = nullptr;
 
-static std::atomic<bool> g_luaSharedHooked{false};
-static std::atomic<bool> g_luaVTableHooked{false};
-static std::mutex        g_luaHookMutex;
+static std::atomic<bool>  g_luaSharedHooked{false};
+static std::atomic<bool>  g_luaVTableHooked{false};
+static std::atomic<void*> g_clientLuaIface{nullptr};
+static std::mutex         g_luaHookMutex;
 
 static LARGE_INTEGER g_lastCycleQpc{};
-static bool          g_prevF8Down = false;
-static bool          g_prevF9Down = false;
+static bool          g_prevF11Down     = false;
+static uint64_t      g_lastHotkeyTick  = 0;
 
 static void TuneLuaJITStateMainThread(void* L) {
     if (!L || !g_cfg.enable_luajit_turbo) return;
@@ -493,8 +615,8 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
 
     if (!pLuaIface || g_qpcFreq.QuadPart == 0) return;
 
-    // 1. Frame-Budgeted LuaJIT GC (smooths 50-250ms DarkRP GC spikes without OOM risk)
-    if (g_cfg.enable_frame_budget_gc && g_lua_gc) {
+    // 1. Frame-Budgeted LuaJIT GC: only run on the active CLIENT Lua state to stay 100% map-transition safe
+    if (g_cfg.enable_frame_budget_gc && g_lua_gc && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         LARGE_INTEGER now{};
         QueryPerformanceCounter(&now);
         double dtMs = (g_lastCycleQpc.QuadPart > 0)
@@ -502,7 +624,6 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
             : 16.0;
         g_lastCycleQpc = now;
 
-        // Only run incremental GC steps when the frame was fast (< 12 ms), capped to budget (default 350 us)
         if (dtMs > 0.1 && dtMs < 12.0) {
             void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
             if (L) {
@@ -520,18 +641,35 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    // 2. Main-Thread Hotkeys (F8 = hot-reload gmod_turbo.ini, F9 = print live stats card to console)
+    // 2. Main-Thread Hotkeys (F11 = Live Stats, Shift+F11 = Hot-Reload INI, Ctrl+F11 = Toggle HUD)
+    //    Zero conflict with stock GMod F1-F10 binds (F8=load quick) or Steam F12 screenshot!
+    //    Guarded by foreground window check + 500ms debounce so it never double-fires across Menu/Client states.
     if (g_cfg.enable_hotkeys) {
-        bool f8 = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
-        bool f9 = (GetAsyncKeyState(VK_F9) & 0x8000) != 0;
-        if (f8 && !g_prevF8Down) {
-            EnginePatch_OnHotReloadMainThread();
+        bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
+        if (f11 && !g_prevF11Down) {
+            uint64_t nowMs = GetTickCount64();
+            if (nowMs - g_lastHotkeyTick >= 500) {
+                DWORD fgPid = 0;
+                HWND fg = GetForegroundWindow();
+                if (fg) GetWindowThreadProcessId(fg, &fgPid);
+                if (fgPid == GetCurrentProcessId()) {
+                    g_lastHotkeyTick = nowMs;
+                    bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
+                    bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
+                    if (ctrl) {
+                        bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
+                        g_hud.pinned_visible.store(next, std::memory_order_relaxed);
+                        TurboConsoleMsg("[GModTurbo v3.1] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                                        next ? "ON" : "OFF");
+                    } else if (shift) {
+                        EnginePatch_OnHotReloadMainThread();
+                    } else {
+                        EnginePatch_PrintLiveStatus();
+                    }
+                }
+            }
         }
-        if (f9 && !g_prevF9Down) {
-            EnginePatch_PrintLiveStatus();
-        }
-        g_prevF8Down = f8;
-        g_prevF9Down = f9;
+        g_prevF11Down = f11;
     }
 }
 
@@ -561,9 +699,22 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
     void* iface = g_origCreateLuaInterface(pLuaShared, stateType, renew);
     if (iface) {
         TurboLog("LuaJIT Turbo: CreateLuaInterface(type=%u, renew=%d) -> %p", stateType, renew ? 1 : 0, iface);
+        if (stateType == 0) {
+            g_clientLuaIface.store(iface, std::memory_order_release);
+            g_inGameClientActive.store(true, std::memory_order_release);
+        }
         HookLuaInterfaceVTable(iface);
     }
     return iface;
+}
+
+static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
+    if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+        g_clientLuaIface.store(nullptr, std::memory_order_release);
+        g_inGameClientActive.store(false, std::memory_order_release);
+        TurboLog("LuaJIT Turbo: Client LuaInterface closed (%p), returned to Menu fast-mode.", pLuaIface);
+    }
+    g_origCloseLuaInterface(pLuaShared, pLuaIface);
 }
 
 static void TryHookLuaShared() {
@@ -591,12 +742,14 @@ static void TryHookLuaShared() {
 
     void** vt = *reinterpret_cast<void***>(pLuaShared);
     DWORD oldProt = 0;
-    if (VirtualProtect(&vt[4], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+    if (VirtualProtect(&vt[4], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
         g_origCreateLuaInterface = reinterpret_cast<FnCreateLuaInterface>(vt[4]);
+        g_origCloseLuaInterface  = reinterpret_cast<FnCloseLuaInterface>(vt[5]);
         vt[4] = reinterpret_cast<void*>(Hook_CreateLuaInterface);
-        VirtualProtect(&vt[4], sizeof(void*), oldProt, &oldProt);
+        vt[5] = reinterpret_cast<void*>(Hook_CloseLuaInterface);
+        VirtualProtect(&vt[4], sizeof(void*) * 2, oldProt, &oldProt);
         g_luaSharedHooked.store(true, std::memory_order_release);
-        TurboLog("LuaJIT Turbo: Hooked CLuaShared::CreateLuaInterface (vtable[4], orig=%p)", g_origCreateLuaInterface);
+        TurboLog("LuaJIT Turbo: Hooked CLuaShared::Create (vtable[4]) & Close (vtable[5])");
     }
 
     auto fnGetIface = reinterpret_cast<FnGetLuaInterface>(vt[6]);
@@ -614,8 +767,11 @@ static void TryHookLuaShared() {
 // ---------------------------------------------------------------------------
 static void SweepThreadsAndSubprocesses() {
     DWORD myPid = GetCurrentProcessId();
+    // FastBoot Smart Scheduling: keep Chromium/CEF on full P-cores during startup so the Main Menu loads ASAP!
+    // Only demote Chromium/DHTML to E-cores + BELOW_NORMAL once the player has joined a server (CLIENT state active).
+    bool demoteCefNow = g_cfg.demote_chromium_subprocesses && g_inGameClientActive.load(std::memory_order_relaxed);
 
-    if (g_cfg.demote_chromium_subprocesses) {
+    if (demoteCefNow) {
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{};
@@ -672,9 +828,9 @@ static void SweepThreadsAndSubprocesses() {
 
             uintptr_t startAddr = 0;
             if (fnNtQueryThread(hTh, kThreadQuerySetWin32StartAddress, &startAddr, sizeof(startAddr), nullptr) == 0 && startAddr != 0) {
-                if (AddressInModule(startAddr, "libcef.dll") ||
-                    AddressInModule(startAddr, "html_chromium.dll") ||
-                    AddressInModule(startAddr, "chrome_elf.dll") ||
+                if ((demoteCefNow && (AddressInModule(startAddr, "libcef.dll") ||
+                                      AddressInModule(startAddr, "html_chromium.dll") ||
+                                      AddressInModule(startAddr, "chrome_elf.dll"))) ||
                     AddressInModule(startAddr, "bass.dll") ||
                     AddressInModule(startAddr, "vaudio_speex.dll")) {
                     if (g_topo.eCoreMask != 0) {
@@ -793,12 +949,13 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
         TurboConsoleMsg(
-            "[GModTurbo v3.0] Active | Preset=%s | Backend=%s | State+ConstCache=%s | CPU=%uP/%uE | Pool=%u | LuaJIT=%dMB+BudgetGC | F8=Reload F9=Stats",
+            "[GModTurbo v3.1] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | LuaJIT=%dMB+BudgetGC | F11=Stats Shift+F11=Reload",
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
-            (g_cfg.enable_state_cache || g_cfg.enable_shader_const_cache) ? "ON" : "OFF",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
             g_stats.threadpool_threads.load(),
+            (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
+            g_stats.prewarm_ms.load(std::memory_order_relaxed),
             g_cfg.luajit_maxmcode_kb / 1024);
     }
 
@@ -869,5 +1026,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v3.0 shutdown complete.");
+    TurboLog("GModTurbo v3.1 shutdown complete.");
 }

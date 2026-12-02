@@ -1,4 +1,4 @@
-# GModTurbo x64 v3.0
+# GModTurbo x64 v3.1
 
 [![Author](https://img.shields.io/badge/author-%40slpkbt-24292f?style=flat-square&logo=github)](https://github.com/slpkbt)
 [![Release](https://img.shields.io/github/v/release/slpkbt/gmod-turbo?style=flat-square&color=1f6feb)](https://github.com/slpkbt/gmod-turbo/releases/latest)
@@ -7,9 +7,9 @@
 [![FPS Gain](https://img.shields.io/badge/FPS%20boost-%2B20%E2%80%9345%25-238636?style=flat-square)](#performance--benchmarks)
 [![License](https://img.shields.io/badge/license-MIT-green?style=flat-square)](LICENSE)
 
-A native C++20 drop-in performance & loading optimizer for **Garry's Mod (`x86-64` branch)** developed by **[@slpkbt](https://github.com/slpkbt)**. Engineered for heavy multiplayer servers (DarkRP, 80–120 players, 500–800 draw calls/frame, hundreds of addons, and thousands of Lua files) — delivering **+20–45% higher FPS**, **smoother 1% Low frametimes**, and **up to 5.9x faster Workshop extraction** with **zero visual quality loss** out of the box.
+A native C++20 drop-in performance & loading optimizer for **Garry's Mod (`x86-64` branch)** developed by **[@slpkbt](https://github.com/slpkbt)**. Engineered for heavy multiplayer servers (DarkRP, 80–120 players, 500–800 draw calls/frame, hundreds of addons, and thousands of Lua files) — delivering **+20–45% higher FPS**, **smoother 1% Low frametimes**, **accelerated EXE-to-Menu FastBoot**, and **up to 5.9x faster Workshop extraction** with **zero visual quality loss** out of the box.
 
-Zero original game DLLs are modified on disk. Install in one command, hot-switch presets in-game with **`F8`**, inspect live 1% Low telemetry with **`F9`**, and uninstall cleanly anytime.
+Zero original game DLLs are modified on disk. Install in one command, inspect live 1% Low telemetry with **`F11`**, hot-switch presets in-game with **`Shift+F11`**, toggle the live Loading Telemetry HUD with **`Ctrl+F11`**, and uninstall cleanly anytime.
 
 ---
 
@@ -34,17 +34,18 @@ Zero original game DLLs are modified on disk. Install in one command, hot-switch
 
 ---
 
-## What GModTurbo v3.0 Fixes Natively
+## What GModTurbo v3.1 Fixes Natively
 
-| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.0 |
+| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.1 |
 | :--- | :--- |
+| **Slow cold startup (EXE → Main Menu)** — 130 MB `libcef.dll`, game DLLs & VPKs load synchronously; `cl_forcepreload` stalls the main thread | **FastBoot Engine**: 6-thread parallel NVMe OS page-cache prewarmer (~175 MB overlapped with Vulkan init), keeps Chromium on P-cores until a server is joined, enables async model/mesh/anim/vcollide loading (`mod_load_*_async 1`, `filesystem_use_overlapped_io 1`, `datacachesize 256`, `cl_forcepreload 0`) |
 | **Single-threaded DX9 driver overhead** — thousands of DarkRP draw calls choke one CPU core | Bundles **DXVK 3.2 (Direct3D 9 → Vulkan 1.3)** tuned for Source (`GPL`, `NvLowLatency2`, `cachedWriteOnlyBuffers`, `deviceLocalConstantBuffers`) with **automatic Vulkan runtime detection** & seamless fallback to `System32\d3d9.dll` |
 | **Redundant D3D9 state & shader constant uploads** (~150–230k calls/sec on DarkRP) | VTable hook on `IDirect3DDevice9/Ex` with **L1 POD State-Cache** (`SetRenderState`, `SetSamplerState`, `SetTextureStageState`, `SetFVF`, `SetViewport`, `SetScissorRect`) + **bitwise-exact L1 Shader Constant Cache** (`SetVertexShaderConstantF` / `SetPixelShaderConstantF`), 100% coherent with `SetRenderTarget`, `Reset`, and `IDirect3DStateBlock9::Apply` |
-| **Hardcoded 4-thread `CGlobalThreadPool` cap** in `vstdlib.dll` (`mov dword ptr [rsp+0x24], 4`) | Wildcard signature patch unlocks the thread pool cap in memory to match your physical P-cores (`6–12` workers) |
-| **Hybrid CPU (P-core / E-core) mis-scheduling** & heavy Chromium/DHTML menus | Auto-detects P-cores & E-cores via `GetLogicalProcessorInformationEx`; pins Main & Render threads to distinct physical P-cores, moves `libcef.dll` / Chromium `--type=renderer` subprocesses and audio to E-cores (`BELOW_NORMAL`), sets `0.5ms` timer resolution |
-| **Tiny LuaJIT 2.1 limits (`512 KB` mcode) & 50–250ms GC stutters** | Hooks `CLuaShared::CreateLuaInterface` → `CLuaInterface::Init` & `CLuaInterface::Cycle` (Main Thread): boosts `maxmcode` to **16 MB**, `maxtrace` to **8000**, and runs **Frame-Budgeted incremental GC (`≤ 0.35ms` on fast frames only)** with **zero `_G` footprint** |
-| **Sequential 1-by-1 Workshop downloads & single-threaded LZMA extraction** | **WorkshopTurbo**: RTTI-hooks `CServerAddons::Think`, queues all missing server addons in Steam UGC in FIFO order (keeping #1 pinned at top priority), and pre-extracts legacy `*_legacy.bin` archives in **up to 12 parallel threads** via native C 7-Zip `LzmaDec` with exact `GMAD` timestamp stamping and atomic `MoveFileExW` |
-| **Throttled `CNetChan` Lua file downloads** (`rate 100000`, `net_splitpacket_maxrate 80000`) | Native `VEngineCvar007` / `VEngineCvar004` enforcer maximizes `rate` / `net_splitpacket_maxrate` to `1 MB/s`, `net_splitrate 4`, `net_queued_packet_thread 1`, and enables the verified multicore render pipeline (`gmod_mcore_test 1`, `mat_queue_mode 2`, `cl_threaded_bone_setup 1`) |
+| **Dual hardcoded `vstdlib.dll` ThreadPool caps** (`CThreadPool::Start` clamps to **3**, `CGlobalThreadPool::Start` caps at **4**) | Dual wildcard signature patch bypasses both the 3-thread clamp and 4-thread cap in memory — unlocking **6–12 real worker threads** on modern CPUs |
+| **Hybrid CPU (P-core / E-core) mis-scheduling** & heavy in-game Chromium/DHTML menus | Auto-detects P-cores & E-cores via `GetLogicalProcessorInformationEx`; pins Main & Render threads to distinct physical P-cores, moves Chromium/DHTML subprocesses to E-cores (`BELOW_NORMAL`) **only while in-game**, sets `0.5ms` timer resolution |
+| **Tiny LuaJIT 2.1 limits (`512 KB` mcode) & 50–250ms GC stutters** | Hooks `CLuaShared::Create`/`Close` → `CLuaInterface::Init` & `CLuaInterface::Cycle` (Main Thread): boosts `maxmcode` to **16 MB**, `maxtrace` to **8000**, and runs **Frame-Budgeted incremental GC (`≤ 0.35ms` on fast frames only)** with **zero `_G` footprint** |
+| **Sequential 1-by-1 Workshop downloads & single-threaded LZMA extraction** | **WorkshopTurbo + Live Loading HUD**: RTTI-hooks `CServerAddons::Think`, queues all missing server addons in Steam UGC in FIFO order (keeping #1 pinned at top priority), pre-extracts legacy `*_legacy.bin` archives in **up to 12 parallel threads** via native C 7-Zip `LzmaDec`, and renders a sleek native D3D9 telemetry card right above GMod's loading box (live NET MB/s, ISP %, sparkline, unpack speed & per-thread LEDs) |
+| **Slow `Downloaded X of 1399 Lua files`** — throttled `CNetChan` + 1,000+ synchronous main-thread NTFS/Defender `cache/lua` disk writes | **LuaCacheTurbo + NetworkTurbo**: maximizes `rate` / `net_splitpacket_maxrate` to `1 MB/s` & `net_maxfragments 24576`, hooks `CLuaDatapack::SetFileContents` to offload all `garrysmod/cache/lua/*.lua` writes to a **4-thread background I/O pool** (0ms main-thread disk freeze), and shows live `LUA X/Y` + `files/s` on the Loading HUD |
 
 ---
 
@@ -86,8 +87,10 @@ Or delete `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, and `gmod_turbo.ini` from `<
 
 ## In-Game Controls, Presets & Verification
 
-- **`F8`** — Hot-reload `gmod_turbo.ini` and apply preset changes live without restarting Garry's Mod.
-- **`F9`** — Print live status card to the GMod console (FPS, **1% Low FPS**, DrawCalls/f, StateCache %, ShaderConstCache %, ThreadPool workers, LuaJIT GC steps, Workshop stats).
+- **`F11`** — Print live status card to the GMod console (FPS, **1% Low FPS**, DrawCalls/f, StateCache %, ShaderConstCache %, ThreadPool workers, FastBoot MB/ms, LuaJIT GC steps, Workshop stats).
+- **`Shift + F11`** — Hot-reload `gmod_turbo.ini` and apply preset changes live without restarting Garry's Mod *(zero conflict with stock GMod F1–F10 binds or Steam F12)*.
+- **`Ctrl + F11`** — Toggle/pin the native **Loading Telemetry HUD** card anytime *(auto-appears directly above GMod's Workshop & Lua loading dialog and fades out smoothly when done)*.
+- **Optional Steam Launch Options for even faster boot:** `-novid -nojoy -nohltv -nosteamcontroller`
 - **Telemetry log:** `<GarrysMod>\bin\win64\gmod_turbo.log` (auto-creates `gmod_turbo.ini` if missing).
 
 | Preset | Visual Impact | What It Does |

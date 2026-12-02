@@ -46,14 +46,21 @@ struct TurboConfig {
     // Multi-threaded Workshop Downloader & LZMA Pre-Extractor
     bool enable_workshop_turbo = true;
     int  workshop_extract_threads = 0; // 0 = auto (up to 12 threads)
+    bool show_loading_hud = true;      // Native D3D9 overlay above GMod's Workshop loading bar
+    int  net_speed_mbps = 0;           // 0 = auto ISP tier scale, or exact Mbps (e.g. 100/300/500/1000)
 
-    // Network & Lua file download throughput (CNetChan)
+    // Network & Lua file download throughput (CNetChan + Async Lua Cache)
     bool enable_network_turbo = true;
+    bool enable_async_lua_cache = true;
+
+    // FastBoot (EXE -> Main Menu acceleration)
+    bool enable_fast_boot = true;
+    bool enable_async_asset_load = true;
 
     // Telemetry & hotkeys
     bool log_stats = true;
     bool print_console_banner = true;
-    bool enable_hotkeys = true; // F8 = hot-reload ini, F9 = print live stats to console
+    bool enable_hotkeys = true; // F11 = live stats, Shift+F11 = hot-reload ini
     int  stats_interval_sec = 10;
 };
 
@@ -70,21 +77,50 @@ struct TurboStats {
     std::atomic<uint32_t> threadpool_threads{0};
     std::atomic<uint64_t> workshop_queued{0};
     std::atomic<uint64_t> workshop_extracted{0};
+    std::atomic<uint64_t> lua_files_cached_async{0};
+    std::atomic<uint64_t> prewarmed_mb{0};
+    std::atomic<double>   prewarm_ms{0.0};
     std::atomic<double>   last_avg_fps{0.0};
     std::atomic<double>   last_low1_fps{0.0};
     std::atomic<double>   last_avg_draws{0.0};
     std::atomic<bool>     dxvk_active{false};
 };
 
-extern TurboConfig g_cfg;
-extern TurboStats  g_stats;
-extern wchar_t     g_moduleDir[MAX_PATH];
+struct WorkshopHudState {
+    std::atomic<uint64_t> last_active_tick{0};
+    std::atomic<uint32_t> queue_remaining{0};
+    std::atomic<uint32_t> session_total{0};
+    std::atomic<uint32_t> dl_active{0};
+    std::atomic<uint32_t> dl_pending{0};
+    std::atomic<uint32_t> dl_ready{0};
+    std::atomic<uint32_t> extract_workers_total{0};
+    std::atomic<uint32_t> extract_workers_mask{0};
+    std::atomic<uint32_t> extract_queue_size{0};
+    std::atomic<uint32_t> session_extracted{0};
+    std::atomic<uint64_t> extract_bytes_out{0};
+    // Lua file download + Async Lua Cache Writer telemetry
+    std::atomic<uint64_t> lua_last_tick{0};
+    std::atomic<uint32_t> lua_done{0};
+    std::atomic<uint32_t> lua_total{0};
+    std::atomic<uint32_t> lua_cache_workers_total{0};
+    std::atomic<uint32_t> lua_cache_workers_mask{0};
+    std::atomic<uint32_t> lua_cache_queue_size{0};
+    std::atomic<uint32_t> lua_cache_written{0};
+    std::atomic<uint64_t> lua_bytes_written{0};
+    std::atomic<bool>     pinned_visible{false};
+};
+
+extern TurboConfig      g_cfg;
+extern TurboStats       g_stats;
+extern WorkshopHudState g_hud;
+extern wchar_t          g_moduleDir[MAX_PATH];
 
 const char* TurboPresetName(TurboPreset p);
 void TurboLogInit();
 void TurboLog(const char* fmt, ...);
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
+void FastBoot_StartPrewarmAsync();
 void EnginePatch_Init();
 void EnginePatch_OnPresent(DWORD renderThreadId);
 void EnginePatch_OnHotReloadMainThread();
@@ -94,3 +130,8 @@ void EnginePatch_Shutdown();
 // Workshop Turbo module
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_Shutdown();
+
+// Native D3D9 Loading & Network Telemetry HUD Overlay
+void LoadingHud_Render(void* pD3DDevice9);
+void LoadingHud_OnReset();
+void LoadingHud_Shutdown();

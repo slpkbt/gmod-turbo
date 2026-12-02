@@ -37,7 +37,7 @@
   <rect x="0.5" y="0.5" width="939" height="439" rx="14" fill="url(#bg)" stroke="#30363d"/>
 
   <!-- Header -->
-  <text x="28" y="36" class="t">GModTurbo x64 v3.0 — Zero-Loss &amp; DarkRP Performance</text>
+  <text x="28" y="36" class="t">GModTurbo x64 v3.1 — FastBoot, Zero-Loss &amp; DarkRP Performance</text>
   <text x="28" y="55" class="sub">CPU-bound DarkRP reference (80–120 players, 500–780 draw calls/frame, i5-13600KF + RTX 5060) • Higher FPS / Lower ms is better</text>
 
   <rect x="732" y="18" width="180" height="32" rx="16" fill="url(#pill)"/>
@@ -123,15 +123,15 @@
 
   <!-- Box 3: Engine Unlocks -->
   <rect x="580" y="322" width="332" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="596" y="342" class="lbl">Native Engine Limits Unlocked</text>
-  <text x="596" y="362" class="sm">vstdlib ThreadPool / LuaJIT mcode</text>
-  <text x="896" y="362" text-anchor="end" class="vm">4→12T / 512KB→16MB</text>
-  <text x="596" y="381" class="sm">D3D9 L1 Cache (States + Constants)</text>
-  <text x="896" y="381" text-anchor="end" class="vq">VS/PS ConstF + VP/Scissor</text>
-  <text x="596" y="399" class="sm">CNetChan Lua Download Bandwidth</text>
-  <text x="896" y="399" text-anchor="end" class="vm">100 KB/s → 1 MB/s</text>
+  <text x="596" y="342" class="lbl">Native Engine &amp; FastBoot Unlocks</text>
+  <text x="596" y="362" class="sm">vstdlib ThreadPool (3 &amp; 4 caps)</text>
+  <text x="896" y="362" text-anchor="end" class="vm">3 → 8–12 workers</text>
+  <text x="596" y="381" class="sm">FastBoot NVMe Prewarm + AsyncIO</text>
+  <text x="896" y="381" text-anchor="end" class="vq">175 MB in 6 threads</text>
+  <text x="596" y="399" class="sm">LuaJIT mcode / CNetChan Lua rate</text>
+  <text x="896" y="399" text-anchor="end" class="vm">16 MB / 1 MB/s</text>
 
   <!-- Footer -->
-  <text x="28" y="428" class="sm">GModTurbo x64 v3.0 • Developed by @slpkbt (github.com/slpkbt/gmod-turbo)</text>
+  <text x="28" y="428" class="sm">GModTurbo x64 v3.1 • Developed by @slpkbt (github.com/slpkbt/gmod-turbo)</text>
   <text x="912" y="428" text-anchor="end" class="sm">Real gains depend on server Lua &amp; CPU headroom</text>
 </svg>

@@ -61,17 +61,24 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — Zero-Loss Performance & Full Automation
+            ## GModTurbo x64 ${{ github.ref_name }} — FastBoot, Real 8–12 ThreadPool Unlock & Stability Fixes
 
-            Native C++20 drop-in performance & loading optimizer for **Garry's Mod (`x86-64`)** — **+20% to +45% FPS** and dramatically higher **1% Low** frametime stability on heavy DarkRP servers with **zero visual quality loss** in the default `Quality` preset.
+            Native C++20 drop-in performance & loading optimizer for **Garry's Mod (`x86-64`)** — **+20% to +45% FPS**, **faster EXE-to-Menu FastBoot**, **up to 5.9x faster Workshop LZMA extraction**, and **zero visual quality loss** in the default `Quality` preset.
 
-            ### What's New in v3.0
-            - **Zero-Loss Quality Presets (`Preset=Quality | Balanced | MaxFPS`)** — `Quality` is now default: keeps full shadows, water reflections, and facial animations untouched while running all native engine optimizations
-            - **Expanded D3D9 L1 Cache** — adds bitwise-exact `SetVertexShaderConstantF` / `SetPixelShaderConstantF` constant deduplication + `SetViewport` / `SetScissorRect` caching (fully coherent with `SetRenderTarget` and `IDirect3DStateBlock9::Apply`)
-            - **Frame-Budgeted LuaJIT 2.1 GC** — hooks `CLuaInterface::Cycle` (Main Thread) to run incremental GC steps inside a strict `350 µs` budget on fast frames only, eliminating 50–250ms DarkRP GC stutter spikes
-            - **True 1% Low FPS Telemetry & Live Hotkeys** — press **`F8`** in-game to hot-reload `gmod_turbo.ini` & switch presets live, or **`F9`** to print live FPS / 1% Low / Cache % / ThreadPool / Workshop stats to the console
-            - **Full Automation** — one-line PowerShell installer (`web_install.ps1`) with SHA256 verification, auto Vulkan runtime detection, auto `gmod_turbo.ini` generation, and optional Windows Defender cache exclusions
-            - **Core Stack Included** — DXVK 3.2 Vulkan backend, `vstdlib.dll` 4-thread cap unlock (`4 → 8–12`), Hybrid P/E-core scheduler + Chromium demotion, LuaJIT 16MB `maxmcode`, 12-thread parallel Workshop LZMA pre-extractor, and `CNetChan` 1 MB/s Lua download boost
+            ### What's New in v3.1
+            - **Live Native D3D9 Loading Telemetry HUD (directly above GMod's loading box):**
+              - Displays real-time physical NIC download speed (`MB/s` & `Mbps`, immune to VPN double-counting), auto-scaled ISP load `%`, live scrolling 32-sample sparkline, active LZMA unpack speed (`MB/s`), and glowing per-thread activity LEDs (`THREADS X/12`)
+              - Automatically switches to **Lua Files mode** (`LUA X / Y`, `files/s`, async disk queue) during Lua downloads; fades out smoothly when finished (toggle/pin anytime with **`Ctrl+F11`**)
+            - **LuaCacheTurbo (Accelerates `Downloaded X of 1399 Lua files`):**
+              - Hooks `CLuaDatapack::SetFileContents` network call-site to offload all `garrysmod/cache/lua/<sha256>.lua` disk writes to a **4-thread background I/O pool**, eliminating 1,000+ synchronous main-thread NTFS/Defender stalls while writing 100% byte-identical cache files
+              - Restores full `net_maxfragments 24576` alongside `rate 1048576` & `net_splitpacket_maxrate 1048576`
+            - **FastBoot Engine (EXE → Main Menu Acceleration):**
+              - 6-thread parallel NVMe OS Page-Cache Prewarmer (~175 MB of `libcef.dll`, `client.dll`, `server.dll`, `menusystem.dll`, and VPKs pre-read concurrently while Vulkan initializes)
+              - **Smart Chromium Boot Boost:** keeps Chromium/CEF on full P-cores during startup so the Main Menu loads instantly, then demotes Chromium/DHTML to E-cores only after joining a server (`CLuaShared::Create`/`Close` lifecycle hooks)
+              - **Async Source Asset Loading:** enables `mod_load_anims_async 1`, `mod_load_mesh_async 1`, `mod_load_vcollide_async 1`, `mod_forcedata 0`, `datacachesize 256`, `filesystem_use_overlapped_io 1`, `filesystem_max_stdio_read 64`, and disables slow synchronous `cl_forcepreload 0`
+            - **Dual `vstdlib.dll` ThreadPool Cap Bypass (`3 → 8–12` real workers):** bypasses the hidden 3-thread clamp in `CThreadPool::Start` in addition to `CGlobalThreadPool::Start`'s 4-thread cap
+            - **Server-Join Stability Fix:** eliminated `engine.dll` map-transition Render Thread race by switching to map-safe `mat_queue_mode -1` (with `gmod_mcore_test 1`), removing unstable `r_queued_post_processing`/`r_queued_decals`, and scoping Frame-Budgeted GC strictly to the live CLIENT state
+            - **Conflict-Free Hotkeys:** moved hotkeys from `F8`/`F9` (which conflicted with stock `bind F8 "load quick"`) to **`F11`** (Live Stats), **`Shift+F11`** (Hot-Reload INI), and **`Ctrl+F11`** (Toggle Loading HUD) with foreground window guard + 500ms debounce
 
             ### One-Line Install (Windows PowerShell)
             ```powershell

@@ -83,12 +83,15 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v3.0 Configuration (auto-generated)\n"
-        "; Hotkeys in-game: F8 = Hot-Reload INI | F9 = Print Live FPS & Cache Stats\n"
+        "; GModTurbo x64 v3.1 Configuration (auto-generated)\n"
+        "; Hotkeys: F11 = Stats | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Toggle HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
         "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive)\n"
         "Preset=Quality\n\n"
+        "[FastBoot]\n"
+        "EnablePageCachePrewarm=1\n"
+        "EnableAsyncAssetLoad=1\n\n"
         "[Render]\n"
         "UseDXVK=1\n"
         "EnableStateCache=1\n"
@@ -113,9 +116,12 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "Disable3DSky=0\n\n"
         "[Workshop]\n"
         "EnableParallelDownload=1\n"
-        "ExtractThreads=0\n\n"
+        "ExtractThreads=0\n"
+        "ShowLoadingHUD=1\n"
+        "NetSpeedMbps=0\n\n"
         "[Network]\n"
-        "EnableFastLuaDownload=1\n\n"
+        "EnableFastLuaDownload=1\n"
+        "EnableAsyncLuaCache=1\n\n"
         "[Telemetry]\n"
         "LogStats=1\n"
         "PrintConsoleBanner=1\n"
@@ -170,8 +176,14 @@ void TurboLoadConfig() {
 
     g_cfg.enable_workshop_turbo       = ReadIniBool(iniPath, L"Workshop",  L"EnableParallelDownload", true);
     g_cfg.workshop_extract_threads    = ReadIniInt (iniPath, L"Workshop",  L"ExtractThreads", 0);
+    g_cfg.show_loading_hud            = ReadIniBool(iniPath, L"Workshop",  L"ShowLoadingHUD", true);
+    g_cfg.net_speed_mbps              = ReadIniInt (iniPath, L"Workshop",  L"NetSpeedMbps", 0);
 
     g_cfg.enable_network_turbo        = ReadIniBool(iniPath, L"Network",   L"EnableFastLuaDownload", true);
+    g_cfg.enable_async_lua_cache      = ReadIniBool(iniPath, L"Network",   L"EnableAsyncLuaCache", true);
+
+    g_cfg.enable_fast_boot            = ReadIniBool(iniPath, L"FastBoot",  L"EnablePageCachePrewarm", true);
+    g_cfg.enable_async_asset_load     = ReadIniBool(iniPath, L"FastBoot",  L"EnableAsyncAssetLoad", true);
 
     g_cfg.log_stats                   = ReadIniBool(iniPath, L"Telemetry", L"LogStats", true);
     g_cfg.print_console_banner        = ReadIniBool(iniPath, L"Telemetry", L"PrintConsoleBanner", true);
@@ -244,9 +256,15 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v3.0 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v3.1 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
+
+    // Start parallel NVMe OS page-cache prewarm for libcef/client/menusystem/VPKs IMMEDIATELY
+    // so disk I/O overlaps 100% with Vulkan/DXVK initialization!
+    if (g_cfg.enable_fast_boot) {
+        FastBoot_StartPrewarmAsync();
+    }
 
     if (g_cfg.use_dxvk) {
         if (!IsVulkanRuntimePresent()) {
@@ -457,22 +475,26 @@ static FnPresentEx          g_origPresentEx         = nullptr;
 static FnResetEx            g_origResetEx           = nullptr;
 
 static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+    LoadingHud_OnReset();
     g_cache.Invalidate();
     return g_origReset(dev, pp);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode) {
+    LoadingHud_OnReset();
     g_cache.Invalidate();
     return g_origResetEx(dev, pp, mode);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
     EnginePatch_OnPresent(GetCurrentThreadId());
+    LoadingHud_Render(dev);
     return g_origPresent(dev, src, dst, wnd, dirty);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags) {
     EnginePatch_OnPresent(GetCurrentThreadId());
+    LoadingHud_Render(dev);
     return g_origPresentEx(dev, src, dst, wnd, dirty, flags);
 }
 
@@ -830,6 +852,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         wchar_t* slash = wcsrchr(g_moduleDir, L'\\');
         if (slash) *slash = L'\0';
     } else if (reason == DLL_PROCESS_DETACH) {
+        LoadingHud_Shutdown();
         EnginePatch_Shutdown();
     }
     return TRUE;
