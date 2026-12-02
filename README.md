@@ -24,6 +24,10 @@ Zero original game DLLs are modified on disk. Install in one command, open the *
 | **1% Low FPS (Frame-Budgeted LuaJIT GC)** | 46 FPS | **64 FPS (+39%)** | **72 FPS (+57%)** |
 | **Workshop Legacy LZMA Extract (500 MB)** | ~14.2s (1 thread) | **2.4s (12 threads — 5.9x faster)** | **2.4s (12 threads — 5.9x faster)** |
 
+### Live In-Game `net_graph` Proof (`v3.2.0` — 1251 FPS)
+
+![GModTurbo x64 v3.2 Live 1251 FPS](assets/fps_1251.png)
+
 > Actual gains depend on server Lua optimization and CPU headroom; the largest improvements happen on heavily populated CPU-bound DarkRP servers where Source Engine stalls on DX9 draw calls, single-thread scheduling, and LuaJIT mcode/GC spikes.
 
 ---
