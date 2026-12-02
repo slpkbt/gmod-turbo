@@ -63,6 +63,8 @@ Copy-Item (Join-Path $Root "scripts\install.ps1")      (Join-Path $DistDir "inst
 Copy-Item (Join-Path $Root "scripts\uninstall.ps1")    (Join-Path $DistDir "uninstall.ps1") -Force
 Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "README.md") -Force
 Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
+New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
+Copy-Item (Join-Path $Root "assets\benchmark.svg")     (Join-Path $DistDir "assets\benchmark.svg") -Force
 
 Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $BinDir "d3d9_proxy.lib") -ErrorAction SilentlyContinue
