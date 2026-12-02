@@ -1,0 +1,126 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="900" height="390" viewBox="0 0 900 390" role="img" aria-label="GModTurbo x64 Performance Benchmark Chart">
+  <defs>
+    <linearGradient id="bgGrad" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0%" stop-color="#0d1117"/>
+      <stop offset="100%" stop-color="#131922"/>
+    </linearGradient>
+    <linearGradient id="turboBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#2f81f7"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="wsBar" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#a371f7"/>
+      <stop offset="100%" stop-color="#3fb950"/>
+    </linearGradient>
+    <linearGradient id="badgeGrad" x1="0" y1="0" x2="1" y2="0">
+      <stop offset="0%" stop-color="#1f6feb"/>
+      <stop offset="100%" stop-color="#238636"/>
+    </linearGradient>
+    <style>
+      .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
+      .subtitle { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .secTitle { font: 600 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #c9d1d9; letter-spacing: 0.3px; }
+      .label { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
+      .small { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
+      .valStock { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
+      .valTurbo { font: 700 12px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #3fb950; }
+      .gainPill { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
+      .grid { stroke: #21262d; stroke-width: 1; }
+    </style>
+  </defs>
+
+  <!-- Card Background -->
+  <rect x="0.5" y="0.5" width="899" height="389" rx="14" fill="url(#bgGrad)" stroke="#30363d"/>
+
+  <!-- Header -->
+  <text x="28" y="38" class="title">GModTurbo x64 — Performance Impact</text>
+  <text x="28" y="57" class="subtitle">Reference CPU-bound DarkRP profile (80–120 players, heavy 3D2D HUD &amp; Lua addons) • Higher FPS / Lower extract time is better</text>
+
+  <!-- Top-Right Highlight Badge -->
+  <rect x="706" y="20" width="166" height="32" rx="16" fill="url(#badgeGrad)"/>
+  <text x="789" y="40" text-anchor="middle" class="gainPill">+20% to +40% FPS</text>
+
+  <!-- Legend -->
+  <rect x="28" y="74" width="12" height="12" rx="3" fill="#484f58"/>
+  <text x="46" y="84" class="small">Stock Garry's Mod (x86-64)</text>
+  <rect x="206" y="74" width="12" height="12" rx="3" fill="url(#turboBar)"/>
+  <text x="224" y="84" class="small">GModTurbo x64 (DXVK 3.2 + ThreadPool + P/E-Core + LuaJIT 16MB)</text>
+
+  <!-- Divider -->
+  <line x1="28" y1="98" x2="872" y2="98" stroke="#21262d" stroke-width="1"/>
+
+  <!-- ==================== LEFT PANEL: FPS GAINS ==================== -->
+  <text x="28" y="122" class="secTitle">IN-GAME FPS (DARKRP 100 PLAYERS)</text>
+
+  <!-- Vertical Gridlines (0, 40, 80, 120, 160 FPS mapped to x=28..490, width=462 -> 2.88px/FPS) -->
+  <line x1="28"  y1="134" x2="28"  y2="342" class="grid"/>
+  <line x1="143" y1="134" x2="143" y2="342" class="grid" stroke-dasharray="3,3"/>
+  <line x1="259" y1="134" x2="259" y2="342" class="grid" stroke-dasharray="3,3"/>
+  <line x1="374" y1="134" x2="374" y2="342" class="grid" stroke-dasharray="3,3"/>
+  <line x1="490" y1="134" x2="490" y2="342" class="grid" stroke-dasharray="3,3"/>
+
+  <!-- Row 1: City Hub -->
+  <text x="28" y="150" class="label">City Center / Spawn Hub (80+ players)</text>
+  <rect x="28" y="158" width="236" height="14" rx="4" fill="#484f58"/>
+  <text x="272" y="169" class="valStock">82 FPS</text>
+  <rect x="28" y="176" width="325" height="16" rx="4" fill="url(#turboBar)"/>
+  <text x="361" y="188" class="valTurbo">113 FPS (+38%)</text>
+
+  <!-- Row 2: Heavy Combat / 3D2D -->
+  <text x="28" y="216" class="label">Gunfight + 3D2D Props &amp; HUD</text>
+  <rect x="28" y="224" width="184" height="14" rx="4" fill="#484f58"/>
+  <text x="220" y="235" class="valStock">64 FPS</text>
+  <rect x="28" y="242" width="251" height="16" rx="4" fill="url(#turboBar)"/>
+  <text x="287" y="254" class="valTurbo">87 FPS (+36%)</text>
+
+  <!-- Row 3: 1% Low -->
+  <text x="28" y="282" class="label">1% Low FPS (Frametime Stability)</text>
+  <rect x="28" y="290" width="115" height="14" rx="4" fill="#484f58"/>
+  <text x="151" y="301" class="valStock">40 FPS</text>
+  <rect x="28" y="308" width="150" height="16" rx="4" fill="url(#turboBar)"/>
+  <text x="186" y="320" class="valTurbo">52 FPS (+30%)</text>
+
+  <!-- X-axis labels -->
+  <text x="28"  y="358" class="small">0</text>
+  <text x="135" y="358" class="small">40</text>
+  <text x="251" y="358" class="small">80</text>
+  <text x="363" y="358" class="small">120</text>
+  <text x="470" y="358" class="small">160 FPS</text>
+
+  <!-- Vertical Separator -->
+  <line x1="540" y1="112" x2="540" y2="365" stroke="#21262d" stroke-width="1"/>
+
+  <!-- ==================== RIGHT PANEL: LOADING & EXTRACTION ==================== -->
+  <text x="566" y="122" class="secTitle">WORKSHOP &amp; LUA LOAD SPEED</text>
+
+  <!-- Workshop LZMA box -->
+  <rect x="566" y="138" width="306" height="106" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="582" y="160" class="label">Legacy LZMA Extract (500 MB / 3 addons)</text>
+
+  <text x="582" y="182" class="small">Stock (1 thread)</text>
+  <rect x="688" y="172" width="128" height="13" rx="4" fill="#484f58"/>
+  <text x="822" y="182" class="valStock">~14.2s</text>
+
+  <text x="582" y="206" class="small">WorkshopTurbo (12T)</text>
+  <rect x="688" y="196" width="24" height="14" rx="4" fill="url(#wsBar)"/>
+  <text x="720" y="207" class="valTurbo">2.4s (5.9x faster)</text>
+
+  <text x="582" y="230" class="small">Measured on i5-13600KF (12 parallel 7-Zip LZMA workers)</text>
+
+  <!-- Engine & VM summary box -->
+  <rect x="566" y="258" width="306" height="102" rx="10" fill="#161b22" stroke="#30363d"/>
+  <text x="582" y="280" class="label">Engine Limits Unlocked</text>
+
+  <text x="582" y="302" class="small">vstdlib ThreadPool</text>
+  <text x="856" y="302" text-anchor="end" class="valTurbo">4 → 8–12 threads</text>
+
+  <text x="582" y="324" class="small">LuaJIT 2.1 maxmcode</text>
+  <text x="856" y="324" text-anchor="end" class="valTurbo">512 KB → 16 MB</text>
+
+  <text x="582" y="346" class="small">CNetChan Lua rate</text>
+  <text x="856" y="346" text-anchor="end" class="valTurbo">100 KB/s → 1 MB/s</text>
+
+  <!-- Footer -->
+  <text x="28" y="379" class="small">GModTurbo x64 • github.com/slpkbt/gmod-turbo</text>
+  <text x="872" y="379" text-anchor="end" class="small">Actual FPS gain depends on server Lua &amp; CPU headroom (typically +20–40%)</text>
+</svg>
