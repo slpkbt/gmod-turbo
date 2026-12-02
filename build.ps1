@@ -34,6 +34,9 @@ $Src1   = Join-Path $Root "src\d3d9_proxy.cpp"
 $Src2   = Join-Path $Root "src\engine_patch.cpp"
 $Src3   = Join-Path $Root "src\workshop_turbo.cpp"
 $Src4   = Join-Path $Root "src\loading_hud.cpp"
+$Src5   = Join-Path $Root "src\mem_turbo.cpp"
+$Src6   = Join-Path $Root "src\render_turbo.cpp"
+$Src7   = Join-Path $Root "src\turbo_menu.cpp"
 $LzmaC  = Join-Path $Root "third_party\lzma\LzmaDec.c"
 $LzmaO  = Join-Path $Root "third_party\lzma\LzmaDec.o"
 $Def    = Join-Path $Root "src\d3d9.def"
@@ -49,7 +52,7 @@ Write-Host "[build] Compiling native x64 d3d9.dll..."
     -target x86_64-windows-gnu `
     -O3 -std=c++20 -DNDEBUG `
     -shared `
-    $Src1 $Src2 $Src3 $Src4 $LzmaO $Def `
+    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $LzmaO $Def `
     -lwinmm -lkernel32 -luser32 -ladvapi32 -lgdi32 -liphlpapi `
     -o $OutDll
 

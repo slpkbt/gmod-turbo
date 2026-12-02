@@ -109,10 +109,10 @@ if ($AddDefenderExclusion) {
 
 Write-Host ""
 if ($needsRestart) {
-    Write-Host "GModTurbo v3.1 installed (hot-replaced) — RESTART Garry's Mod to activate."
+    Write-Host "GModTurbo v3.2 installed (hot-replaced) — RESTART Garry's Mod to activate."
 } else {
-    Write-Host "GModTurbo v3.1 installed successfully to: $TargetWin64"
+    Write-Host "GModTurbo v3.2 installed successfully to: $TargetWin64"
 }
-Write-Host "In-game hotkeys: F11 = Stats | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Toggle Loading HUD"
+Write-Host "In-game hotkeys: F11 = Interactive Control Menu | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin Loading HUD"
 Write-Host "Optional Steam Launch Options for even faster boot: -novid -nojoy -nohltv -nosteamcontroller"
 Write-Host "Telemetry log:   $TargetWin64\gmod_turbo.log"

@@ -466,14 +466,21 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     }
 }
 
+static std::atomic<bool> g_pendingApplyCVars{false};
+
+void EnginePatch_RequestApplyCVars() {
+    g_pendingApplyCVars.store(true, std::memory_order_release);
+}
+
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v3.1] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ConstCache=%s | BudgetGC=%s",
+    TurboConsoleMsg("[GModTurbo v3.2] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ResCache=%s | BoneCache=%s | HiZ=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
-                    g_cfg.enable_shader_const_cache ? "ON" : "OFF",
-                    g_cfg.enable_frame_budget_gc ? "ON" : "OFF");
+                    g_cfg.enable_resource_cache ? "ON" : "OFF",
+                    g_cfg.enable_bone_cache ? "ON" : "OFF",
+                    g_cfg.enable_hiz_occlusion ? "ON" : "OFF");
 }
 
 void EnginePatch_PrintLiveStatus() {
@@ -482,13 +489,17 @@ void EnginePatch_PrintLiveStatus() {
     uint64_t stFilt = g_stats.state_calls_filtered.load(std::memory_order_relaxed);
     uint64_t cTot   = g_stats.const_calls_total.load(std::memory_order_relaxed);
     uint64_t cFilt  = g_stats.const_calls_filtered.load(std::memory_order_relaxed);
+    uint64_t rTot   = g_stats.res_calls_total.load(std::memory_order_relaxed);
+    uint64_t rFilt  = g_stats.res_calls_filtered.load(std::memory_order_relaxed);
     double stPct = stTot > 0 ? (100.0 * (double)stFilt / (double)stTot) : 0.0;
     double cPct  = cTot  > 0 ? (100.0 * (double)cFilt  / (double)cTot)  : 0.0;
+    double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v3.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
-        "  CPU: %uP/%uE | ThreadPool=%u workers | FastBoot=%lluMB (%.0fms) | StateCache=%.1f%% | ConstCache=%.1f%%\n"
-        "  LuaJIT: %llu states (%dMB mcode, %llu GC steps) | Workshop: %llu queued, %llu extracted",
+        "[GModTurbo v3.2] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
+        "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | Shadows=%llu | Slab=%llu\n"
+        "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
         TurboPresetName(g_cfg.preset),
         g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
         g_stats.last_avg_fps.load(std::memory_order_relaxed),
@@ -498,12 +509,18 @@ void EnginePatch_PrintLiveStatus() {
         g_stats.threadpool_threads.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
         g_stats.prewarm_ms.load(std::memory_order_relaxed),
-        stPct, cPct,
+        stPct, cPct, rPct,
+        (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.hiz_occluder_tris.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.luajit_states_patched.load(std::memory_order_relaxed),
         g_cfg.luajit_maxmcode_kb / 1024,
         (unsigned long long)g_stats.luajit_gc_steps.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.workshop_queued.load(std::memory_order_relaxed),
-        (unsigned long long)g_stats.workshop_extracted.load(std::memory_order_relaxed));
+        (unsigned long long)g_stats.workshop_extracted.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.lua_files_cached_async.load(std::memory_order_relaxed));
 }
 
 // ---------------------------------------------------------------------------
@@ -641,14 +658,19 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    // 2. Main-Thread Hotkeys (F11 = Live Stats, Shift+F11 = Hot-Reload INI, Ctrl+F11 = Toggle HUD)
-    //    Zero conflict with stock GMod F1-F10 binds (F8=load quick) or Steam F12 screenshot!
-    //    Guarded by foreground window check + 500ms debounce so it never double-fires across Menu/Client states.
+    // 1b. Apply deferred CVar preset switches triggered from the F11 Control Menu safely on Main Thread
+    if (g_pendingApplyCVars.exchange(false, std::memory_order_acq_rel)) {
+        ApplyEngineCVarsMainThread("Menu-PresetSwitch");
+    }
+
+    // 2. Main-Thread Hotkeys (F11 = Toggle Control Menu, Shift+F11 = Hot-Reload INI, Ctrl+F11 = Toggle Loading HUD)
+    //    Zero conflict with stock GMod F1-F10 binds (F8=load quick, F10=quit) or Steam F12 screenshot!
+    //    Guarded by foreground window check + 350ms debounce so it never double-fires across Menu/Client states.
     if (g_cfg.enable_hotkeys) {
         bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
         if (f11 && !g_prevF11Down) {
             uint64_t nowMs = GetTickCount64();
-            if (nowMs - g_lastHotkeyTick >= 500) {
+            if (nowMs - g_lastHotkeyTick >= 350) {
                 DWORD fgPid = 0;
                 HWND fg = GetForegroundWindow();
                 if (fg) GetWindowThreadProcessId(fg, &fgPid);
@@ -659,12 +681,15 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                     if (ctrl) {
                         bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                         g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                        TurboConsoleMsg("[GModTurbo v3.1] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                        TurboConsoleMsg("[GModTurbo v3.2] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                                         next ? "ON" : "OFF");
                     } else if (shift) {
                         EnginePatch_OnHotReloadMainThread();
                     } else {
-                        EnginePatch_PrintLiveStatus();
+                        TurboMenu_Toggle();
+                        if (TurboMenu_IsOpen()) {
+                            EnginePatch_PrintLiveStatus();
+                        }
                     }
                 }
             }
@@ -864,6 +889,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     while (g_running.load(std::memory_order_relaxed)) {
         TryHookLuaShared();
         WorkshopTurbo_TryHook();
+        RenderTurbo_TryHook();
         if (tick % 4 == 0) {
             SweepThreadsAndSubprocesses();
             RefreshThreadPoolCount();
@@ -919,6 +945,7 @@ void EnginePatch_Init() {
     PatchGlobalThreadPool();
     TryHookLuaShared();
     WorkshopTurbo_TryHook();
+    RenderTurbo_TryHook();
     ApplyEngineCVarsMainThread("Startup");
 
     g_running.store(true, std::memory_order_release);
@@ -949,14 +976,13 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
         TurboConsoleMsg(
-            "[GModTurbo v3.1] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | LuaJIT=%dMB+BudgetGC | F11=Stats Shift+F11=Reload",
+            "[GModTurbo v3.2] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | F11=Control Menu | Shift+F11=Reload | Ctrl+F11=HUD",
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
             g_stats.threadpool_threads.load(),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
-            g_stats.prewarm_ms.load(std::memory_order_relaxed),
-            g_cfg.luajit_maxmcode_kb / 1024);
+            g_stats.prewarm_ms.load(std::memory_order_relaxed));
     }
 
     if (!g_cfg.log_stats) return;
@@ -998,10 +1024,13 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_stats.last_low1_fps.store(low1Fps, std::memory_order_relaxed);
         g_stats.last_avg_draws.store(drawsPerFrame, std::memory_order_relaxed);
 
-        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | ShaderConst: %.1f%% | Pool: %u | GCsteps: %llu",
+        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu | Shadows: %llu | Slab: %llu | Pool: %u",
                  fps, low1Fps, avgMs, g_worstFrameMs, drawsPerFrame, stPct, cPct,
-                 g_stats.threadpool_threads.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.luajit_gc_steps.load(std::memory_order_relaxed));
+                 (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
+                 g_stats.threadpool_threads.load(std::memory_order_relaxed));
 
         g_prevFrames        = frames;
         g_prevDrawCalls     = curDraws;
@@ -1026,5 +1055,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v3.1 shutdown complete.");
+    TurboLog("GModTurbo v3.2 shutdown complete.");
 }

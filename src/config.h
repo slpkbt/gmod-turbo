@@ -21,6 +21,13 @@ struct TurboConfig {
     bool use_dxvk = true;
     bool enable_state_cache = true;
     bool enable_shader_const_cache = true;
+    bool enable_resource_cache = true; // v3.2: SetTexture/VS/PS/Decl/Stream/Indices/ConstB cache
+
+    // v3.2 Deep Engine Optimizations (0% visual loss)
+    bool enable_slab_allocator = true; // tier0.dll g_pMemAlloc lock-free thread-local slab
+    bool enable_bone_cache = true;     // Adaptive C_BaseAnimating::SetupBones distance cache
+    bool enable_smart_shadows = true;  // Half-rate RTT shadow cache in Quality preset
+    bool enable_hiz_occlusion = true;  // Conservative BSP worldspawn software Hi-Z occlusion culler
 
     // CPU & Threading
     bool enable_threadpool_unlock = true;
@@ -71,7 +78,15 @@ struct TurboStats {
     std::atomic<uint64_t> state_calls_filtered{0};
     std::atomic<uint64_t> const_calls_total{0};
     std::atomic<uint64_t> const_calls_filtered{0};
+    std::atomic<uint64_t> res_calls_total{0};
+    std::atomic<uint64_t> res_calls_filtered{0};
     std::atomic<uint64_t> state_cache_invalidations{0};
+    std::atomic<uint64_t> bones_cached_hits{0};
+    std::atomic<uint64_t> bones_total_calls{0};
+    std::atomic<uint64_t> shadows_throttled{0};
+    std::atomic<uint64_t> hiz_culled_models{0};
+    std::atomic<uint64_t> hiz_occluder_tris{0};
+    std::atomic<uint64_t> slab_alloc_hits{0};
     std::atomic<uint64_t> luajit_states_patched{0};
     std::atomic<uint64_t> luajit_gc_steps{0};
     std::atomic<uint32_t> threadpool_threads{0};
@@ -120,10 +135,12 @@ void TurboLogInit();
 void TurboLog(const char* fmt, ...);
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
+void TurboSaveConfig();
 void FastBoot_StartPrewarmAsync();
 void EnginePatch_Init();
 void EnginePatch_OnPresent(DWORD renderThreadId);
 void EnginePatch_OnHotReloadMainThread();
+void EnginePatch_RequestApplyCVars();
 void EnginePatch_PrintLiveStatus();
 void EnginePatch_Shutdown();
 
@@ -135,3 +152,19 @@ void WorkshopTurbo_Shutdown();
 void LoadingHud_Render(void* pD3DDevice9);
 void LoadingHud_OnReset();
 void LoadingHud_Shutdown();
+
+// v3.2 Interactive F11 Control Menu Overlay
+void TurboMenu_Toggle();
+bool TurboMenu_IsOpen();
+void TurboMenu_Render(void* pD3DDevice9, HWND hWnd);
+void TurboMenu_OnReset();
+void TurboMenu_Shutdown();
+
+// v3.2 Lock-Free Slab Allocator (tier0.dll g_pMemAlloc)
+void MemTurbo_Init();
+void MemTurbo_Shutdown();
+
+// v3.2 Render Engine Optimizer (SetupBones Cache + Smart RTT Shadows + BSP Hi-Z Occlusion)
+void RenderTurbo_TryHook();
+void RenderTurbo_OnPresent();
+void RenderTurbo_Shutdown();
