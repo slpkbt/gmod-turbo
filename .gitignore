@@ -1,0 +1,14 @@
+# Build outputs & release bundles
+dist/
+*.o
+*.obj
+*.pdb
+*.lib
+*.exp
+*.log
+*.dxvk-cache
+*.turbo_old
+
+# Downloaded DXVK binaries (auto-fetched by build.ps1)
+third_party/dxvk/
+third_party/dxvk-*.tar.gz
