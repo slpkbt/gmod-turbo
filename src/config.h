@@ -69,6 +69,11 @@ struct TurboConfig {
     bool enable_fast_boot = true;
     bool enable_async_asset_load = true;
 
+    // v3.4 FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
+    bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
+    bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
+    bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional: skip FastDL .mp3/.wav music, keep all maps/models/materials)
+
     // Telemetry & hotkeys
     bool log_stats = true;
     bool print_console_banner = true;
@@ -100,6 +105,8 @@ struct TurboStats {
     std::atomic<uint64_t> lua_files_cached_async{0};
     std::atomic<uint64_t> servers_fast_loaded{0};
     std::atomic<uint64_t> servers_cached_count{0};
+    std::atomic<uint64_t> fastjoin_lua_prewarmed{0};
+    std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
     std::atomic<double>   last_avg_fps{0.0};
@@ -144,6 +151,7 @@ void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
 void TurboSaveConfig();
 void FastBoot_StartPrewarmAsync();
+void FastJoin_OnConnectStart();
 void EnginePatch_Init();
 void EnginePatch_OnPresent(DWORD renderThreadId);
 void EnginePatch_OnHotReloadMainThread();

@@ -508,6 +508,7 @@ static bool Hook_ServerAddons_Think(void* self) {
 
         uint32_t remaining = static_cast<uint32_t>(mysize) + (active ? 1u : 0u);
         if (remaining > 0 && remaining <= 2049) {
+            FastJoin_OnConnectStart();
             g_hud.last_active_tick.store(now, std::memory_order_relaxed);
             g_hud.queue_remaining.store(remaining, std::memory_order_relaxed);
             uint32_t prevTotal = g_hud.session_total.load(std::memory_order_relaxed);

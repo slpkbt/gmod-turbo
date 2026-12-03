@@ -1,4 +1,4 @@
-# GModTurbo x64 v3.3
+# GModTurbo x64 v3.4
 
 [![Author](https://img.shields.io/badge/author-%40slpkbt-24292f?style=flat-square&logo=github)](https://github.com/slpkbt)
 [![Release](https://img.shields.io/github/v/release/slpkbt/gmod-turbo?style=flat-square&color=1f6feb)](https://github.com/slpkbt/gmod-turbo/releases/latest)
@@ -38,10 +38,11 @@ Zero original game DLLs are modified on disk. Install in one command, open the *
 
 ---
 
-## What GModTurbo v3.3 Fixes Natively
+## What GModTurbo v3.4 Fixes Natively
 
-| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.3 |
+| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.4 |
 | :--- | :--- |
+| **Brutally slow server join (Connect → Spawn)** — `loading.lua` runs O(N²) `file.Exists` loops (50k+ stats), remote `sv_loadingurl` eats 40MB+ bandwidth/CPU, `snd_async_minsize 262144` blocks on every sound <256KB, `engine_no_focus_sleep 50` cuts Alt-Tab download speed 10x, `Starting Lua...` triggers dozens of GC sweeps, and `RequestFiles` cold-reads 2,000 `cache/lua` files on 1 thread | **FastJoin Engine (`v3.4`)**: kills `loading.lua` O(N²) disk-stat storm & throttles `DownloadingFile` IPC, skips heavy remote `sv_loadingurl` (`cl_enable_loadingurl 0`), pre-warms top 2,500 `cache/lua` files across **8 NVMe threads** on connect, defers LuaJIT GC (`LUA_GCSTOP`) during `Starting Lua...` until spawned, streams **100% of sounds & models asynchronously after spawn** (`snd_async_minsize 0`, `mat_levelflush 0`, `datacachesize 512`), kills Alt-Tab sleep (`engine_no_focus_sleep 0`, `net_maxcleartime 0`), plus opt-in `Skip FastDL Sounds` in `F11` menu |
 | **Painfully slow Server Browser** — servers trickle in 1-by-1 via 4,000 separate CEF JS IPC calls, AngularJS re-digests every 100ms, and Steam wastes 75% of its ping budget on 3,500 empty servers | **ServerBrowserTurbo (`v3.3`)**: injects Valve's `empty=1` populated-first filter into `SteamMatchMakingServers002`, runs a native non-blocking **Winsock2 UDP `A2S_INFO` pinger (~1,200 pps)** with persistent binary cache & Main Menu pre-warm, and batches up to **80 servers per single Chromium JS IPC call** with memoized `StripWeirdSymbols` (zero modified files!) |
 | **Leaky BSP PVS on huge DarkRP city maps** — renders players & props behind solid buildings | **Conservative BSP Hi-Z Software Occlusion Culler (`v3.2`)**: reads `worldspawn` solid walls from the active `.bsp` via `VFileSystem022`, rasterizes a `160×90` perspective-exact `1/W` depth buffer once per frame, and culls fully occluded models in `C_BaseAnimating::DrawModel` with exact `WorldToScreenMatrix` view-pass guards (0% water/mirror artifacts) |
 | **Expensive 144Hz skeletal `SetupBones` on distant entities** (25–40% of CPU frame time on 80–120 player DarkRP) | **Adaptive `SetupBones` Distance Cache (`v3.2`)**: RTTI-hooks `IClientRenderable::SetupBones` (`vt[16]`) across all 111 entity vtables; keeps full 100% rate `< 700u` & LocalPlayer/viewmodel, serves thread-safe cached bone matrices at 1/2 rate (`700–1500u`) and 1/4 rate (`> 1500u`) |

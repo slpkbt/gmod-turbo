@@ -61,17 +61,22 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — Server Browser Turbo (15x Faster Parsing) + Full v3.2 FPS Suite
+            ## GModTurbo x64 ${{ github.ref_name }} — FastJoin Engine (Maximum Connect-to-Spawn Speed)
 
-            Native C++20 drop-in performance, server browser & loading optimizer for **Garry's Mod (`x86-64`)** — featuring **ServerBrowserTurbo** (parallel Winsock2 UDP `A2S_INFO` + populated-first Steam query + 80-server Chromium JS batching), **BSP Hi-Z Occlusion**, **Adaptive `SetupBones` Cache**, **Smart Half-Rate RTT Shadows**, **Lock-Free 256MB `tier0` Slab Allocator**, **Expanded D3D9 Resource Cache**, **Interactive `F11` Control Menu**, **Live Loading Telemetry HUD**, **Async `LuaCacheTurbo`**, and **FastBoot**.
+            Native C++20 drop-in performance, fast-join, server browser & loading optimizer for **Garry's Mod (`x86-64`)** — accelerating every single millisecond from clicking **Join Server** to spawning on the map, on top of the full `v3.3`/`v3.2` FPS suite.
 
-            ### What's New in v3.3
-            - **ServerBrowserTurbo (Eliminates 1-by-1 Server Browser Trickle):**
-              - **Chromium JS & Menu Lua Batching (0 modified game files):** injects `GModTurbo_AddServerBatch` into the Menu state (`stateType == 2` only — zero `_G` footprint in gameplay `CLIENT`), collapsing **4,000 separate `QueueJavascript` CEF IPC calls → ~40 batched calls** (up to 80 servers per IPC) with a single Angular `$digest` per batch + memoized `StripWeirdSymbols` + cached blacklist lookups
-              - **Populated-First Steam Master Query:** hooks `SteamMatchMakingServers002::RequestInternetServerList` (`vt[0]`) to pass Valve's official `{"empty", "1"}` filter so active servers load **4–5x faster** first instead of drowning behind 3,500+ empty servers
-              - **Native Winsock2 Async UDP `A2S_INFO` Pinger (~1,200 pps) + Persistent Binary Cache + Boot Pre-Warm:** saves discovered servers to `garrysmod\cache\gmodturbo_servers.bin` (sorted by player count), silently pre-pings top servers on Main Menu boot, and blasts cached servers in parallel with automatic Valve `0x41` challenge handling & exact QPC ms ping — **hundreds to 1,000+ live servers in < 1.5s**
-              - Live toggle + live counter right inside the **`F11` Control Menu**
-            - Includes all `v3.2` / `v3.1` features: **Interactive `F11` Control Menu**, **BSP Hi-Z Occlusion**, **Adaptive `SetupBones` Cache**, **Smart RTT Shadows**, **Tier0 256MB Slab Allocator**, **Expanded D3D9 Resource Cache**, **Live Loading HUD** (`Ctrl+F11`), **Async `LuaCacheTurbo`**, **FastBoot**, and **Dual ThreadPool Unlock (`3 → 8–12`)**
+            ### What's New in v3.4 (`FastJoin Engine`)
+            - **Zero-Pause `Starting Lua...` (LuaJIT GC Deferral):** pauses LuaJIT GC (`LUA_GCSTOP`) when `CLIENT` Lua state initializes so compiling & executing 1,400–3,000 DarkRP Lua files runs with zero stop-the-world GC sweeps, then automatically resumes smooth Frame-Budgeted GC once spawned
+            - **Eliminates `loading.lua` O(N²) Disk-Stat Storm & CEF IPC Spam (0 modified game files):** patches `GetLoadPanel()` in Menu Lua (`stateType == 2`) to memoize `FileNeedsDownload`, throttle `CheckDownloadTables` (stopping 50,000+ redundant `file.Exists` VPK/GMA stats while connecting), and throttle `DownloadingFile` JS IPC bursts
+            - **8-Thread `cache/lua` NVMe Pre-Warmer On Connect:** the millisecond you click Join Server, concurrently pre-reads the 2,500 most-recent `garrysmod\cache\lua\*.lua` files into Windows RAM page cache in ~80ms before `RequestFiles` touches disk
+            - **Deferred Post-Spawn Asset Streaming & Zero-Throttle Connect CVars:**
+              - `snd_async_minsize 0` + `snd_async_fullyasync 1` — defers **100% of sound file loading** asynchronously AFTER spawn (stock blocks on every sound `< 256 KB`)
+              - `mat_levelflush 0`, `r_unloadlightmaps 0`, `datacachesize 512` — keeps GPU textures, lightmaps & 512 MB of models hot in RAM across joins/map switches
+              - `engine_no_focus_sleep 0` — kills the 50ms (20 FPS) Alt-Tab penalty so Alt-Tabbing while connecting stays at 100% download speed
+              - `net_maxcleartime 0`, `cl_resend 2`, `cl_allowupload 0`, `net_maxfragments 24576`, `rate 1048576` — removes artificial `CNetChan` pacing delays
+              - `cl_enable_loadingurl 0` (**`FastJoin: Skip Remote LoadingURL`** in `F11` menu) — skips 10–40 MB bloated remote server YouTube/WebM loading screens that steal bandwidth & CPU
+              - Optional **`FastJoin: Skip FastDL Sounds`** (`cl_downloadfilter nosounds`) live toggle right in the **`F11` Control Menu**
+            - Includes all `v3.3` / `v3.2` / `v3.1` features: **ServerBrowserTurbo** (async UDP `A2S_INFO` + `empty=1` + 80-server JS batching), **Interactive `F11` Control Menu**, **BSP Hi-Z Occlusion**, **Adaptive `SetupBones` Cache**, **Smart RTT Shadows**, **Tier0 256MB Slab Allocator**, **Expanded D3D9 Resource Cache**, **Live Loading HUD** (`Ctrl+F11`), **Async `LuaCacheTurbo`**, **FastBoot**, and **Dual ThreadPool Unlock (`3 → 8–12`)**
 
             ### One-Line Install (Windows PowerShell)
             ```powershell

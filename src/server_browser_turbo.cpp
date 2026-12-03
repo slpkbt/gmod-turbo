@@ -713,10 +713,107 @@ static int Lua_IsTurboEnabled(void* L) {
     return 1;
 }
 
+// Native Lua C-function #6: OnConnectStart() -> triggers 8-thread cache/lua prewarm + connect timer!
+static int Lua_OnConnectStart(void*) {
+    FastJoin_OnConnectStart();
+    return 0;
+}
+
+// Native Lua C-function #7: IsFastJoinEnabled() -> bool
+static int Lua_IsFastJoinEnabled(void* L) {
+    l_pushboolean(L, g_cfg.enable_fast_join ? 1 : 0);
+    return 1;
+}
+
 // Menu-state Lua bootstrap (ONLY runs inside Menu Lua stateType==2, NEVER in gameplay CLIENT!)
 static const char* kMenuLuaBootstrap = R"LUA(
-local fnStart, fnStop, fnRecord, fnDrain, fnEnabled = ...
+local fnStart, fnStop, fnRecord, fnDrain, fnEnabled, fnOnConnect, fnFastJoin = ...
 if not GetServers or not pnlMainMenu or not serverlist then return end
+
+-- ============================================================================
+-- FastJoin v3.4: Eliminate loading.lua O(N^2) RefreshDownloadables() disk storm
+-- & throttle DownloadingFile CEF IPC spam + trigger 8-thread cache/lua prewarm!
+-- ============================================================================
+local function PatchLoadingPanel(lp)
+    if not IsValid(lp) or lp._gtFastJoinPatched then return end
+    lp._gtFastJoinPatched = true
+
+    local origActivate = lp.OnActivate
+    function lp:OnActivate()
+        if fnFastJoin() then fnOnConnect() end
+        if origActivate then return origActivate(self) end
+    end
+
+    local existsCache = {}
+    local lastDlCheck = 0
+    local lastStatusIpc = 0
+    local origStatusChanged = lp.StatusChanged
+
+    function lp:FileNeedsDownload(filename)
+        local c = existsCache[filename]
+        if c ~= nil then return c end
+        local res = file.Exists(filename, "GAME") and 0 or 1
+        existsCache[filename] = res
+        return res
+    end
+
+    function lp:CheckDownloadTables()
+        if not fnFastJoin() then
+            local n = NumDownloadables()
+            if not n or (self.NumDownloadables and n == self.NumDownloadables) then return end
+            self.NumDownloadables = n
+            self:RefreshDownloadables()
+            return
+        end
+        -- When remote loadingurl is disabled, stock loading.html never needs O(N^2) file.Exists probing!
+        local cv = GetConVar("cl_enable_loadingurl")
+        if cv and not cv:GetBool() then return end
+        local now = SysTime()
+        if (now - lastDlCheck) < 1.0 then return end
+        local n = NumDownloadables()
+        if not n or (self.NumDownloadables and n == self.NumDownloadables) then return end
+        lastDlCheck = now
+        self.NumDownloadables = n
+        self:RefreshDownloadables()
+    end
+
+    if origStatusChanged then
+        function lp:StatusChanged(strStatus)
+            if fnFastJoin() then
+                local now = SysTime()
+                -- Throttle per-file DownloadingFile JS IPC spam to max ~8/sec during 1,400-file Lua/FastDL bursts
+                -- Matches both "Downloading ..." and "X/Y - file is downloading" (zero string alloc)
+                if (now - lastStatusIpc) < 0.12 and string.find(strStatus or "", "ownload", 1, true) then
+                    return
+                end
+                lastStatusIpc = now
+            end
+            return origStatusChanged(self, strStatus)
+        end
+    end
+end
+
+if JoinServer then
+    local origJoinServer = JoinServer
+    function JoinServer(addr)
+        if fnFastJoin() then
+            fnOnConnect()
+            if GetLoadPanel then PatchLoadingPanel(GetLoadPanel()) end
+        end
+        return origJoinServer(addr)
+    end
+end
+
+if GetLoadPanel then
+    local origGetLoadPanel = GetLoadPanel
+    function GetLoadPanel()
+        local lp = origGetLoadPanel()
+        if IsValid(lp) then PatchLoadingPanel(lp) end
+        return lp
+    end
+    local existingLp = origGetLoadPanel()
+    if IsValid(existingLp) then PatchLoadingPanel(existingLp) end
+end
 
 local jsInjected = false
 local function EnsureJSBatcher()
@@ -964,8 +1061,10 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
         l_pushcclosure(pMenuLuaState, &Lua_RecordServer,      0);
         l_pushcclosure(pMenuLuaState, &Lua_DrainTurboServers, 0);
         l_pushcclosure(pMenuLuaState, &Lua_IsTurboEnabled,    0);
-        if (l_pcall(pMenuLuaState, 5, 0, 0) == 0) {
-            TurboLog("ServerBrowserTurbo: Injected Menu Lua/JS Batcher + Async UDP A2S_INFO bridge (0 modified files!).");
+        l_pushcclosure(pMenuLuaState, &Lua_OnConnectStart,    0);
+        l_pushcclosure(pMenuLuaState, &Lua_IsFastJoinEnabled, 0);
+        if (l_pcall(pMenuLuaState, 7, 0, 0) == 0) {
+            TurboLog("ServerBrowserTurbo + FastJoin: Injected Menu Lua/JS Batcher + loading.lua O(N^2) fix + Async UDP bridge.");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
             TurboLog("ServerBrowserTurbo: Menu Lua bootstrap error: %s", err ? err : "unknown");
