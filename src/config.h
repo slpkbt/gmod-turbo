@@ -60,6 +60,11 @@ struct TurboConfig {
     bool enable_network_turbo = true;
     bool enable_async_lua_cache = true;
 
+    // v3.3 Server Browser Turbo (Priority populated query + Parallel UDP A2S_INFO + Menu JS Batching)
+    bool enable_server_browser_turbo = true;
+    bool server_browser_populated_first = true;
+    bool server_browser_prewarm = true;
+
     // FastBoot (EXE -> Main Menu acceleration)
     bool enable_fast_boot = true;
     bool enable_async_asset_load = true;
@@ -93,6 +98,8 @@ struct TurboStats {
     std::atomic<uint64_t> workshop_queued{0};
     std::atomic<uint64_t> workshop_extracted{0};
     std::atomic<uint64_t> lua_files_cached_async{0};
+    std::atomic<uint64_t> servers_fast_loaded{0};
+    std::atomic<uint64_t> servers_cached_count{0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
     std::atomic<double>   last_avg_fps{0.0};
@@ -168,3 +175,8 @@ void MemTurbo_Shutdown();
 void RenderTurbo_TryHook();
 void RenderTurbo_OnPresent();
 void RenderTurbo_Shutdown();
+
+// v3.3 Server Browser Turbo (Steam priority hook + Async Winsock2 UDP A2S_INFO + Menu Lua/JS Batcher)
+void ServerBrowserTurbo_TryHook();
+void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState);
+void ServerBrowserTurbo_Shutdown();

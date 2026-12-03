@@ -626,11 +626,21 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
     return ret;
 }
 
+static std::atomic<void*> g_menuLuaIface{nullptr};
+
 // Verified CLuaInterface::Cycle (vtable[57]) — called once per frame strictly on Main Thread!
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     g_origLuaInterfaceCycle(pLuaIface);
 
     if (!pLuaIface || g_qpcFreq.QuadPart == 0) return;
+
+    // 0. Server Browser Turbo (Menu state only — zero footprint in gameplay CLIENT!)
+    if (pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
+        void* menuL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (menuL) {
+            ServerBrowserTurbo_OnMenuCycle(menuL);
+        }
+    }
 
     // 1. Frame-Budgeted LuaJIT GC: only run on the active CLIENT Lua state to stay 100% map-transition safe
     if (g_cfg.enable_frame_budget_gc && g_lua_gc && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
@@ -727,6 +737,8 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
         if (stateType == 0) {
             g_clientLuaIface.store(iface, std::memory_order_release);
             g_inGameClientActive.store(true, std::memory_order_release);
+        } else if (stateType == 2) {
+            g_menuLuaIface.store(iface, std::memory_order_release);
         }
         HookLuaInterfaceVTable(iface);
     }
@@ -738,6 +750,8 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         g_clientLuaIface.store(nullptr, std::memory_order_release);
         g_inGameClientActive.store(false, std::memory_order_release);
         TurboLog("LuaJIT Turbo: Client LuaInterface closed (%p), returned to Menu fast-mode.", pLuaIface);
+    } else if (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
+        g_menuLuaIface.store(nullptr, std::memory_order_release);
     }
     g_origCloseLuaInterface(pLuaShared, pLuaIface);
 }
@@ -781,8 +795,13 @@ static void TryHookLuaShared() {
     for (unsigned char t = 0; t <= 2; ++t) {
         void* existing = fnGetIface(pLuaShared, t);
         if (existing) {
+            if (t == 0) {
+                g_clientLuaIface.store(existing, std::memory_order_release);
+                g_inGameClientActive.store(true, std::memory_order_release);
+            } else if (t == 2) {
+                g_menuLuaIface.store(existing, std::memory_order_release);
+            }
             HookLuaInterfaceVTable(existing);
-            break;
         }
     }
 }
@@ -890,6 +909,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         TryHookLuaShared();
         WorkshopTurbo_TryHook();
         RenderTurbo_TryHook();
+        ServerBrowserTurbo_TryHook();
         if (tick % 4 == 0) {
             SweepThreadsAndSubprocesses();
             RefreshThreadPoolCount();
@@ -946,6 +966,7 @@ void EnginePatch_Init() {
     TryHookLuaShared();
     WorkshopTurbo_TryHook();
     RenderTurbo_TryHook();
+    ServerBrowserTurbo_TryHook();
     ApplyEngineCVarsMainThread("Startup");
 
     g_running.store(true, std::memory_order_release);
@@ -976,7 +997,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
         TurboConsoleMsg(
-            "[GModTurbo v3.2] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | F11=Control Menu | Shift+F11=Reload | Ctrl+F11=HUD",
+            "[GModTurbo v3.3] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | F11=Control Menu | Shift+F11=Reload | Ctrl+F11=HUD",
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
@@ -1046,6 +1067,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
 
 void EnginePatch_Shutdown() {
     g_running.store(false, std::memory_order_release);
+    ServerBrowserTurbo_Shutdown();
     WorkshopTurbo_Shutdown();
     if (g_watcherThread) {
         WaitForSingleObject(g_watcherThread, 500);
@@ -1055,5 +1077,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v3.2 shutdown complete.");
+    TurboLog("GModTurbo v3.3 shutdown complete.");
 }

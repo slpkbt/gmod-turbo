@@ -496,7 +496,7 @@ struct LoadingHudRenderer {
         }
 
         canvas.DrawTextMask(canvas.fontTitle, L"GMODTURBO", 26, 9, 90, 16, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fontMed,   L"v3.2",      110, 9, 32, 16, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fontMed,   L"v3.3",      110, 9, 32, 16, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         // Right header pill
         wchar_t pillBuf[64];

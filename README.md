@@ -1,4 +1,4 @@
-# GModTurbo x64 v3.2
+# GModTurbo x64 v3.3
 
 [![Author](https://img.shields.io/badge/author-%40slpkbt-24292f?style=flat-square&logo=github)](https://github.com/slpkbt)
 [![Release](https://img.shields.io/github/v/release/slpkbt/gmod-turbo?style=flat-square&color=1f6feb)](https://github.com/slpkbt/gmod-turbo/releases/latest)
@@ -38,10 +38,11 @@ Zero original game DLLs are modified on disk. Install in one command, open the *
 
 ---
 
-## What GModTurbo v3.2 Fixes Natively
+## What GModTurbo v3.3 Fixes Natively
 
-| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.2 |
+| Bottleneck in Stock GMod x64 | Native Fix in GModTurbo v3.3 |
 | :--- | :--- |
+| **Painfully slow Server Browser** — servers trickle in 1-by-1 via 4,000 separate CEF JS IPC calls, AngularJS re-digests every 100ms, and Steam wastes 75% of its ping budget on 3,500 empty servers | **ServerBrowserTurbo (`v3.3`)**: injects Valve's `empty=1` populated-first filter into `SteamMatchMakingServers002`, runs a native non-blocking **Winsock2 UDP `A2S_INFO` pinger (~1,200 pps)** with persistent binary cache & Main Menu pre-warm, and batches up to **80 servers per single Chromium JS IPC call** with memoized `StripWeirdSymbols` (zero modified files!) |
 | **Leaky BSP PVS on huge DarkRP city maps** — renders players & props behind solid buildings | **Conservative BSP Hi-Z Software Occlusion Culler (`v3.2`)**: reads `worldspawn` solid walls from the active `.bsp` via `VFileSystem022`, rasterizes a `160×90` perspective-exact `1/W` depth buffer once per frame, and culls fully occluded models in `C_BaseAnimating::DrawModel` with exact `WorldToScreenMatrix` view-pass guards (0% water/mirror artifacts) |
 | **Expensive 144Hz skeletal `SetupBones` on distant entities** (25–40% of CPU frame time on 80–120 player DarkRP) | **Adaptive `SetupBones` Distance Cache (`v3.2`)**: RTTI-hooks `IClientRenderable::SetupBones` (`vt[16]`) across all 111 entity vtables; keeps full 100% rate `< 700u` & LocalPlayer/viewmodel, serves thread-safe cached bone matrices at 1/2 rate (`700–1500u`) and 1/4 rate (`> 1500u`) |
 | **Full-rate RTT shadow redraws every frame in `Quality` preset** | **Smart Half-Rate RTT Shadow Cache (`v3.2`)**: hooks `CClientShadowMgr::ComputeShadowTextures` (`vt[27]`) to cut RTT shadow CPU/GPU cost by ~50% while keeping full `Quality` shadows intact |

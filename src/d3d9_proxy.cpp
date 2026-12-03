@@ -83,8 +83,8 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v3.2 Configuration (auto-generated)\n"
-        "; Hotkeys: F11 = Stats | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Toggle HUD\n"
+        "; GModTurbo x64 v3.3 Configuration (auto-generated)\n"
+        "; Hotkeys: F11 = Control Menu | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
         "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive)\n"
@@ -128,6 +128,10 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "[Network]\n"
         "EnableFastLuaDownload=1\n"
         "EnableAsyncLuaCache=1\n\n"
+        "[ServerBrowser]\n"
+        "EnableServerBrowserTurbo=1\n"
+        "PopulatedFirst=1\n"
+        "PrewarmOnBoot=1\n\n"
         "[Telemetry]\n"
         "LogStats=1\n"
         "PrintConsoleBanner=1\n"
@@ -194,6 +198,10 @@ void TurboLoadConfig() {
     g_cfg.enable_network_turbo        = ReadIniBool(iniPath, L"Network",   L"EnableFastLuaDownload", true);
     g_cfg.enable_async_lua_cache      = ReadIniBool(iniPath, L"Network",   L"EnableAsyncLuaCache", true);
 
+    g_cfg.enable_server_browser_turbo = ReadIniBool(iniPath, L"ServerBrowser", L"EnableServerBrowserTurbo", true);
+    g_cfg.server_browser_populated_first = ReadIniBool(iniPath, L"ServerBrowser", L"PopulatedFirst", true);
+    g_cfg.server_browser_prewarm      = ReadIniBool(iniPath, L"ServerBrowser", L"PrewarmOnBoot", true);
+
     g_cfg.enable_fast_boot            = ReadIniBool(iniPath, L"FastBoot",  L"EnablePageCachePrewarm", true);
     g_cfg.enable_async_asset_load     = ReadIniBool(iniPath, L"FastBoot",  L"EnableAsyncAssetLoad", true);
 
@@ -241,6 +249,7 @@ void TurboSaveConfig() {
     wBool(L"Workshop",  L"EnableParallelDownload", g_cfg.enable_workshop_turbo);
     wBool(L"Workshop",  L"ShowLoadingHUD",         g_cfg.show_loading_hud);
     wBool(L"Network",   L"EnableAsyncLuaCache",    g_cfg.enable_async_lua_cache);
+    wBool(L"ServerBrowser", L"EnableServerBrowserTurbo", g_cfg.enable_server_browser_turbo);
 
     TurboLog("Saved config changes to %ls [Preset=%s]", iniPath, TurboPresetName(g_cfg.preset));
 }
@@ -305,7 +314,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v3.2 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v3.3 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
