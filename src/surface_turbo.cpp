@@ -10,15 +10,17 @@
 #include <unordered_map>
 
 // ---------------------------------------------------------------------------
-// GModTurbo v3.6 VGUI Surface Accelerator (vguimatsurface.dll VGUI_Surface030)
-//   1. O(1) L1 GetTextSize Cache (vt[80]):
-//      DarkRP 3D2D HUDs, nameplates & printers call surface.GetTextSize thousands
-//      of times/sec on identical strings. Direct-mapped 4096-slot cache with
-//      zero heap allocations & automatic invalidation on SetFontGlyphSet (vt[71]).
-//   2. 64-bit FNV-1a RGBA Texture Upload Skip Cache (vt[35] & vt[124]):
-//      Skips redundant CPU->GPU texture uploads when DrawSetTextureRGBA /
-//      DrawSetTextureRGBAEx submits byte-identical pixel data (unchanged DHTML /
-//      Chromium / avatars / HUD icons). Zero visual artifacts, 0 Lua footprint!
+// GModTurbo v4.1 VGUI Surface Accelerator (vguimatsurface.dll VGUI_Surface030)
+//   1. O(1) L1 GetTextSize Cache (vt[80]) + GetCharacterWidth L1 Cache (vt[79]):
+//      Direct-mapped 4096-slot caches with zero heap allocations & automatic
+//      invalidation on SetFontGlyphSet (vt[71]).
+//   2. Zero-Alpha DrawPrintText Fast-Skip (vt[26]):
+//      Unlike DrawFilledRect/DrawUnicodeChar, Source forgot to check alpha==0
+//      ([self+0x2b]) in DrawPrintText! Skips full _alloca + glyph pass when
+//      DarkRP fading HUD/3D2D labels draw with alpha=0.
+//   3. 64-bit FNV-1a RGBA Texture Upload Skip Cache (vt[35] & vt[124]):
+//      Protected by SRWLOCK (shared readers, exclusive writer) for minimal
+//      lock contention. Skips redundant CPU->GPU uploads on identical frames.
 // ---------------------------------------------------------------------------
 
 namespace {
@@ -26,23 +28,29 @@ namespace {
 using FnCreateInterface = void* (*)(const char* name, int* ret);
 
 // Verified VGUI_Surface030 vtable slots on Garry's Mod x86-64:
+//   vt[26] (+0x0d0): DrawPrintText(const wchar_t* text, int textLen, int drawType)
 //   vt[34] (+0x110): DrawSetTextureFile(int id, const char* filename, int hwFilter, bool forceReload)
 //   vt[35] (+0x118): DrawSetTextureRGBA(int id, const unsigned char* rgba, int wide, int tall, int hwFilter, bool forceReload)
 //   vt[40] (+0x140): DeleteTextureByID(int id)
 //   vt[71] (+0x238): SetFontGlyphSet(...)
+//   vt[79] (+0x278): GetCharacterWidth(uint32_t font, int ch)
 //   vt[80] (+0x280): GetTextSize(uint32_t font, const wchar_t* text, int& wide, int& tall)
 //   vt[124](+0x3e0): DrawSetTextureRGBAEx(int id, const unsigned char* rgba, int wide, int tall, int format, int unk)
+using FnDrawPrintText        = void (*)(void* self, const wchar_t* text, int textLen, int drawType);
 using FnDrawSetTextureFile   = void (*)(void* self, int id, const char* filename, int hwFilter, bool forceReload);
 using FnDrawSetTextureRGBA   = void (*)(void* self, int id, const uint8_t* rgba, int wide, int tall, int hwFilter, bool forceReload);
 using FnDeleteTextureByID    = void (*)(void* self, int id);
 using FnSetFontGlyphSet      = bool (*)(void* self, uint32_t font, const char* winName, int tall, int weight, int blur, int scanlines, int flags, int rMin, int rMax);
+using FnGetCharacterWidth    = int  (*)(void* self, uint32_t font, int ch);
 using FnGetTextSize          = void (*)(void* self, uint32_t font, const wchar_t* text, int& wide, int& tall);
 using FnDrawSetTextureRGBAEx = void (*)(void* self, int id, const uint8_t* rgba, int wide, int tall, int format, int unk);
 
+static FnDrawPrintText        g_origDrawPrintText        = nullptr;
 static FnDrawSetTextureFile   g_origDrawSetTextureFile   = nullptr;
 static FnDrawSetTextureRGBA   g_origDrawSetTextureRGBA   = nullptr;
 static FnDeleteTextureByID    g_origDeleteTextureByID    = nullptr;
 static FnSetFontGlyphSet      g_origSetFontGlyphSet      = nullptr;
+static FnGetCharacterWidth    g_origGetCharacterWidth    = nullptr;
 static FnGetTextSize          g_origGetTextSize          = nullptr;
 static FnDrawSetTextureRGBAEx g_origDrawSetTextureRGBAEx = nullptr;
 
@@ -66,6 +74,52 @@ static constexpr size_t kTextCacheSize = 4096;
 static constexpr size_t kTextCacheMask = kTextCacheSize - 1;
 static TextSizeEntry         g_textCache[kTextCacheSize];
 static std::atomic<uint32_t> g_fontGen{1};
+
+struct CharWidthEntry {
+    uint32_t font;
+    int      ch;
+    uint32_t gen;
+    int      width;
+};
+static CharWidthEntry g_charWidthCache[kTextCacheSize];
+
+static int Hook_GetCharacterWidth(void* self, uint32_t font, int ch) {
+    if (!g_cfg.enable_surface_turbo || font == 0) {
+        return g_origGetCharacterWidth(self, font, ch);
+    }
+    uint64_t mix = (static_cast<uint64_t>(font) * 0x9E3779B97F4A7C15ULL) ^
+                   (static_cast<uint64_t>(static_cast<uint32_t>(ch)) * 0xBF58476D1CE4E5B9ULL);
+    size_t slot = static_cast<size_t>((mix ^ (mix >> 23)) & kTextCacheMask);
+    uint32_t gen = g_fontGen.load(std::memory_order_relaxed);
+    CharWidthEntry& e = g_charWidthCache[slot];
+    if (e.gen == gen && e.font == font && e.ch == ch) {
+        g_stats.surface_text_hits.fetch_add(1, std::memory_order_relaxed);
+        return e.width;
+    }
+    int w = g_origGetCharacterWidth(self, font, ch);
+    e.font  = font;
+    e.ch    = ch;
+    e.width = w;
+    e.gen   = gen;
+    return w;
+}
+
+static void Hook_DrawPrintText(void* self, const wchar_t* text, int textLen, int drawType) {
+    if (g_cfg.enable_surface_turbo) {
+        if (!text || textLen <= 0) {
+            g_stats.surface_draw_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+        // Verified on GMod x64 CMatSystemSurface: [self + 0x2b] is m_DrawTextColor.a
+        // (same byte checked by DrawUnicodeChar vt[27], missing in DrawPrintText vt[26]!)
+        uint8_t textAlpha = *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(self) + 0x2b);
+        if (textAlpha == 0) {
+            g_stats.surface_draw_skipped.fetch_add(1, std::memory_order_relaxed);
+            return;
+        }
+    }
+    g_origDrawPrintText(self, text, textLen, drawType);
+}
 
 static inline uint64_t HashWString(const wchar_t* s, uint32_t& outLen) {
     uint64_t h = 14695981039346656037ULL;
@@ -133,7 +187,7 @@ struct RgbaTexState {
     uint32_t gen  = 0;
 };
 
-static std::mutex g_rgbaMtx;
+static SRWLOCK g_rgbaLock = SRWLOCK_INIT;
 static std::unordered_map<int, RgbaTexState> g_rgbaCache;
 static std::atomic<uint32_t> g_rgbaGen{1};
 
@@ -165,25 +219,35 @@ static bool ShouldSkipRgbaUpload(int id, const uint8_t* rgba, int wide, int tall
     uint64_t h = HashRgbaBytes(rgba, byteLen);
     uint32_t gen = g_rgbaGen.load(std::memory_order_relaxed);
 
-    std::lock_guard<std::mutex> lk(g_rgbaMtx);
+    // Shared-read fast path first (zero exclusive lock contention when unchanged!)
+    AcquireSRWLockShared(&g_rgbaLock);
     auto it = g_rgbaCache.find(id);
     if (it != g_rgbaCache.end()) {
         const RgbaTexState& st = it->second;
         if (st.gen == gen && st.wide == wide && st.tall == tall && st.fmt == fmt && st.hash == h) {
+            ReleaseSRWLockShared(&g_rgbaLock);
             g_stats.surface_rgba_skipped.fetch_add(1, std::memory_order_relaxed);
             return true;
         }
-        it->second = RgbaTexState{ h, wide, tall, fmt, gen };
+    }
+    ReleaseSRWLockShared(&g_rgbaLock);
+
+    AcquireSRWLockExclusive(&g_rgbaLock);
+    auto itW = g_rgbaCache.find(id);
+    if (itW != g_rgbaCache.end()) {
+        itW->second = RgbaTexState{ h, wide, tall, fmt, gen };
     } else {
         if (g_rgbaCache.size() > 4096) g_rgbaCache.clear();
         g_rgbaCache.emplace(id, RgbaTexState{ h, wide, tall, fmt, gen });
     }
+    ReleaseSRWLockExclusive(&g_rgbaLock);
     return false;
 }
 
 static void InvalidateRgbaId(int id) {
-    std::lock_guard<std::mutex> lk(g_rgbaMtx);
+    AcquireSRWLockExclusive(&g_rgbaLock);
     g_rgbaCache.erase(id);
+    ReleaseSRWLockExclusive(&g_rgbaLock);
 }
 
 static void Hook_DrawSetTextureFile(void* self, int id, const char* filename, int hwFilter, bool forceReload) {
@@ -229,7 +293,7 @@ void SurfaceTurbo_TryHook() {
     if (!pSurf) return;
 
     void** vt = *reinterpret_cast<void***>(pSurf);
-    if (!vt || !vt[34] || !vt[35] || !vt[40] || !vt[71] || !vt[80] || !vt[124]) return;
+    if (!vt || !vt[26] || !vt[34] || !vt[35] || !vt[40] || !vt[71] || !vt[79] || !vt[80] || !vt[124]) return;
 
     auto patchSlot = [&](int slot, void* hookFn, void** origOut) -> bool {
         DWORD oldProt = 0;
@@ -240,16 +304,18 @@ void SurfaceTurbo_TryHook() {
         return true;
     };
 
+    bool ok0 = patchSlot(26,  reinterpret_cast<void*>(Hook_DrawPrintText),        reinterpret_cast<void**>(&g_origDrawPrintText));
     bool ok1 = patchSlot(34,  reinterpret_cast<void*>(Hook_DrawSetTextureFile),   reinterpret_cast<void**>(&g_origDrawSetTextureFile));
     bool ok2 = patchSlot(35,  reinterpret_cast<void*>(Hook_DrawSetTextureRGBA),   reinterpret_cast<void**>(&g_origDrawSetTextureRGBA));
     bool ok3 = patchSlot(40,  reinterpret_cast<void*>(Hook_DeleteTextureByID),    reinterpret_cast<void**>(&g_origDeleteTextureByID));
     bool ok4 = patchSlot(71,  reinterpret_cast<void*>(Hook_SetFontGlyphSet),      reinterpret_cast<void**>(&g_origSetFontGlyphSet));
+    bool ok7 = patchSlot(79,  reinterpret_cast<void*>(Hook_GetCharacterWidth),    reinterpret_cast<void**>(&g_origGetCharacterWidth));
     bool ok5 = patchSlot(80,  reinterpret_cast<void*>(Hook_GetTextSize),          reinterpret_cast<void**>(&g_origGetTextSize));
     bool ok6 = patchSlot(124, reinterpret_cast<void*>(Hook_DrawSetTextureRGBAEx), reinterpret_cast<void**>(&g_origDrawSetTextureRGBAEx));
 
     g_surfHooked.store(true, std::memory_order_release);
-    if (ok1 && ok2 && ok3 && ok4 && ok5 && ok6) {
-        TurboLog("SurfaceTurbo: Hooked VGUI_Surface030 (GetTextSize vt[80] L1 cache + DrawSetTextureRGBA vt[35]/Ex vt[124] FNV-1a skip cache).");
+    if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
+        TurboLog("SurfaceTurbo v4.1: Hooked VGUI_Surface030 (GetTextSize/CharWidth L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
     }
 }
 
@@ -259,6 +325,7 @@ void SurfaceTurbo_OnReset() {
 }
 
 void SurfaceTurbo_Shutdown() {
-    std::lock_guard<std::mutex> lk(g_rgbaMtx);
+    AcquireSRWLockExclusive(&g_rgbaLock);
     g_rgbaCache.clear();
+    ReleaseSRWLockExclusive(&g_rgbaLock);
 }

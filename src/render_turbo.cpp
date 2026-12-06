@@ -836,6 +836,143 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
 }
 
 // ---------------------------------------------------------------------------
+// 2c. v4.1 CNewParticleEffect::IClientRenderable::DrawModel (voff=16, vt[10])
+//     Behind-Camera Frustum + Distance + BSP Hi-Z Particle System Culler
+// ---------------------------------------------------------------------------
+static FnDrawModel       g_origParticleDrawModel = nullptr;
+static std::atomic<bool> g_particleHooked{false};
+
+static int Hook_ParticleDrawModel(void* renderable, int flags) {
+    if (g_cfg.enable_particle_cull && renderable && g_camValid.load(std::memory_order_relaxed)) {
+        if (g_hiz.needsRaster && g_pEngineClient) {
+            g_hiz.needsRaster = false;
+            RasterizeHiZFrame(EngWorldToScreen());
+        }
+        if (g_hiz.frameValid && g_pEngineClient) {
+            const VMatrix& curMat = EngWorldToScreen();
+            if (std::memcmp(&curMat, &g_hiz.mat, sizeof(VMatrix)) == 0) {
+                const Vec3& org = RenderableGetOrigin(renderable);
+                float dx = org.x - g_camOrigin.x;
+                float dy = org.y - g_camOrigin.y;
+                float dz = org.z - g_camOrigin.z;
+                float distSq = dx * dx + dy * dy + dz * dz;
+
+                Vec3 bmin{}, bmax{};
+                RenderableGetBounds(renderable, bmin, bmax);
+                float ex = (bmax.x > bmin.x) ? (bmax.x - bmin.x) * 0.5f : 64.0f;
+                float ey = (bmax.y > bmin.y) ? (bmax.y - bmin.y) * 0.5f : 64.0f;
+                float ez = (bmax.z > bmin.z) ? (bmax.z - bmin.z) * 0.5f : 64.0f;
+                float rad = std::clamp(std::sqrt(ex * ex + ey * ey + ez * ez), 32.0f, 384.0f);
+                float safeClose = 320.0f + rad;
+
+                if (distSq > safeClose * safeClose) {
+                    float maxDist = 3200.0f;
+                    if (g_cfg.preset == TurboPreset::Balanced)     maxDist = 2400.0f;
+                    else if (g_cfg.preset == TurboPreset::MaxFPS)  maxDist = 1600.0f;
+                    else if (g_cfg.preset == TurboPreset::Extreme) maxDist = 1100.0f;
+
+                    bool cull = (distSq > (maxDist * maxDist));
+                    if (!cull && g_camClipRowValid.load(std::memory_order_acquire)) {
+                        float clipW = g_camClipRowW[0] * org.x + g_camClipRowW[1] * org.y +
+                                      g_camClipRowW[2] * org.z + g_camClipRowW[3];
+                        if (clipW < -(rad + 48.0f)) {
+                            cull = true;
+                        }
+                    }
+                    if (!cull && g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded &&
+                        IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq)) {
+                        cull = true;
+                    }
+                    if (cull) {
+                        g_stats.particles_culled.fetch_add(1, std::memory_order_relaxed);
+                        return 0;
+                    }
+                }
+            }
+        }
+    }
+    return g_origParticleDrawModel(renderable, flags);
+}
+
+// ---------------------------------------------------------------------------
+// 2d. v4.1 Behind-Camera & Far C_BaseEntity / C_BaseAnimating::Interpolate
+//     Throttle (voff=0, vt[100]): phase-staggered zero-alloc cadence reduction
+//     for off-screen & distant props/printers/doors (never throttles LocalPlayer
+//     or anything within 700u in front of camera!).
+// ---------------------------------------------------------------------------
+// Pass double in xmm1 so all 64 bits of xmm1 forward 1:1 with zero float/double conversion!
+using FnInterpolate = bool (*)(void* ent, double currentTimeRaw);
+static FnInterpolate g_origBaseEntInterp  = nullptr;
+static FnInterpolate g_origBaseAnimInterp = nullptr;
+
+static inline bool ShouldThrottleInterpolate(void* ent) {
+    if (!g_cfg.enable_interp_throttle || !ent || !g_camValid.load(std::memory_order_relaxed)) {
+        return false;
+    }
+    void* rend = reinterpret_cast<uint8_t*>(ent) + 8;
+    if (rend == g_localRenderable.load(std::memory_order_relaxed)) {
+        return false;
+    }
+
+    const Vec3& org = RenderableGetOrigin(rend);
+    float dx = org.x - g_camOrigin.x;
+    float dy = org.y - g_camOrigin.y;
+    float dz = org.z - g_camOrigin.z;
+    float distSq = dx * dx + dy * dy + dz * dz;
+
+    if (distSq < (250.0f * 250.0f)) {
+        return false; // Viewmodels, weapons, close entities always 100% full rate
+    }
+
+    bool behindCam = false;
+    if (g_camClipRowValid.load(std::memory_order_acquire)) {
+        float clipW = g_camClipRowW[0] * org.x + g_camClipRowW[1] * org.y +
+                      g_camClipRowW[2] * org.z + g_camClipRowW[3];
+        if (clipW < -32.0f) {
+            behindCam = true;
+        }
+    }
+
+    uint64_t interval = 1ULL;
+    if (behindCam) {
+        interval = (g_cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
+    } else {
+        float farDist = (g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme)
+                        ? 1200.0f : 1600.0f;
+        if (distSq < (farDist * farDist)) {
+            return false;
+        }
+        if ((g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme) &&
+            distSq >= (2200.0f * 2200.0f)) {
+            interval = 4ULL;
+        } else {
+            interval = 2ULL;
+        }
+    }
+
+    uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
+    if (((curFrame + HashPtr(ent)) % interval) != 0ULL) {
+        g_stats.interp_throttled.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    return false;
+}
+
+static bool Hook_BaseEntInterpolate(void* ent, double currentTimeRaw) {
+    if (ShouldThrottleInterpolate(ent)) {
+        return true; // Return true so entity stays registered in InterpolateList!
+    }
+    return g_origBaseEntInterp(ent, currentTimeRaw);
+}
+
+static bool Hook_BaseAnimInterpolate(void* ent, double currentTimeRaw) {
+    if (ShouldThrottleInterpolate(ent)) {
+        return true;
+    }
+    return g_origBaseAnimInterp(ent, currentTimeRaw);
+}
+
+// ---------------------------------------------------------------------------
 // 3. CClientShadowMgr Hooks:
 //    - PreRender (vt[14]): Updates per-frame camera + arms BSP Hi-Z raster ONCE per frame
 //    - ComputeShadowTextures (vt[27]): Half-rate smart RTT shadow cache in Quality preset!
@@ -873,7 +1010,9 @@ static void Hook_ShadowPreRender(void* self) {
         g_hiz.frameValid  = false;
         g_hiz.needsRaster = (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) ||
                             g_cfg.enable_staticprop_cull ||
-                            g_cfg.enable_bone_cache;
+                            g_cfg.enable_bone_cache ||
+                            g_cfg.enable_particle_cull ||
+                            g_cfg.enable_interp_throttle;
     } else {
         g_camValid.store(false, std::memory_order_relaxed);
         g_camClipRowValid.store(false, std::memory_order_relaxed);
@@ -912,7 +1051,8 @@ static std::atomic<bool> g_renderHooked{false};
 void RenderTurbo_TryHook() {
     if (g_renderHooked.load(std::memory_order_acquire)) return;
     if (!g_cfg.enable_bone_cache && !g_cfg.enable_smart_shadows &&
-        !g_cfg.enable_hiz_occlusion && !g_cfg.enable_staticprop_cull) return;
+        !g_cfg.enable_hiz_occlusion && !g_cfg.enable_staticprop_cull &&
+        !g_cfg.enable_particle_cull && !g_cfg.enable_interp_throttle) return;
 
     HMODULE hClient = GetModuleHandleA("client.dll");
     if (!hClient) return;
@@ -987,6 +1127,43 @@ void RenderTurbo_TryHook() {
                     }
                 }
             }
+        }
+    }
+
+    // 4. v4.1 Hook CNewParticleEffect::IClientRenderable::DrawModel (voff=16, vt[10]) for Particle Culler!
+    if (!g_particleHooked.load(std::memory_order_relaxed)) {
+        void** partVt = FindRttiVTableWithOffset(hClient, ".?AVCNewParticleEffect@@", 16);
+        if (partVt && partVt[10]) {
+            g_origParticleDrawModel = reinterpret_cast<FnDrawModel>(partVt[10]);
+            int nPart = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origParticleDrawModel),
+                                                  reinterpret_cast<void*>(&Hook_ParticleDrawModel));
+            if (nPart > 0) {
+                g_particleHooked.store(true, std::memory_order_release);
+                TurboLog("RenderTurbo v4.1: Hooked CNewParticleEffect::DrawModel (vt[10], orig=%p) across %d vtables (Frustum+Dist+HiZ Particle Culler).",
+                         g_origParticleDrawModel, nPart);
+            }
+        }
+    }
+
+    // 5. v4.1 Hook C_BaseEntity & C_BaseAnimating::Interpolate (voff=0, vt[100]) for Behind-Camera & Far Throttle!
+    if (!g_origBaseEntInterp) {
+        void** entVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseEntity@@", 0);
+        if (entVt && entVt[100]) {
+            g_origBaseEntInterp = reinterpret_cast<FnInterpolate>(entVt[100]);
+            int nEnt = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origBaseEntInterp),
+                                                 reinterpret_cast<void*>(&Hook_BaseEntInterpolate));
+            TurboLog("RenderTurbo v4.1: Hooked C_BaseEntity::Interpolate (vt[100], orig=%p) across %d entity vtables.",
+                     g_origBaseEntInterp, nEnt);
+        }
+    }
+    if (!g_origBaseAnimInterp) {
+        void** animVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseAnimating@@", 0);
+        if (animVt && animVt[100] && reinterpret_cast<void*>(animVt[100]) != reinterpret_cast<void*>(g_origBaseEntInterp)) {
+            g_origBaseAnimInterp = reinterpret_cast<FnInterpolate>(animVt[100]);
+            int nAnim = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origBaseAnimInterp),
+                                                  reinterpret_cast<void*>(&Hook_BaseAnimInterpolate));
+            TurboLog("RenderTurbo v4.1: Hooked C_BaseAnimating::Interpolate (vt[100], orig=%p) across %d entity vtables.",
+                     g_origBaseAnimInterp, nAnim);
         }
     }
 

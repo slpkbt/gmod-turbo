@@ -91,7 +91,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v4.0 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v4.1 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -117,7 +117,11 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSmartShadows=1\n"
         "EnableHiZOcclusion=1\n"
         "EnableStaticPropCull=1\n"
-        "EnableSurfaceTurbo=1\n\n"
+        "EnableSurfaceTurbo=1\n"
+        "EnableFileSystemCache=1\n"
+        "EnableParticleCull=1\n"
+        "EnableInterpThrottle=1\n"
+        "EnableLuaEntCache=1\n\n"
         "[CPU]\n"
         "UnlockThreadPool=1\n"
         "ThreadPoolMaxThreads=0\n"
@@ -191,6 +195,10 @@ void TurboLoadConfig() {
     g_cfg.enable_hiz_occlusion        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableHiZOcclusion", true);
     g_cfg.enable_staticprop_cull      = ReadIniBool(iniPath, L"DeepTurbo", L"EnableStaticPropCull", true);
     g_cfg.enable_surface_turbo        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSurfaceTurbo", true);
+    g_cfg.enable_filesystem_cache     = ReadIniBool(iniPath, L"DeepTurbo", L"EnableFileSystemCache", true);
+    g_cfg.enable_particle_cull        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableParticleCull", true);
+    g_cfg.enable_interp_throttle      = ReadIniBool(iniPath, L"DeepTurbo", L"EnableInterpThrottle", true);
+    g_cfg.enable_lua_ent_cache        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableLuaEntCache", true);
 
     g_cfg.enable_threadpool_unlock    = ReadIniBool(iniPath, L"CPU",       L"UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ReadIniInt (iniPath, L"CPU",       L"ThreadPoolMaxThreads", 0);
@@ -279,6 +287,10 @@ void TurboSaveConfig() {
     wBool(L"DeepTurbo", L"EnableHiZOcclusion",     g_cfg.enable_hiz_occlusion);
     wBool(L"DeepTurbo", L"EnableStaticPropCull",   g_cfg.enable_staticprop_cull);
     wBool(L"DeepTurbo", L"EnableSurfaceTurbo",     g_cfg.enable_surface_turbo);
+    wBool(L"DeepTurbo", L"EnableFileSystemCache",  g_cfg.enable_filesystem_cache);
+    wBool(L"DeepTurbo", L"EnableParticleCull",     g_cfg.enable_particle_cull);
+    wBool(L"DeepTurbo", L"EnableInterpThrottle",   g_cfg.enable_interp_throttle);
+    wBool(L"DeepTurbo", L"EnableLuaEntCache",      g_cfg.enable_lua_ent_cache);
 
     wBool(L"CPU",       L"UnlockThreadPool",       g_cfg.enable_threadpool_unlock);
     wBool(L"LuaJIT",    L"EnableFrameBudgetGC",    g_cfg.enable_frame_budget_gc);

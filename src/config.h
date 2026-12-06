@@ -30,7 +30,11 @@ struct TurboConfig {
     bool enable_smart_shadows = true;   // Half-rate RTT shadow cache in Quality preset
     bool enable_hiz_occlusion = true;   // Conservative BSP worldspawn software Hi-Z occlusion culler
     bool enable_staticprop_cull = true; // v3.6: StaticPropMgr Hi-Z + Screen-Size Projected Culler
-    bool enable_surface_turbo = true;   // v3.6: VGUI_Surface030 GetTextSize L1 cache + DrawSetTextureRGBA FNV-1a skip cache
+    bool enable_surface_turbo = true;   // v3.6/v4.1: VGUI_Surface030 GetTextSize/CharWidth L1 + DrawSetTextureRGBA + zero-alpha DrawPrintText
+    bool enable_filesystem_cache = true;// v4.1: VFileSystem022 lock-free negative-lookup cache (kills mid-combat ZwReadFile stalls)
+    bool enable_particle_cull = true;   // v4.1: CNewParticleEffect behind-camera, distance & BSP Hi-Z culler
+    bool enable_interp_throttle = true; // v4.1: Behind-camera & far C_BaseEntity/C_BaseAnimating::Interpolate throttle
+    bool enable_lua_ent_cache = true;   // v4.1: Client 1-frame snapshot cache for ents.GetAll() / player.GetAll() + Lua Hook Profiler
 
     // CPU & Threading
     bool enable_threadpool_unlock = true;
@@ -104,6 +108,10 @@ struct TurboStats {
     std::atomic<uint64_t> small_models_culled{0};
     std::atomic<uint64_t> surface_text_hits{0};
     std::atomic<uint64_t> surface_rgba_skipped{0};
+    std::atomic<uint64_t> surface_draw_skipped{0};
+    std::atomic<uint64_t> fs_neg_cache_hits{0};
+    std::atomic<uint64_t> particles_culled{0};
+    std::atomic<uint64_t> interp_throttled{0};
     std::atomic<uint64_t> slab_alloc_hits{0};
     std::atomic<uint64_t> luajit_states_patched{0};
     std::atomic<uint64_t> luajit_gc_steps{0};
@@ -180,10 +188,15 @@ void EnginePatch_Shutdown();
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_Shutdown();
 
-// VGUI Surface Turbo module (v3.6)
+// VGUI Surface Turbo module (v3.6/v4.1)
 void SurfaceTurbo_TryHook();
 void SurfaceTurbo_OnReset();
 void SurfaceTurbo_Shutdown();
+
+// VFileSystem022 Negative-Lookup Cache module (v4.1)
+void FileSystemTurbo_TryHook();
+void FileSystemTurbo_Invalidate();
+void FileSystemTurbo_Shutdown();
 
 // Native D3D9 Loading & Network Telemetry HUD Overlay
 void LoadingHud_Render(void* pD3DDevice9);

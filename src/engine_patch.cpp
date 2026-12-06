@@ -714,32 +714,110 @@ void EnginePatch_RequestApplyCVars() {
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v4.0] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ResCache=%s | BoneCache=%s | HiZ=%s | SP=%s | VGUI=%s",
+    TurboConsoleMsg("[GModTurbo v4.1] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_resource_cache ? "ON" : "OFF",
                     g_cfg.enable_bone_cache ? "ON" : "OFF",
                     g_cfg.enable_hiz_occlusion ? "ON" : "OFF",
                     g_cfg.enable_staticprop_cull ? "ON" : "OFF",
-                    g_cfg.enable_surface_turbo ? "ON" : "OFF");
+                    g_cfg.enable_particle_cull ? "ON" : "OFF",
+                    g_cfg.enable_interp_throttle ? "ON" : "OFF",
+                    g_cfg.enable_surface_turbo ? "ON" : "OFF",
+                    g_cfg.enable_filesystem_cache ? "ON" : "OFF");
 }
 
 static std::atomic<bool> g_combatProfActive{false};
+static std::atomic<bool> g_luaHookProfRequest{false};
+
+// Safe in-process readable address check for x64 stack unwinding while target thread is suspended
+static bool IsReadableMemoryRange(uintptr_t addr, size_t len) {
+    if (addr < 0x10000ULL || addr + len < addr) return false;
+    MEMORY_BASIC_INFORMATION mbi{};
+    if (VirtualQuery(reinterpret_cast<LPCVOID>(addr), &mbi, sizeof(mbi)) == 0) return false;
+    if (mbi.State != MEM_COMMIT) return false;
+    DWORD p = mbi.Protect & 0xFF;
+    if (p == PAGE_NOACCESS || (mbi.Protect & PAGE_GUARD)) return false;
+    uintptr_t regionEnd = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+    return (addr + len) <= regionEnd;
+}
+
+static bool IsSystemWaitModuleName(const char* name) {
+    return _stricmp(name, "ntdll.dll") == 0 ||
+           _stricmp(name, "win32u.dll") == 0 ||
+           _stricmp(name, "KERNELBASE.dll") == 0 ||
+           _stricmp(name, "KERNEL32.dll") == 0 ||
+           _stricmp(name, "ucrtbase.dll") == 0;
+}
 
 void EnginePatch_StartCombatProfiler() {
     if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
-        TurboConsoleMsg("[GModTurbo v4.0] Combat Profiler already running (wait for 10s capture to finish)...");
+        TurboConsoleMsg("[GModTurbo v4.1] Combat Profiler already running (wait for 10s capture to finish)...");
         return;
     }
+
+    // Trigger companion 10s Client Lua Hook Profiler on Main Thread!
+    g_luaHookProfRequest.store(true, std::memory_order_release);
 
     DWORD mainTid   = g_mainThreadId;
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
 
-    TurboConsoleMsg("[GModTurbo v4.0] Combat Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)... Look at heavy scene / players!",
+    TurboConsoleMsg("[GModTurbo v4.1] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
                     mainTid, renderTid);
 
     std::thread([mainTid, renderTid]() {
         SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+        struct ModRange { uintptr_t base; uintptr_t end; std::string name; bool isSys; };
+        auto snapshotMods = []() {
+            std::vector<ModRange> list;
+            HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+            if (snap != INVALID_HANDLE_VALUE) {
+                MODULEENTRY32 me{};
+                me.dwSize = sizeof(me);
+                if (Module32First(snap, &me)) {
+                    do {
+                        uintptr_t b = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                        list.push_back(ModRange{ b, b + me.modBaseSize, me.szModule, IsSystemWaitModuleName(me.szModule) });
+                    } while (Module32Next(snap, &me));
+                }
+                CloseHandle(snap);
+            }
+            return list;
+        };
+
+        std::vector<ModRange> mods = snapshotMods();
+        auto findMod = [&](uintptr_t ip) -> const ModRange* {
+            for (const auto& m : mods) {
+                if (ip >= m.base && ip < m.end) return &m;
+            }
+            return nullptr;
+        };
+
+        // Unwind x64 callstack up to 10 frames to find the first non-OS caller behind ntdll!ZwWait* / ZwReadFile
+        auto unwindFirstGameCaller = [&](CONTEXT ctx) -> uintptr_t {
+            for (int depth = 0; depth < 10; ++depth) {
+                if (ctx.Rip < 0x10000ULL || ctx.Rsp < 0x10000ULL) break;
+                const ModRange* m = findMod(static_cast<uintptr_t>(ctx.Rip));
+                if (m && !m->isSys) {
+                    return static_cast<uintptr_t>(ctx.Rip);
+                }
+                DWORD64 imgBase = 0;
+                PRUNTIME_FUNCTION fn = RtlLookupFunctionEntry(ctx.Rip, &imgBase, nullptr);
+                if (fn) {
+                    PVOID handlerData = nullptr;
+                    DWORD64 establisherFrame = 0;
+                    RtlVirtualUnwind(UNW_FLAG_NHANDLER, imgBase, ctx.Rip, fn, &ctx,
+                                     &handlerData, &establisherFrame, nullptr);
+                } else {
+                    // Leaf frame: return address is at [RSP]
+                    if (!IsReadableMemoryRange(static_cast<uintptr_t>(ctx.Rsp), sizeof(uintptr_t))) break;
+                    ctx.Rip = *reinterpret_cast<const DWORD64*>(ctx.Rsp);
+                    ctx.Rsp += 8;
+                }
+            }
+            return 0;
+        };
 
         HANDLE hMain = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, mainTid);
         HANDLE hRend = (renderTid != 0 && renderTid != mainTid)
@@ -748,8 +826,10 @@ void EnginePatch_StartCombatProfiler() {
 
         std::vector<uintptr_t> mainRips;
         std::vector<uintptr_t> rendRips;
+        std::vector<std::pair<uintptr_t, uintptr_t>> mainWaitCallers;
         mainRips.reserve(1050);
         rendRips.reserve(1050);
+        mainWaitCallers.reserve(400);
 
         uint64_t f0 = g_stats.frames.load(std::memory_order_relaxed);
         uint64_t t0 = GetTickCount64();
@@ -758,9 +838,17 @@ void EnginePatch_StartCombatProfiler() {
             Sleep(10);
             if (hMain && SuspendThread(hMain) != (DWORD)-1) {
                 CONTEXT ctx{};
-                ctx.ContextFlags = CONTEXT_CONTROL;
+                ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
                 if (GetThreadContext(hMain, &ctx)) {
-                    mainRips.push_back(static_cast<uintptr_t>(ctx.Rip));
+                    uintptr_t rip = static_cast<uintptr_t>(ctx.Rip);
+                    mainRips.push_back(rip);
+                    const ModRange* m = findMod(rip);
+                    if (m && m->isSys) {
+                        uintptr_t caller = unwindFirstGameCaller(ctx);
+                        if (caller != 0) {
+                            mainWaitCallers.emplace_back(rip, caller);
+                        }
+                    }
                 }
                 ResumeThread(hMain);
             }
@@ -782,20 +870,18 @@ void EnginePatch_StartCombatProfiler() {
         if (hMain) CloseHandle(hMain);
         if (hRend) CloseHandle(hRend);
 
-        struct ModRange { uintptr_t base; uintptr_t end; std::string name; };
-        std::vector<ModRange> mods;
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
-        if (snap != INVALID_HANDLE_VALUE) {
-            MODULEENTRY32 me{};
-            me.dwSize = sizeof(me);
-            if (Module32First(snap, &me)) {
-                do {
-                    uintptr_t b = reinterpret_cast<uintptr_t>(me.modBaseAddr);
-                    mods.push_back(ModRange{ b, b + me.modBaseSize, me.szModule });
-                } while (Module32Next(snap, &me));
+        // Refresh module list once at end in case any DLL loaded mid-capture
+        mods = snapshotMods();
+
+        auto formatAddr = [&](uintptr_t ip, char* out, size_t cap) {
+            const ModRange* hit = findMod(ip);
+            if (hit) {
+                uint32_t rva = static_cast<uint32_t>((ip - hit->base) & ~uintptr_t(0x1F));
+                snprintf(out, cap, "%s+0x%X", hit->name.c_str(), rva);
+            } else {
+                snprintf(out, cap, "<JIT/Unknown>");
             }
-            CloseHandle(snap);
-        }
+        };
 
         auto reportThread = [&](const char* title, const std::vector<uintptr_t>& rips, int topN) {
             if (rips.empty()) return;
@@ -804,10 +890,7 @@ void EnginePatch_StartCombatProfiler() {
             char kbuf[128];
 
             for (uintptr_t ip : rips) {
-                const ModRange* hit = nullptr;
-                for (const auto& m : mods) {
-                    if (ip >= m.base && ip < m.end) { hit = &m; break; }
-                }
+                const ModRange* hit = findMod(ip);
                 if (hit) {
                     byMod[hit->name]++;
                     uint32_t rva = static_cast<uint32_t>((ip - hit->base) & ~uintptr_t(0x1F));
@@ -844,9 +927,32 @@ void EnginePatch_StartCombatProfiler() {
             TurboConsoleMsg("[CombatProf %s TOP-%d] %s", title, topN, hotLine.c_str());
         };
 
-        TurboConsoleMsg("========== [GModTurbo v4.0 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+        TurboConsoleMsg("========== [GModTurbo v4.1 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
                         avgFps, sec, TurboPresetName(g_cfg.preset), g_stats.last_avg_draws.load(std::memory_order_relaxed));
         reportThread("MAIN", mainRips, 8);
+
+        if (!mainWaitCallers.empty() && !mainRips.empty()) {
+            std::unordered_map<std::string, uint32_t> byCaller;
+            char wbuf[96], cbuf[96], pairBuf[200];
+            for (const auto& pr : mainWaitCallers) {
+                formatAddr(pr.first, wbuf, sizeof(wbuf));
+                formatAddr(pr.second, cbuf, sizeof(cbuf));
+                snprintf(pairBuf, sizeof(pairBuf), "%s<-%s", wbuf, cbuf);
+                byCaller[pairBuf]++;
+            }
+            std::vector<std::pair<std::string, uint32_t>> wVec(byCaller.begin(), byCaller.end());
+            std::sort(wVec.begin(), wVec.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+            std::string wLine;
+            for (size_t i = 0; i < wVec.size() && i < 6; ++i) {
+                char tmp[224];
+                snprintf(tmp, sizeof(tmp), "%s%s(%.1f%%)", i ? ", " : "",
+                         wVec[i].first.c_str(), 100.0 * double(wVec[i].second) / double(mainRips.size()));
+                wLine += tmp;
+            }
+            TurboConsoleMsg("[CombatProf MAIN WAIT-CALLERS | %zu/%zu] %s",
+                            mainWaitCallers.size(), mainRips.size(), wLine.c_str());
+        }
+
         if (!rendRips.empty()) {
             reportThread("RENDER", rendRips, 5);
         }
@@ -867,9 +973,9 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v4.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "[GModTurbo v4.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
-        "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | VGUI=%llu/%llu | Shadows=%llu | Slab=%llu\n"
+        "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | Part=%llu | Interp=%llu | FS=%llu | VGUI=%llu/%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
         TurboPresetName(g_cfg.preset),
         g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
@@ -886,8 +992,12 @@ void EnginePatch_PrintLiveStatus() {
         (unsigned long long)g_stats.hiz_occluder_tris.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.particles_culled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.interp_throttled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.fs_neg_cache_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.surface_draw_skipped.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.luajit_states_patched.load(std::memory_order_relaxed),
@@ -963,11 +1073,11 @@ static void TuneLuaJITStateMainThread(void* L) {
             "  jit.on() "
             "  if jit.opt and jit.opt.start then "
             "    jit.opt.start("
-            "      'maxtrace=%d','maxrecord=16000','maxirconst=2000',"
-            "      'maxside=400','maxsnap=1000','sizemcode=128',"
-            "      'maxmcode=%d','hotloop=20','hotexit=5',"
+            "      'maxtrace=%d','maxrecord=24000','maxirconst=2500',"
+            "      'maxside=600','maxsnap=2000','sizemcode=128',"
+            "      'maxmcode=%d','hotloop=10','hotexit=3',"
             "      'loopunroll=30','instunroll=10','callunroll=10',"
-            "      'recunroll=4','tryside=16'"
+            "      'recunroll=4','tryside=24'"
             "    ) "
             "  end "
             "end",
@@ -1144,6 +1254,7 @@ void FastJoin_OnConnectStart() {
     g_fastJoinSessionMatSkips.store(0, std::memory_order_relaxed);
     g_fastJoinSessionBurstBase.store(g_stats.fastjoin_workshop_bursts.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_fastJoinInProgress.store(true, std::memory_order_release);
+    FileSystemTurbo_Invalidate();
     // Ensure latest cl_downloadfilter / fps_max_menu CVars are active before connect!
     EnginePatch_RequestApplyCVars();
 
@@ -1220,6 +1331,7 @@ void FastJoin_OnConnectStart() {
 }
 
 void FastJoin_OnWorkshopDone() {
+    FileSystemTurbo_Invalidate();
     if (!g_fastJoinInProgress.load(std::memory_order_relaxed)) return;
     uint64_t expected = 0;
     g_fastJoinWorkshopDoneTick.compare_exchange_strong(expected, GetTickCount64(), std::memory_order_relaxed);
@@ -1246,7 +1358,7 @@ void FastJoin_OnFirstWorldFrame() {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v4.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums",
+            "[GModTurbo v4.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk);
     }
@@ -1322,6 +1434,147 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
     return ret;
 }
 
+static std::atomic<void*> g_clientEntCacheInstalledL{nullptr};
+
+static void TryInstallClientLuaEntCache(void* L) {
+    if (!L || !g_cfg.enable_lua_ent_cache) return;
+    if (g_clientEntCacheInstalledL.load(std::memory_order_relaxed) == L) return;
+    if (!g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
+
+    int savedTop = g_lua_gettop(L);
+    // Zero-_G-footprint frame-cached ents.GetAll() & player.GetAll():
+    //   - Snapshots once per FrameNumber(), instantly invalidated on OnEntityCreated/EntityRemoved
+    //   - Returns a fresh shallow array copy so mutating addons (table.remove/t[i]=nil) NEVER break!
+    //   - Eliminates repeated 16,384-slot CClientEntityList scans (client.dll+0x20FC60) in DarkRP HUDs!
+    static const char* kEntCacheScript =
+        "if not (ents and ents.GetAll and player and player.GetAll and FrameNumber and hook and hook.Add) then return '0' end "
+        "local origEntsAll = ents.GetAll "
+        "local origPlyAll = player.GetAll "
+        "local eSnap, eCnt, eFrame = nil, 0, -1 "
+        "local pSnap, pCnt, pFrame = nil, 0, -1 "
+        "local function inv() eFrame = -1 pFrame = -1 end "
+        "hook.Add('OnEntityCreated', '__gt_ec_1', inv) "
+        "hook.Add('EntityRemoved', '__gt_ec_2', inv) "
+        "ents.GetAll = function() "
+        "  local f = FrameNumber() "
+        "  if f ~= eFrame or not eSnap then "
+        "    eSnap = origEntsAll() "
+        "    eCnt = #eSnap "
+        "    eFrame = f "
+        "  end "
+        "  local out = {} "
+        "  for i = 1, eCnt do out[i] = eSnap[i] end "
+        "  return out "
+        "end "
+        "player.GetAll = function() "
+        "  local f = FrameNumber() "
+        "  if f ~= pFrame or not pSnap then "
+        "    pSnap = origPlyAll() "
+        "    pCnt = #pSnap "
+        "    pFrame = f "
+        "  end "
+        "  local out = {} "
+        "  for i = 1, pCnt do out[i] = pSnap[i] end "
+        "  return out "
+        "end "
+        "if vgui and vgui.GetControlTable then "
+        "  local dt = vgui.GetControlTable('DHTML') "
+        "  if dt and dt.Think and not dt.__gt_th then "
+        "    local origThink = dt.Think "
+        "    dt.__gt_th = true "
+        "    dt.Think = function(self) "
+        "      if self.IsVisible and not self:IsVisible() then "
+        "        local f = FrameNumber() "
+        "        if (f % 8) ~= 0 then return end "
+        "      end "
+        "      return origThink(self) "
+        "    end "
+        "  end "
+        "end "
+        "return '1'";
+
+    if (g_luaL_loadstring(L, kEntCacheScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
+        const char* okStr = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
+        if (okStr && okStr[0] == '1') {
+            g_clientEntCacheInstalledL.store(L, std::memory_order_release);
+            TurboLog("LuaTurbo v4.1: Installed 1-frame ents.GetAll()/player.GetAll() snapshot cache + hidden DHTML throttle on CLIENT %p.", L);
+        }
+    }
+    g_lua_settop(L, savedTop);
+}
+
+static void TryStartClientLuaHookProfiler(void* L) {
+    if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
+    int savedTop = g_lua_gettop(L);
+    static const char* kHookProfScript =
+        "if not (hook and hook.GetTable and SysTime and timer and timer.Simple and MsgN) then return end "
+        "local events = {'HUDPaint','HUDPaintBackground','PostDrawOpaqueRenderables','PreDrawOpaqueRenderables',"
+        "  'PostDrawTranslucentRenderables','Think','Tick','RenderScreenspaceEffects','PreDrawHalos','PostRenderVGUI'} "
+        "local tbl = hook.GetTable() "
+        "local origs = {} "
+        "local totals = {} "
+        "local counts = {} "
+        "local infos = {} "
+        "local sys = SysTime "
+        "local dgi = debug and debug.getinfo "
+        "for _, ev in ipairs(events) do "
+        "  local et = tbl[ev] "
+        "  if istable(et) then "
+        "    origs[ev] = {} "
+        "    for id, fn in pairs(et) do "
+        "      if isfunction(fn) and id ~= '__gt_ec_1' and id ~= '__gt_ec_2' then "
+        "        local key = ev .. ':' .. tostring(id) "
+        "        origs[ev][id] = fn "
+        "        totals[key] = 0 "
+        "        counts[key] = 0 "
+        "        if dgi then "
+        "          local di = dgi(fn, 'Sl') "
+        "          if di and di.short_src then infos[key] = di.short_src .. ':' .. tostring(di.linedefined or 0) end "
+        "        end "
+        "        et[id] = function(...) "
+        "          local t0 = sys() "
+        "          local a,b,c,d,e,f = fn(...) "
+        "          totals[key] = totals[key] + (sys() - t0) "
+        "          counts[key] = counts[key] + 1 "
+        "          return a,b,c,d,e,f "
+        "        end "
+        "      end "
+        "    end "
+        "  end "
+        "end "
+        "local tStart = sys() "
+        "timer.Simple(10, function() "
+        "  local dt = math.max(sys() - tStart, 0.1) "
+        "  local cur = hook.GetTable() "
+        "  for ev, map in pairs(origs) do "
+        "    local et = cur[ev] "
+        "    if istable(et) then "
+        "      for id, fn in pairs(map) do et[id] = fn end "
+        "    end "
+        "  end "
+        "  local list = {} "
+        "  for k, t in pairs(totals) do "
+        "    if t > 0.0005 then list[#list+1] = {k=k, ms=t*1000/dt, n=counts[k], src=infos[k] or '?'} end "
+        "  end "
+        "  table.sort(list, function(a,b) return a.ms > b.ms end) "
+        "  MsgN('[CombatProf LUA HOOKS TOP-8 | ms/sec over ' .. string.format('%.1fs', dt) .. ']') "
+        "  for i = 1, math.min(8, #list) do "
+        "    local x = list[i] "
+        "    MsgN(string.format('  #%d %.2f ms/s (%dx) %s [%s]', i, x.ms, x.n, x.k, x.src)) "
+        "  end "
+        "end)";
+
+    if (g_luaL_loadstring(L, kHookProfScript) == 0) {
+        if (g_lua_pcall(L, 0, 0, 0) != 0) {
+            const char* err = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : "unknown";
+            TurboLog("LuaHookProf: pcall error: %s", err ? err : "null");
+        } else {
+            TurboLog("LuaHookProf: Armed 10s Client Lua Hook Profiler on %p.", L);
+        }
+    }
+    g_lua_settop(L, savedTop);
+}
+
 // Verified CLuaInterface::Cycle (vtable[57]) — called once per frame strictly on Main Thread!
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     // FastBoot v2: Inject MenuBoot deferred hooks BEFORE the very first timer.Simple(0) fires inside Cycle!
@@ -1380,8 +1633,15 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    // 1. CLIENT Lua state: FastJoin JIT+GC Resume -> Frame-Budgeted Incremental GC
+    // 1. CLIENT Lua state: FastJoin JIT+GC Resume -> Frame-Budgeted Incremental GC + v4.1 Lua Cache/Profiler
     if (g_lua_gc && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+        void* clientL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (clientL && !g_fastJoinGcDeferred.load(std::memory_order_relaxed)) {
+            TryInstallClientLuaEntCache(clientL);
+            if (g_luaHookProfRequest.exchange(false, std::memory_order_acq_rel)) {
+                TryStartClientLuaHookProfiler(clientL);
+            }
+        }
         if (g_fastJoinGcDeferred.load(std::memory_order_relaxed) || g_fastJoinJitDeferred.load(std::memory_order_relaxed)) {
             uint64_t spawnTick = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
             uint32_t cyc = (spawnTick > 0) ? (g_fastJoinClientCycles.fetch_add(1, std::memory_order_relaxed) + 1) : 0;
@@ -1517,6 +1777,7 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
 static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         g_clientLuaIface.store(nullptr, std::memory_order_release);
+        g_clientEntCacheInstalledL.store(nullptr, std::memory_order_release);
         g_inGameClientActive.store(false, std::memory_order_release);
         TurboLog("LuaJIT Turbo: Client LuaInterface closed (%p), returned to Menu fast-mode.", pLuaIface);
     } else if (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed)) {
@@ -1656,8 +1917,17 @@ static void SweepThreadsAndSubprocesses() {
                            AddressInModule(startAddr, "materialsystem.dll") ||
                            AddressInModule(startAddr, "vstdlib.dll") ||
                            AddressInModule(startAddr, "studiorender.dll")) {
+                    // v4.1 Priority Inversion Fix: elevate worker pool threads to ABOVE_NORMAL and steer
+                    // their ideal cores to P-cores 2..(P-1) so Main Thread (slot 0, HIGHEST) & Render
+                    // Thread (slot 1) never starve/preempt the workers they wait on in ZwWaitForAlertByThreadId!
                     SetThreadAffinityMask(hTh, g_topo.pCoreMask);
-                    if (g_topo.pCorePhysicalCount > 0) {
+                    SetThreadPriority(hTh, THREAD_PRIORITY_ABOVE_NORMAL);
+                    if (g_topo.pCorePhysicalCount > 2) {
+                        uint32_t span = g_topo.pCorePhysicalCount - 2;
+                        uint32_t slot = 2 + (workerSlot % span);
+                        SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[slot]);
+                        ++workerSlot;
+                    } else if (g_topo.pCorePhysicalCount > 0) {
                         SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[workerSlot % g_topo.pCorePhysicalCount]);
                         ++workerSlot;
                     }
@@ -1683,6 +1953,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         WorkshopTurbo_TryHook();
         RenderTurbo_TryHook();
         SurfaceTurbo_TryHook();
+        FileSystemTurbo_TryHook();
         ServerBrowserTurbo_TryHook();
         if (tick % 4 == 0) {
             SweepThreadsAndSubprocesses();
@@ -1744,6 +2015,7 @@ void EnginePatch_Init() {
     WorkshopTurbo_TryHook();
     RenderTurbo_TryHook();
     SurfaceTurbo_TryHook();
+    FileSystemTurbo_TryHook();
     ServerBrowserTurbo_TryHook();
     ApplyEngineCVarsMainThread("Startup");
 
@@ -1775,7 +2047,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
         TurboConsoleMsg(
-            "[GModTurbo v4.0] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | FastJoin=%s | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v4.1] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | FastJoin=%s | F11=Menu | Alt+F11=Profiler",
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
@@ -1824,14 +2096,18 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_stats.last_low1_fps.store(low1Fps, std::memory_order_relaxed);
         g_stats.last_avg_draws.store(drawsPerFrame, std::memory_order_relaxed);
 
-        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu | SP: %llu | Small: %llu | VGUI: %llu/%llu | Shadows: %llu | Slab: %llu | Pool: %u",
+        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu | SP: %llu | Small: %llu | Part: %llu | Interp: %llu | FS: %llu | VGUI: %llu/%llu/%llu | Shadows: %llu | Slab: %llu | Pool: %u",
                  fps, low1Fps, avgMs, g_worstFrameMs, drawsPerFrame, stPct, cPct,
                  (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.particles_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.interp_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.fs_neg_cache_hits.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_draw_skipped.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
                  g_stats.threadpool_threads.load(std::memory_order_relaxed));
@@ -1850,6 +2126,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
 
 void EnginePatch_Shutdown() {
     g_running.store(false, std::memory_order_release);
+    FileSystemTurbo_Shutdown();
     SurfaceTurbo_Shutdown();
     ServerBrowserTurbo_Shutdown();
     WorkshopTurbo_Shutdown();
@@ -1861,5 +2138,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v4.0 shutdown complete.");
+    TurboLog("GModTurbo v4.1 shutdown complete.");
 }
