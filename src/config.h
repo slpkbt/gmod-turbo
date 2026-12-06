@@ -69,10 +69,11 @@ struct TurboConfig {
     bool enable_fast_boot = true;
     bool enable_async_asset_load = true;
 
-    // v3.4 FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
+    // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
+    int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs), 2=Absurd (Hyper + mapsonly speedrun)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
-    bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional: skip FastDL .mp3/.wav music, keep all maps/models/materials)
+    bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional in Normal/Hyper; Absurd forces mapsonly)
 
     // Telemetry & hotkeys
     bool log_stats = true;
@@ -106,6 +107,8 @@ struct TurboStats {
     std::atomic<uint64_t> servers_fast_loaded{0};
     std::atomic<uint64_t> servers_cached_count{0};
     std::atomic<uint64_t> fastjoin_lua_prewarmed{0};
+    std::atomic<uint64_t> fastjoin_matcache_skipped{0};
+    std::atomic<uint64_t> fastjoin_workshop_bursts{0};
     std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
@@ -145,6 +148,7 @@ extern WorkshopHudState g_hud;
 extern wchar_t          g_moduleDir[MAX_PATH];
 
 const char* TurboPresetName(TurboPreset p);
+const char* FastJoinModeName(int mode);
 void TurboLogInit();
 void TurboLog(const char* fmt, ...);
 void TurboConsoleMsg(const char* fmt, ...);
@@ -152,6 +156,9 @@ void TurboLoadConfig();
 void TurboSaveConfig();
 void FastBoot_StartPrewarmAsync();
 void FastJoin_OnConnectStart();
+void FastJoin_OnWorkshopDone();
+void FastJoin_OnFirstWorldFrame();
+bool FastJoin_IsInProgress();
 void EnginePatch_Init();
 void EnginePatch_OnPresent(DWORD renderThreadId);
 void EnginePatch_OnHotReloadMainThread();

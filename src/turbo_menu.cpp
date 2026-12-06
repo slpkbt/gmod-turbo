@@ -238,8 +238,8 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"Workshop Parallel Turbo",        false },
     { L"Async Lua Cache Disk Writer",    false },
     { L"Server Browser Turbo (UDP/JS)",  false },
+    { L"FastJoin Mode (Speedrun)",       false },
     { L"FastJoin: Skip Remote LoadingURL",false },
-    { L"FastJoin: Skip FastDL Sounds",   false },
     { L"Loading Telemetry HUD",          false },
     // 13..16: Boot-only patches (saved to INI, applied on restart)
     { L"DXVK 3.2 Vulkan Backend",        true  },
@@ -290,8 +290,8 @@ struct TurboMenuRenderer {
             case 7:  return g_cfg.enable_workshop_turbo;
             case 8:  return g_cfg.enable_async_lua_cache;
             case 9:  return g_cfg.enable_server_browser_turbo;
-            case 10: return g_cfg.skip_remote_loadingurl;
-            case 11: return g_cfg.skip_fastdl_sounds;
+            case 10: return g_cfg.enable_fast_join;
+            case 11: return g_cfg.skip_remote_loadingurl;
             case 12: return g_cfg.show_loading_hud;
             case 13: return g_cfg.use_dxvk;
             case 14: return g_cfg.enable_slab_allocator;
@@ -321,8 +321,12 @@ struct TurboMenuRenderer {
             case 7:  g_cfg.enable_workshop_turbo       = !g_cfg.enable_workshop_turbo; break;
             case 8:  g_cfg.enable_async_lua_cache      = !g_cfg.enable_async_lua_cache; break;
             case 9:  g_cfg.enable_server_browser_turbo = !g_cfg.enable_server_browser_turbo; break;
-            case 10: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
-            case 11: g_cfg.skip_fastdl_sounds          = !g_cfg.skip_fastdl_sounds; EnginePatch_RequestApplyCVars(); break;
+            case 10:
+                g_cfg.fastjoin_mode = (g_cfg.fastjoin_mode + (dir >= 0 ? 1 : 2)) % 3;
+                g_cfg.enable_fast_join = true;
+                EnginePatch_RequestApplyCVars();
+                break;
+            case 11: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
             case 12: g_cfg.show_loading_hud            = !g_cfg.show_loading_hud; break;
             case 13: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
             case 14: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
@@ -414,7 +418,7 @@ struct TurboMenuRenderer {
         // Header (y = 8..40)
         canvas.FillCircle(20.0f, 23.0f, 4.0f, 74, 222, 128, 255);
         canvas.DrawTextMask(canvas.fTitle, L"GMODTURBO", 32, 14, 105, 18, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fItem,  L"v3.4 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fItem,  L"v3.5 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         wchar_t fpsBuf[64];
         double fps  = g_stats.last_avg_fps.load(std::memory_order_relaxed);
@@ -480,8 +484,9 @@ struct TurboMenuRenderer {
             }
 
             if (meta[0]) {
-                int mx = kItems[i].requiresRestart ? 250 : 272;
-                int mw = kItems[i].requiresRestart ? 86  : 132;
+                int mx = (kItems[i].requiresRestart || i == 10) ? 250 : 272;
+                int mw = (kItems[i].requiresRestart || i == 10) ? 116 : 132;
+                if (kItems[i].requiresRestart) mw = 86;
                 canvas.DrawTextMask(canvas.fSmall, meta, mx, ry, mw, kRowH - 2,
                                     DT_RIGHT | DT_VCENTER, 148, 163, 184);
             }
@@ -495,6 +500,15 @@ struct TurboMenuRenderer {
                 canvas.FillRect(374, ry + 3, 76, 19, 20, 32, 50, 240);
                 canvas.StrokeRect(374, ry + 3, 76, 19, pr, pg, pb, 160);
                 canvas.DrawTextMask(canvas.fBadge, pname, 374, ry + 3, 76, 19, DT_CENTER | DT_VCENTER, pr, pg, pb);
+            } else if (i == 10) {
+                // FastJoin speed mode selector pill (NORMAL / HYPER / ABSURD)
+                const wchar_t* mname = L"NORMAL";
+                uint8_t mr = 74, mg = 222, mb = 128;
+                if (g_cfg.fastjoin_mode == 1)      { mname = L"HYPER";  mr = 56;  mg = 189; mb = 248; }
+                else if (g_cfg.fastjoin_mode >= 2) { mname = L"ABSURD"; mr = 244; mg = 114; mb = 182; }
+                canvas.FillRect(374, ry + 3, 76, 19, 20, 32, 50, 240);
+                canvas.StrokeRect(374, ry + 3, 76, 19, mr, mg, mb, 180);
+                canvas.DrawTextMask(canvas.fBadge, mname, 374, ry + 3, 76, 19, DT_CENTER | DT_VCENTER, mr, mg, mb);
             } else {
                 if (kItems[i].requiresRestart) {
                     canvas.FillRect(344, ry + 4, 58, 17, 50, 34, 14, 230);

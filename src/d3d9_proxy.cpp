@@ -1,5 +1,6 @@
 #include "config.h"
 #include <d3d9.h>
+#include <algorithm>
 #include <cstdarg>
 #include <cstring>
 #include <mutex>
@@ -22,6 +23,12 @@ const char* TurboPresetName(TurboPreset p) {
         case TurboPreset::MaxFPS:   return "MaxFPS";
     }
     return "Quality";
+}
+
+const char* FastJoinModeName(int mode) {
+    if (mode >= 2) return "Absurd";
+    if (mode == 1) return "Hyper";
+    return "Normal";
 }
 
 void TurboLogInit() {
@@ -83,7 +90,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v3.4 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v3.5 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -94,6 +101,8 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableAsyncAssetLoad=1\n\n"
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
+        "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs), 2=Absurd (mapsonly speedrun)\n"
+        "FastJoinMode=1\n"
         "SkipRemoteLoadingURL=1\n"
         "SkipFastDLSounds=0\n\n"
         "[Render]\n"
@@ -210,6 +219,7 @@ void TurboLoadConfig() {
     g_cfg.enable_async_asset_load     = ReadIniBool(iniPath, L"FastBoot",  L"EnableAsyncAssetLoad", true);
 
     g_cfg.enable_fast_join            = ReadIniBool(iniPath, L"FastJoin",  L"EnableFastJoin", true);
+    g_cfg.fastjoin_mode               = std::clamp(ReadIniInt(iniPath, L"FastJoin", L"FastJoinMode", 1), 0, 2);
     g_cfg.skip_remote_loadingurl      = ReadIniBool(iniPath, L"FastJoin",  L"SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ReadIniBool(iniPath, L"FastJoin",  L"SkipFastDLSounds", false);
 
@@ -242,6 +252,11 @@ void TurboSaveConfig() {
     wBool(L"FastBoot",  L"EnablePageCachePrewarm", g_cfg.enable_fast_boot);
     wBool(L"FastBoot",  L"EnableAsyncAssetLoad",   g_cfg.enable_async_asset_load);
     wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
+    {
+        wchar_t mBuf[8];
+        _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 2));
+        WritePrivateProfileStringW(L"FastJoin", L"FastJoinMode", mBuf, iniPath);
+    }
     wBool(L"FastJoin",  L"SkipRemoteLoadingURL",   g_cfg.skip_remote_loadingurl);
     wBool(L"FastJoin",  L"SkipFastDLSounds",       g_cfg.skip_fastdl_sounds);
 
@@ -325,7 +340,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v3.4 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v3.5 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 

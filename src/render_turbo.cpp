@@ -706,6 +706,9 @@ static void Hook_ShadowPreRender(void* self) {
     g_renderFrame.fetch_add(1, std::memory_order_relaxed);
 
     if (EngIsInGame()) {
+        if (FastJoin_IsInProgress()) {
+            FastJoin_OnFirstWorldFrame();
+        }
         void* localEnt = GetLocalPlayerEntity();
         if (localEnt) {
             void* localRend = reinterpret_cast<uint8_t*>(localEnt) + 8;
