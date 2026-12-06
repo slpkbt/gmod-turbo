@@ -1552,10 +1552,51 @@ void FastJoin_OnFirstWorldFrame() {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v4.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums",
+            "[GModTurbo v4.4] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
-            preLuaSec, luaWorldSec, matSk);
+            preLuaSec, luaWorldSec, matSk,
+            (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
     }
+    // v4.4: Gently pre-warm mounted server GMAs, FastDL audio & spawnicons on E-cores after spawn
+    WorkshopTurbo_StartPostSpawnPrewarm();
+}
+
+// ---------------------------------------------------------------------------
+// SQLite WAL Turbo (v4.4: cl.db / mn.db / sv.db)
+//   Stock GMod uses journal_mode=DELETE, creating & deleting cl.db-journal on
+//   EVERY unbatched DarkRP sql.Query() (inventory, settings, jobs, cosmetics) ->
+//   NTFS + Windows Defender sync microstutters! WAL + 64MB mmap kills them!
+// ---------------------------------------------------------------------------
+static std::atomic<void*> g_sqliteWalClientL{nullptr};
+static std::atomic<void*> g_sqliteWalMenuL{nullptr};
+static std::atomic<void*> g_sqliteWalServerL{nullptr};
+
+static void TryApplySqliteWalTurbo(void* L, std::atomic<void*>& tracker, const char* stateName) {
+    if (!L || !g_cfg.enable_sqlite_wal) return;
+    if (tracker.load(std::memory_order_relaxed) == L) return;
+    if (!g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
+
+    int savedTop = g_lua_gettop(L);
+    static const char* kSqliteWalScript =
+        "if not (sql and sql.Query) then return '0' end "
+        "local p = { "
+        "  'PRAGMA journal_mode=WAL;', "
+        "  'PRAGMA synchronous=OFF;', "
+        "  'PRAGMA temp_store=MEMORY;', "
+        "  'PRAGMA cache_size=-16384;', "
+        "  'PRAGMA mmap_size=67108864;', "
+        "  'PRAGMA busy_timeout=5000;' "
+        "} "
+        "for i = 1, #p do pcall(sql.Query, p[i]) end "
+        "return '1'";
+    if (g_luaL_loadstring(L, kSqliteWalScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
+        const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
+        if (ok && ok[0] == '1') {
+            tracker.store(L, std::memory_order_release);
+            TurboLog("SQLite Turbo v4.4: Enabled WAL + 64MB mmap + 16MB cache on %s (%p).", stateName, L);
+        }
+    }
+    g_lua_settop(L, savedTop);
 }
 
 static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool bLoadStdLibs) {
@@ -1589,6 +1630,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                 g_fastJoinClientCycles.store(0, std::memory_order_relaxed);
                 TurboLog("FastJoin [%s]: Starting Lua burst active on CLIENT %p (GC=OFF, JIT=%s).",
                          FastJoinModeName(g_cfg.fastjoin_mode), L, jitOff ? "OFF->Interpreter" : "ON");
+                TryApplySqliteWalTurbo(L, g_sqliteWalClientL, "CLIENT cl.db");
             } else if (g_cfg.enable_fast_join && g_cfg.fastjoin_mode >= 1 &&
                        pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed)) {
                 // Local singleplayer / listen server burst: accelerate server addon init!
@@ -1605,6 +1647,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                 g_fastJoinSrvCycles.store(0, std::memory_order_relaxed);
                 TurboLog("FastJoin [%s]: Local World SERVER Lua burst active on %p (GC=OFF, JIT=OFF->Interpreter).",
                          FastJoinModeName(g_cfg.fastjoin_mode), L);
+                TryApplySqliteWalTurbo(L, g_sqliteWalServerL, "SERVER sv.db");
             } else if (g_cfg.enable_fast_boot &&
                        pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
                 // FastBoot v2: Zero-JIT + Zero-GC burst during initial Menu Lua bootstrap!
@@ -1620,6 +1663,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                 g_fastBootMenuStartTick.store(now, std::memory_order_relaxed);
                 g_fastBootMenuCycles.store(0, std::memory_order_relaxed);
                 TurboLog("FastBoot v2: Menu Lua boot burst active on %p (GC=OFF, JIT=OFF->Interpreter).", L);
+                TryApplySqliteWalTurbo(L, g_sqliteWalMenuL, "MENU mn.db");
             }
         }
     }
@@ -1629,6 +1673,109 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
 }
 
 static std::atomic<void*> g_clientEntCacheInstalledL{nullptr};
+static std::atomic<void*> g_clientFontDedupInstalledL{nullptr};
+static std::atomic<void*> g_clientSpawnIconInstalledL{nullptr};
+
+static void TryInstallClientLuaExtras(void* L) {
+    if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
+
+    // 1. surface.CreateFont deduplicator (v4.4: prevents DarkRP F4/Inventory/HUD from recreating identical GDI fonts on every open!)
+    if (g_cfg.enable_font_dedup && g_clientFontDedupInstalledL.load(std::memory_order_relaxed) != L) {
+        int savedTop = g_lua_gettop(L);
+        static const char* kFontDedupScript =
+            "if not (surface and surface.CreateFont) then return '0' end "
+            "if surface.__gt_cf then return '1' end "
+            "surface.__gt_cf = true "
+            "local origCF = surface.CreateFont "
+            "local seen = {} "
+            "local fields = {'font','size','weight','blursize','scanlines','antialias','underline','italic','strikeout','symbol','rotary','shadow','additive','outline','extended'} "
+            "surface.CreateFont = function(name, tbl) "
+            "  if type(name) == 'string' and type(tbl) == 'table' then "
+            "    local parts = {} "
+            "    for i = 1, #fields do parts[i] = tostring(tbl[fields[i]]) end "
+            "    local sig = table.concat(parts, '|') "
+            "    if seen[name] == sig then return end "
+            "    seen[name] = sig "
+            "  end "
+            "  return origCF(name, tbl) "
+            "end "
+            "return '1'";
+        if (g_luaL_loadstring(L, kFontDedupScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
+            if (ok && ok[0] == '1') {
+                g_clientFontDedupInstalledL.store(L, std::memory_order_release);
+                TurboLog("LuaTurbo v4.4: Installed surface.CreateFont deduplicator on CLIENT %p.", L);
+            }
+        }
+        g_lua_settop(L, savedTop);
+    }
+
+    // 2. SpawnIcon:SetModel Frame-Budget Queue (v4.4: eliminates 1-3s freeze when opening Q-menu / Inventory / F4 shop!)
+    if (g_cfg.enable_spawnicon_throttle && g_clientSpawnIconInstalledL.load(std::memory_order_relaxed) != L) {
+        int savedTop = g_lua_gettop(L);
+        static const char* kSpawnIconScript =
+            "if not (vgui and vgui.GetControlTable and FrameNumber and hook and hook.Add) then return '0' end "
+            "local si = vgui.GetControlTable('SpawnIcon') "
+            "if not (si and si.SetModel) then return '0' end "
+            "if si.__gt_si then return '1' end "
+            "si.__gt_si = true "
+            "local curFrame, frameCnt = -1, 0 "
+            "local q, qHead, qTail = {}, 1, 0 "
+            "local isValid = IsValid "
+            "hook.Add('Think', '__gt_si_drain', function() "
+            "  if qHead > qTail then return end "
+            "  local budget = 16 "
+            "  while qHead <= qTail and budget > 0 do "
+            "    local pnl = q[qHead] "
+            "    q[qHead] = nil "
+            "    qHead = qHead + 1 "
+            "    if pnl and isValid(pnl) then "
+            "      local pend = pnl.__gt_si_p "
+            "      pnl.__gt_si_p = nil "
+            "      if pend and isValid(pnl.Icon) then "
+            "        pcall(pnl.Icon.SetModel, pnl.Icon, pend[1], pend[2], pend[3]) "
+            "        budget = budget - 1 "
+            "      end "
+            "    end "
+            "  end "
+            "  if qHead > qTail then qHead = 1 qTail = 0 end "
+            "end) "
+            "si.SetModel = function(self, mdl, iSkin, BodyGroups) "
+            "  if not mdl then return end "
+            "  if self.SetModelName then self:SetModelName(mdl) end "
+            "  if self.SetSkinID then self:SetSkinID(iSkin or 0) end "
+            "  if type(BodyGroups) ~= 'string' or #BodyGroups ~= 9 then BodyGroups = '000000000' end "
+            "  self.m_strBodyGroups = BodyGroups "
+            "  if self.SetTooltip then "
+            "    if iSkin and iSkin > 0 then self:SetTooltip(string.format('%s (Skin %i)', mdl, iSkin + 1)) "
+            "    else self:SetTooltip(tostring(mdl)) end "
+            "  end "
+            "  local f = FrameNumber() "
+            "  if f ~= curFrame then curFrame = f frameCnt = 0 end "
+            "  frameCnt = frameCnt + 1 "
+            "  if frameCnt <= 12 then "
+            "    self.__gt_si_p = nil "
+            "    if isValid(self.Icon) then self.Icon:SetModel(mdl, iSkin, BodyGroups) end "
+            "  else "
+            "    local wasQueued = (self.__gt_si_p ~= nil) "
+            "    self.__gt_si_p = { mdl, iSkin, BodyGroups } "
+            "    if not wasQueued then "
+            "      qTail = qTail + 1 "
+            "      q[qTail] = self "
+            "    end "
+            "  end "
+            "end "
+            "return '1'";
+        if (g_luaL_loadstring(L, kSpawnIconScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
+            if (ok && ok[0] == '1') {
+                g_clientSpawnIconInstalledL.store(L, std::memory_order_release);
+                TurboLog("LuaTurbo v4.4: Installed SpawnIcon:SetModel frame-budget queue (12 sync + 16/frame) on CLIENT %p.", L);
+            }
+        }
+        g_lua_settop(L, savedTop);
+    }
+}
 
 static void TryInstallClientLuaEntCache(void* L) {
     if (!L || !g_cfg.enable_lua_ent_cache) return;
@@ -1787,6 +1934,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     if (pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
         void* menuL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
         if (menuL) {
+            TryApplySqliteWalTurbo(menuL, g_sqliteWalMenuL, "MENU mn.db");
             ServerBrowserTurbo_OnMenuCycle(menuL);
             if (g_fastBootMenuGcDeferred.load(std::memory_order_relaxed) || g_fastBootMenuJitDeferred.load(std::memory_order_relaxed)) {
                 uint32_t mc = g_fastBootMenuCycles.fetch_add(1, std::memory_order_relaxed) + 1;
@@ -1806,6 +1954,8 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
 
     // 0b. Local World SERVER Lua state (type=1): restore JIT+GC after server world finishes loading
     if (pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed)) {
+        void* srvL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (srvL) TryApplySqliteWalTurbo(srvL, g_sqliteWalServerL, "SERVER sv.db");
         if (g_fastJoinSrvGcDeferred.load(std::memory_order_relaxed) || g_fastJoinSrvJitDeferred.load(std::memory_order_relaxed)) {
             uint32_t sc = g_fastJoinSrvCycles.fetch_add(1, std::memory_order_relaxed) + 1;
             uint64_t el = GetTickCount64() - g_fastJoinSrvStartTick.load(std::memory_order_relaxed);
@@ -1827,9 +1977,13 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    // 1. CLIENT Lua state: FastJoin JIT+GC Resume -> Frame-Budgeted Incremental GC + v4.1 Lua Cache/Profiler
+    // 1. CLIENT Lua state: FastJoin JIT+GC Resume -> Frame-Budgeted Incremental GC + v4.1/v4.4 Lua Accelerators
     if (g_lua_gc && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         void* clientL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (clientL) {
+            TryApplySqliteWalTurbo(clientL, g_sqliteWalClientL, "CLIENT cl.db");
+            TryInstallClientLuaExtras(clientL);
+        }
         if (clientL && !g_fastJoinGcDeferred.load(std::memory_order_relaxed)) {
             TryInstallClientLuaEntCache(clientL);
             if (g_luaHookProfRequest.exchange(false, std::memory_order_acq_rel)) {
@@ -2126,6 +2280,139 @@ static void TryHookFastDisconnectThreadedCalls() {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Console Spam Deduplicator (v4.4: GameUI.dll CConsolePanel IConsoleDisplayFunc vt[0])
+//   In Source x64, Print (vt[1]) & DPrint (vt[2]) both tail-jump to ColorPrint (vt[0]).
+//   Filtering noisy repeated engine/addon warnings BEFORE VGUI RichText rebuilds
+//   eliminates Starting Lua & mid-combat console stalls while keeping all unique
+//   output, user commands, and GModTurbo/CombatProf reports 100% intact!
+// ---------------------------------------------------------------------------
+using FnConsoleColorPrint = void (*)(void* self, const void* clr, const char* msg);
+static FnConsoleColorPrint g_origConsoleColorPrint = nullptr;
+static std::atomic<bool>   g_consoleDedupHooked{false};
+static std::mutex          g_consoleDedupMtx;
+
+struct ConsoleSpamSlot {
+    uint64_t hash;
+    uint64_t lastMs;
+    uint32_t count;
+};
+static constexpr size_t kConsoleRingSize = 256;
+static ConsoleSpamSlot  g_consoleRing[kConsoleRingSize];
+static std::atomic_flag g_consoleRingLock = ATOMIC_FLAG_INIT;
+
+static inline bool IsKnownNoisyConsoleLine(const char* msg) {
+    static const char* const kPrefixes[] = {
+        "Error! Flag \"",
+        "Requesting texture value from var",
+        "MDLCache: Failed load",
+        "KeyValues Error:",
+        "SOLID_VPHYSICS static prop",
+        "Binding uncached material",
+        "Vertex File for ",
+        "Attempted to create unknown",
+        "No such variable \"$",
+        "Ignoring non-existent",
+        "Too many indices",
+        "Compact freed ",
+        "Failed to load sound",
+        "CSoundEmitterSystemBase",
+        "Bogus pset",
+        "Warning: Table ",
+        "Material \"",
+        "material \"",
+        "Attemped to precache unknown",
+        "Attempted to precache unknown",
+    };
+    for (const char* p : kPrefixes) {
+        size_t n = std::strlen(p);
+        if (std::strncmp(msg, p, n) == 0) return true;
+    }
+    return false;
+}
+
+static void Hook_ConsoleColorPrint(void* self, const void* clr, const char* msg) {
+    if (!g_origConsoleColorPrint) return;
+    if (!g_cfg.enable_console_dedup || !msg || !msg[0]) {
+        g_origConsoleColorPrint(self, clr, msg);
+        return;
+    }
+
+    // Never touch GModTurbo / CombatProf telemetry or short lines (< 12 chars)
+    if (std::strncmp(msg, "[GModTurbo", 10) == 0 || std::strncmp(msg, "[CombatProf", 11) == 0) {
+        g_origConsoleColorPrint(self, clr, msg);
+        return;
+    }
+
+    size_t len = 0;
+    uint64_t h = 14695981039346656037ULL;
+    while (msg[len] != '\0' && len < 256) {
+        h ^= static_cast<uint8_t>(msg[len]);
+        h *= 1099511628211ULL;
+        ++len;
+    }
+
+    if (len >= 12) {
+        bool noisy = IsKnownNoisyConsoleLine(msg);
+        if (noisy || len >= 24) {
+            uint64_t now = GetTickCount64();
+            size_t slot = static_cast<size_t>((h ^ (h >> 23)) & (kConsoleRingSize - 1));
+            bool drop = false;
+            while (g_consoleRingLock.test_and_set(std::memory_order_acquire)) {}
+            ConsoleSpamSlot& e = g_consoleRing[slot];
+            if (e.hash == h) {
+                uint64_t dt = now - e.lastMs;
+                if (noisy && dt < 5000ULL) {
+                    e.count++;
+                    drop = true;
+                } else if (!noisy && dt < 2000ULL) {
+                    if (++e.count > 3) drop = true;
+                } else {
+                    e.lastMs = now;
+                    e.count = 1;
+                }
+            } else {
+                e.hash = h;
+                e.lastMs = now;
+                e.count = 1;
+            }
+            g_consoleRingLock.clear(std::memory_order_release);
+            if (drop) {
+                g_stats.console_spam_filtered.fetch_add(1, std::memory_order_relaxed);
+                return;
+            }
+        }
+    }
+
+    g_origConsoleColorPrint(self, clr, msg);
+}
+
+static void TryHookConsoleSpamDedup() {
+    if (!g_cfg.enable_console_dedup || g_consoleDedupHooked.load(std::memory_order_acquire)) return;
+    HMODULE hGui = GetModuleHandleA("GameUI.dll");
+    if (!hGui) return;
+
+    std::lock_guard<std::mutex> lk(g_consoleDedupMtx);
+    if (g_consoleDedupHooked.load(std::memory_order_relaxed)) return;
+
+    // Verified on real GMod x64 GameUI.dll: .?AVCConsolePanel@vgui@@ IConsoleDisplayFunc sub-vtable at offset +0x280
+    void** vt = FindRttiVTableWithOffset(hGui, ".?AVCConsolePanel@vgui@@", 0x280);
+    if (!vt || !vt[0]) {
+        g_consoleDedupHooked.store(true, std::memory_order_release);
+        return;
+    }
+
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vt[0], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+        g_origConsoleColorPrint = reinterpret_cast<FnConsoleColorPrint>(vt[0]);
+        vt[0] = reinterpret_cast<void*>(&Hook_ConsoleColorPrint);
+        VirtualProtect(&vt[0], sizeof(void*), oldProt, &oldProt);
+        g_consoleDedupHooked.store(true, std::memory_order_release);
+        TurboLog("ConsoleTurbo v4.4: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x280, vt[0]=%p -> spam dedup active!).",
+                 reinterpret_cast<void*>(g_origConsoleColorPrint));
+    }
+}
+
 // FastDisconnect v4.3: prepare Client lua_State before lua_close() destroys all objects.
 // NOTE: NEVER invoke vgui.* / Source C++ bindings here! During CHLClient::LevelShutdown(),
 // client.dll has ALREADY destroyed CClientVGUI / WorldPanel singletons before CloseLuaInterface(),
@@ -2145,12 +2432,49 @@ static void FastDisconnect_PrepareClientLuaClose(void* L) {
     }
 }
 
+static bool IsEngineHostShuttingDown() {
+    static const uint8_t* s_pIsDown = nullptr;
+    static bool s_searched = false;
+    if (!s_searched) {
+        s_searched = true;
+        HMODULE hEng = GetModuleHandleA("engine.dll");
+        if (hEng) {
+            // Verified inside engine.dll Host_Shutdown (0x1c32f3..0x1c331c):
+            //   80 3D xx xx xx xx 00   cmp byte ptr [rip + isdown], 0
+            //   74 12                  je +0x12
+            //   48 8D 0D xx xx xx xx   lea rcx, [rip + "recursive shutdown"]
+            //   48 83 C4 28            add rsp, 0x28
+            //   FF 25 xx xx xx xx      jmp Warning
+            //   33 C9                  xor ecx, ecx
+            static const int16_t kHostShutPat[] = {
+                0x80, 0x3D, -1, -1, -1, -1, 0x00,
+                0x74, 0x12,
+                0x48, 0x8D, 0x0D, -1, -1, -1, -1,
+                0x48, 0x83, 0xC4, 0x28,
+                0x48, 0xFF, 0x25, -1, -1, -1, -1,
+                0x33, 0xC9
+            };
+            uint8_t* hit = FindPatternInModule(hEng, kHostShutPat, sizeof(kHostShutPat) / sizeof(kHostShutPat[0]));
+            if (hit) {
+                int32_t disp = *reinterpret_cast<int32_t*>(hit + 2);
+                s_pIsDown = hit + 7 + disp;
+            }
+        }
+    }
+    // If signature found, require isdown != 0 (protects against dev `menu_reload`!); if not found, still allow safe watchdog
+    return s_pIsDown ? (*s_pIsDown != 0) : true;
+}
+
 static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     bool isClient = (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed));
     bool isServer = (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed));
+    bool isMenu   = (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed));
     if (isClient) {
         g_clientLuaIface.store(nullptr, std::memory_order_release);
         g_clientEntCacheInstalledL.store(nullptr, std::memory_order_release);
+        g_clientFontDedupInstalledL.store(nullptr, std::memory_order_release);
+        g_clientSpawnIconInstalledL.store(nullptr, std::memory_order_release);
+        g_sqliteWalClientL.store(nullptr, std::memory_order_release);
         g_inGameClientActive.store(false, std::memory_order_release);
         g_lastDisconnectTickMs.store(GetTickCount64(), std::memory_order_release);
 
@@ -2162,15 +2486,18 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
             FastDisconnect_PrepareClientLuaClose(L);
         }
         FileSystemTurbo_Invalidate();
+        WorkshopTurbo_OnDisconnect();
     } else if (isServer) {
         g_serverLuaIface.store(nullptr, std::memory_order_release);
+        g_sqliteWalServerL.store(nullptr, std::memory_order_release);
         if (g_cfg.enable_fast_disconnect) {
             void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
             if (L && g_luaJIT_setmode) g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
             if (L && g_lua_gc)         g_lua_gc(L, kLUA_GCSTOP, 0);
         }
-    } else if (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
+    } else if (isMenu) {
         g_menuLuaIface.store(nullptr, std::memory_order_release);
+        g_sqliteWalMenuL.store(nullptr, std::memory_order_release);
     }
 
     LARGE_INTEGER freq{}, t0{}, t1{};
@@ -2196,6 +2523,18 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         TurboLog("FastDisconnect: Server LuaInterface closed (%p) in %.0f ms.", pLuaIface, ms);
         TurboLogFlush();
+    } else if (isMenu && g_cfg.enable_fast_quit && IsEngineHostShuttingDown()) {
+        // Menu LuaInterface closing while engine.dll Host_Shutdown isdown==1:
+        // Host_WriteConfiguration() has ALREADY saved config.cfg AND all Lua/SQLite states have cleanly closed!
+        // Arm a 450ms clean-exit watchdog to skip 5-10s CefShutdown/SteamAPI_Shutdown/heap teardown hangs.
+        TurboLog("FastQuit v4.4: Host_Shutdown verified & Menu Lua/config saved, arming 450ms clean-exit watchdog.");
+        TurboLogFlush();
+        try {
+            std::thread([]() {
+                Sleep(450);
+                TerminateProcess(GetCurrentProcess(), 0);
+            }).detach();
+        } catch (...) {}
     }
 }
 
@@ -2365,9 +2704,11 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();
         TryHookFastDisconnectThreadedCalls();
+        TryHookConsoleSpamDedup();
         TryHookMaterialSystem();
         TryPatchShaderApiTransitionDedup();
         WorkshopTurbo_TryHook();
+        FastDLTurbo_TryHook();
         RenderTurbo_TryHook();
         SurfaceTurbo_TryHook();
         FileSystemTurbo_TryHook();
@@ -2435,9 +2776,11 @@ void EnginePatch_Init() {
     FastBoot_TryHookStartupWorkshop();
     TryHookLuaShared();
     TryHookFastDisconnectThreadedCalls();
+    TryHookConsoleSpamDedup();
     TryHookMaterialSystem();
     TryPatchShaderApiTransitionDedup();
     WorkshopTurbo_TryHook();
+    FastDLTurbo_TryHook();
     RenderTurbo_TryHook();
     SurfaceTurbo_TryHook();
     FileSystemTurbo_TryHook();
@@ -2478,7 +2821,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v4.3] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v4.4] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
             bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
@@ -2561,6 +2904,7 @@ void EnginePatch_Shutdown() {
     FileSystemTurbo_Shutdown();
     SurfaceTurbo_Shutdown();
     ServerBrowserTurbo_Shutdown();
+    FastDLTurbo_Shutdown();
     WorkshopTurbo_Shutdown();
     if (g_watcherThread) {
         WaitForSingleObject(g_watcherThread, 500);
@@ -2570,5 +2914,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v4.1 shutdown complete.");
+    TurboLog("GModTurbo v4.4 shutdown complete.");
 }

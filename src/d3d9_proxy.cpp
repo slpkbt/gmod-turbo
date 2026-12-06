@@ -187,7 +187,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v4.3 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v4.4 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -200,6 +200,10 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
         "EnableFastDisconnect=1\n"
+        "EnableFastQuit=1\n"
+        "EnableParallelLuaUnpack=1\n"
+        "EnableFastDLParallel=1\n"
+        "EnablePostSpawnPrewarm=1\n"
         "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs)\n"
         "FastJoinMode=1\n"
         "SkipRemoteLoadingURL=1\n"
@@ -220,7 +224,11 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableFileSystemCache=1\n"
         "EnableParticleCull=1\n"
         "EnableInterpThrottle=1\n"
-        "EnableLuaEntCache=1\n\n"
+        "EnableLuaEntCache=1\n"
+        "EnableSqliteWAL=1\n"
+        "EnableSpawnIconThrottle=1\n"
+        "EnableFontDedup=1\n"
+        "EnableConsoleDedup=1\n\n"
         "[CPU]\n"
         "UnlockThreadPool=1\n"
         "ThreadPoolMaxThreads=0\n"
@@ -300,6 +308,10 @@ void TurboLoadConfig() {
     g_cfg.enable_particle_cull        = ini.GetBool("DeepTurbo", "EnableParticleCull", true);
     g_cfg.enable_interp_throttle      = ini.GetBool("DeepTurbo", "EnableInterpThrottle", true);
     g_cfg.enable_lua_ent_cache        = ini.GetBool("DeepTurbo", "EnableLuaEntCache", true);
+    g_cfg.enable_sqlite_wal           = ini.GetBool("DeepTurbo", "EnableSqliteWAL", true);
+    g_cfg.enable_spawnicon_throttle   = ini.GetBool("DeepTurbo", "EnableSpawnIconThrottle", true);
+    g_cfg.enable_font_dedup           = ini.GetBool("DeepTurbo", "EnableFontDedup", true);
+    g_cfg.enable_console_dedup        = ini.GetBool("DeepTurbo", "EnableConsoleDedup", true);
 
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
@@ -337,6 +349,10 @@ void TurboLoadConfig() {
 
     g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
     g_cfg.enable_fast_disconnect      = ini.GetBool("FastJoin",  "EnableFastDisconnect", true);
+    g_cfg.enable_fast_quit            = ini.GetBool("FastJoin",  "EnableFastQuit", true);
+    g_cfg.enable_parallel_lua_unpack  = ini.GetBool("FastJoin",  "EnableParallelLuaUnpack", true);
+    g_cfg.enable_fastdl_parallel      = ini.GetBool("FastJoin",  "EnableFastDLParallel", true);
+    g_cfg.enable_postspawn_prewarm    = ini.GetBool("FastJoin",  "EnablePostSpawnPrewarm", true);
     g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 1);
     g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
@@ -346,12 +362,11 @@ void TurboLoadConfig() {
     g_cfg.enable_hotkeys              = ini.GetBool("Telemetry", "EnableHotkeys", true);
     g_cfg.stats_interval_sec          = ini.GetInt ("Telemetry", "StatsIntervalSec", 10);
 
-    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d FastDisc=%d StateCache=%d ResCache=%d Slab=%d Bone=%d HiZ=%d FS=%d Part=%d Interp=%d LuaJIT=%d)",
+    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d FastDisc=%d FastQuit=%d WAL=%d SpecLua=%d FastDL=%d ConDedup=%d FontDedup=%d SI=%d)",
              TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_borderless_fullscreen,
-             g_cfg.enable_skip_startup_workshop, g_cfg.enable_fast_disconnect, g_cfg.enable_state_cache, g_cfg.enable_resource_cache,
-             g_cfg.enable_slab_allocator, g_cfg.enable_bone_cache, g_cfg.enable_hiz_occlusion,
-             g_cfg.enable_filesystem_cache, g_cfg.enable_particle_cull, g_cfg.enable_interp_throttle,
-             g_cfg.enable_luajit_turbo);
+             g_cfg.enable_skip_startup_workshop, g_cfg.enable_fast_disconnect, g_cfg.enable_fast_quit,
+             g_cfg.enable_sqlite_wal, g_cfg.enable_parallel_lua_unpack, g_cfg.enable_fastdl_parallel,
+             g_cfg.enable_console_dedup, g_cfg.enable_font_dedup, g_cfg.enable_spawnicon_throttle);
 }
 
 void TurboSaveConfig() {
@@ -374,6 +389,10 @@ void TurboSaveConfig() {
     wBool(L"FastBoot",  L"SkipStartupWorkshop",    g_cfg.enable_skip_startup_workshop);
     wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
     wBool(L"FastJoin",  L"EnableFastDisconnect",   g_cfg.enable_fast_disconnect);
+    wBool(L"FastJoin",  L"EnableFastQuit",         g_cfg.enable_fast_quit);
+    wBool(L"FastJoin",  L"EnableParallelLuaUnpack",g_cfg.enable_parallel_lua_unpack);
+    wBool(L"FastJoin",  L"EnableFastDLParallel",   g_cfg.enable_fastdl_parallel);
+    wBool(L"FastJoin",  L"EnablePostSpawnPrewarm", g_cfg.enable_postspawn_prewarm);
     {
         wchar_t mBuf[8];
         _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 1));
@@ -398,6 +417,10 @@ void TurboSaveConfig() {
     wBool(L"DeepTurbo", L"EnableParticleCull",     g_cfg.enable_particle_cull);
     wBool(L"DeepTurbo", L"EnableInterpThrottle",   g_cfg.enable_interp_throttle);
     wBool(L"DeepTurbo", L"EnableLuaEntCache",      g_cfg.enable_lua_ent_cache);
+    wBool(L"DeepTurbo", L"EnableSqliteWAL",        g_cfg.enable_sqlite_wal);
+    wBool(L"DeepTurbo", L"EnableSpawnIconThrottle",g_cfg.enable_spawnicon_throttle);
+    wBool(L"DeepTurbo", L"EnableFontDedup",        g_cfg.enable_font_dedup);
+    wBool(L"DeepTurbo", L"EnableConsoleDedup",     g_cfg.enable_console_dedup);
 
     wBool(L"CPU",       L"UnlockThreadPool",       g_cfg.enable_threadpool_unlock);
     wBool(L"LuaJIT",    L"EnableFrameBudgetGC",    g_cfg.enable_frame_budget_gc);
@@ -469,7 +492,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v4.3 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v4.4 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 

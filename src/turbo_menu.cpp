@@ -22,9 +22,9 @@ namespace {
 
 static constexpr int kMenuW = 468;
 static constexpr int kMenuH = 718;
-static constexpr int kRowH  = 22;
-static constexpr int kNumItems = 26;
-static constexpr int kLiveCount = 20;
+static constexpr int kRowH  = 20;
+static constexpr int kNumItems = 28;
+static constexpr int kLiveCount = 22;
 
 struct MenuVertex {
     float    x, y, z, rhw;
@@ -241,6 +241,8 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"VGUI Surface & Zero-Alpha Skip", false },
     { L"VFileSystem022 Neg-Lookup Cache",false },
     { L"Lua ents.GetAll 1-Frame Cache",  false },
+    { L"SQLite WAL & SpawnIcon Anti-Stutter", false },
+    { L"Console Spam & Font Deduplicator", false },
     { L"Frame-Budgeted LuaJIT GC",       false },
     { L"Workshop Parallel Turbo",        false },
     { L"Async Lua Cache Disk Writer",    false },
@@ -249,7 +251,7 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"FastJoin: Skip Remote LoadingURL",false },
     { L"FastDisconnect (Instant Leave)", false },
     { L"Loading Telemetry HUD",          false },
-    // 20..25: Boot-only patches (saved to INI, applied on restart)
+    // 22..27: Boot-only patches (saved to INI, applied on restart)
     { L"DXVK 3.2 Vulkan Backend",        true  },
     { L"Borderless Fullscreen (No Flicker)", true },
     { L"Tier0 256MB Slab Allocator",     true  },
@@ -286,7 +288,7 @@ struct TurboMenuRenderer {
         if (idx < kLiveCount) {
             return 58 + idx * kRowH;                    // Live section: 58..497
         }
-        return 522 + (idx - kLiveCount) * kRowH;        // Boot-only section: 522..653
+        return 522 + (idx - kLiveCount) * kRowH;        // Boot-only section: 522..641
     }
 
     bool GetItemBool(int idx) const {
@@ -302,20 +304,22 @@ struct TurboMenuRenderer {
             case 9:  return g_cfg.enable_surface_turbo;
             case 10: return g_cfg.enable_filesystem_cache;
             case 11: return g_cfg.enable_lua_ent_cache;
-            case 12: return g_cfg.enable_frame_budget_gc;
-            case 13: return g_cfg.enable_workshop_turbo;
-            case 14: return g_cfg.enable_async_lua_cache;
-            case 15: return g_cfg.enable_server_browser_turbo;
-            case 16: return g_cfg.enable_fast_join;
-            case 17: return g_cfg.skip_remote_loadingurl;
-            case 18: return g_cfg.enable_fast_disconnect;
-            case 19: return g_cfg.show_loading_hud;
-            case 20: return g_cfg.use_dxvk;
-            case 21: return g_cfg.enable_borderless_fullscreen;
-            case 22: return g_cfg.enable_slab_allocator;
-            case 23: return g_cfg.enable_threadpool_unlock;
-            case 24: return g_cfg.enable_fast_boot;
-            case 25: return g_cfg.enable_skip_startup_workshop;
+            case 12: return g_cfg.enable_sqlite_wal && g_cfg.enable_spawnicon_throttle;
+            case 13: return g_cfg.enable_console_dedup && g_cfg.enable_font_dedup;
+            case 14: return g_cfg.enable_frame_budget_gc;
+            case 15: return g_cfg.enable_workshop_turbo;
+            case 16: return g_cfg.enable_async_lua_cache;
+            case 17: return g_cfg.enable_server_browser_turbo;
+            case 18: return g_cfg.enable_fast_join;
+            case 19: return g_cfg.skip_remote_loadingurl;
+            case 20: return g_cfg.enable_fast_disconnect;
+            case 21: return g_cfg.show_loading_hud;
+            case 22: return g_cfg.use_dxvk;
+            case 23: return g_cfg.enable_borderless_fullscreen;
+            case 24: return g_cfg.enable_slab_allocator;
+            case 25: return g_cfg.enable_threadpool_unlock;
+            case 26: return g_cfg.enable_fast_boot;
+            case 27: return g_cfg.enable_skip_startup_workshop;
             default: return true;
         }
     }
@@ -342,24 +346,37 @@ struct TurboMenuRenderer {
             case 9:  g_cfg.enable_surface_turbo        = !g_cfg.enable_surface_turbo; break;
             case 10: g_cfg.enable_filesystem_cache     = !g_cfg.enable_filesystem_cache; break;
             case 11: g_cfg.enable_lua_ent_cache        = !g_cfg.enable_lua_ent_cache; break;
-            case 12: g_cfg.enable_frame_budget_gc      = !g_cfg.enable_frame_budget_gc; break;
-            case 13: g_cfg.enable_workshop_turbo       = !g_cfg.enable_workshop_turbo; break;
-            case 14: g_cfg.enable_async_lua_cache      = !g_cfg.enable_async_lua_cache; break;
-            case 15: g_cfg.enable_server_browser_turbo = !g_cfg.enable_server_browser_turbo; break;
-            case 16:
+            case 12: {
+                bool next = !(g_cfg.enable_sqlite_wal && g_cfg.enable_spawnicon_throttle);
+                g_cfg.enable_sqlite_wal = next;
+                g_cfg.enable_spawnicon_throttle = next;
+                g_cfg.enable_postspawn_prewarm = next;
+                break;
+            }
+            case 13: {
+                bool next = !(g_cfg.enable_console_dedup && g_cfg.enable_font_dedup);
+                g_cfg.enable_console_dedup = next;
+                g_cfg.enable_font_dedup = next;
+                break;
+            }
+            case 14: g_cfg.enable_frame_budget_gc      = !g_cfg.enable_frame_budget_gc; break;
+            case 15: g_cfg.enable_workshop_turbo       = !g_cfg.enable_workshop_turbo; break;
+            case 16: g_cfg.enable_async_lua_cache      = !g_cfg.enable_async_lua_cache; break;
+            case 17: g_cfg.enable_server_browser_turbo = !g_cfg.enable_server_browser_turbo; break;
+            case 18:
                 g_cfg.fastjoin_mode = (g_cfg.fastjoin_mode == 0) ? 1 : 0;
                 g_cfg.enable_fast_join = true;
                 EnginePatch_RequestApplyCVars();
                 break;
-            case 17: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
-            case 18: g_cfg.enable_fast_disconnect      = !g_cfg.enable_fast_disconnect; EnginePatch_RequestApplyCVars(); break;
-            case 19: g_cfg.show_loading_hud            = !g_cfg.show_loading_hud; break;
-            case 20: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
-            case 21: g_cfg.enable_borderless_fullscreen= !g_cfg.enable_borderless_fullscreen; restartPending = true; break;
-            case 22: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
-            case 23: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
-            case 24: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
-            case 25: g_cfg.enable_skip_startup_workshop= !g_cfg.enable_skip_startup_workshop; restartPending = true; break;
+            case 19: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
+            case 20: g_cfg.enable_fast_disconnect      = !g_cfg.enable_fast_disconnect; EnginePatch_RequestApplyCVars(); break;
+            case 21: g_cfg.show_loading_hud            = !g_cfg.show_loading_hud; break;
+            case 22: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
+            case 23: g_cfg.enable_borderless_fullscreen= !g_cfg.enable_borderless_fullscreen; restartPending = true; break;
+            case 24: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
+            case 25: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
+            case 26: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
+            case 27: g_cfg.enable_skip_startup_workshop= !g_cfg.enable_skip_startup_workshop; restartPending = true; break;
             default: return;
         }
         TurboSaveConfig();
@@ -446,7 +463,7 @@ struct TurboMenuRenderer {
         // Header (y = 8..40)
         canvas.FillCircle(20.0f, 23.0f, 4.0f, 74, 222, 128, 255);
         canvas.DrawTextMask(canvas.fTitle, L"GMODTURBO", 32, 14, 105, 18, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fItem,  L"v4.3 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fItem,  L"v4.4 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         wchar_t fpsBuf[64];
         double fps  = g_stats.last_avg_fps.load(std::memory_order_relaxed);
@@ -516,28 +533,35 @@ struct TurboMenuRenderer {
             } else if (i == 10) {
                 uint64_t fs = g_stats.fs_neg_cache_hits.load(std::memory_order_relaxed);
                 if (fs > 0) { wchar_t n[16]; FormatShortCount(n, 16, fs); _snwprintf(meta, 40, L"%ls hits", n); }
-            } else if (i == 15) {
+            } else if (i == 12) {
+                uint64_t mb = g_stats.postspawn_prewarmed_mb.load(std::memory_order_relaxed);
+                if (mb > 0) _snwprintf(meta, 40, L"%lluMB warm", (unsigned long long)mb);
+            } else if (i == 13) {
+                uint64_t cf = g_stats.console_spam_filtered.load(std::memory_order_relaxed)
+                            + g_stats.fonts_deduped.load(std::memory_order_relaxed);
+                if (cf > 0) { wchar_t n[16]; FormatShortCount(n, 16, cf); _snwprintf(meta, 40, L"%ls saved", n); }
+            } else if (i == 17) {
                 uint64_t f = g_stats.servers_fast_loaded.load(std::memory_order_relaxed);
                 uint64_t c = g_stats.servers_cached_count.load(std::memory_order_relaxed);
                 if (f > 0)      { wchar_t n[16]; FormatShortCount(n, 16, f); _snwprintf(meta, 40, L"%ls fast", n); }
                 else if (c > 0) { wchar_t n[16]; FormatShortCount(n, 16, c); _snwprintf(meta, 40, L"%ls cached", n); }
-            } else if (i == 16) {
+            } else if (i == 18) {
                 double js = g_stats.fastjoin_last_sec.load(std::memory_order_relaxed);
                 if (js > 0.1) _snwprintf(meta, 40, L"last %.1fs", js);
-            } else if (i == 18) {
+            } else if (i == 20) {
                 double dm = g_stats.fastdisconnect_last_ms.load(std::memory_order_relaxed);
                 if (dm > 0.5) _snwprintf(meta, 40, L"last %.0fms", dm);
-            } else if (i == 22) {
+            } else if (i == 24) {
                 uint64_t a = g_stats.slab_alloc_hits.load(std::memory_order_relaxed);
                 if (a > 0) { wchar_t n[16]; FormatShortCount(n, 16, a); _snwprintf(meta, 40, L"%ls allocs", n); }
-            } else if (i == 25) {
+            } else if (i == 27) {
                 uint32_t sk = g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed);
                 if (sk > 0) _snwprintf(meta, 40, L"%u skipped", sk);
             }
 
             if (meta[0]) {
-                int mx = (kItems[i].requiresRestart || i == 16) ? 250 : 272;
-                int mw = (kItems[i].requiresRestart || i == 16) ? 116 : 132;
+                int mx = (kItems[i].requiresRestart || i == 18) ? 250 : 272;
+                int mw = (kItems[i].requiresRestart || i == 18) ? 116 : 132;
                 if (kItems[i].requiresRestart) mw = 86;
                 canvas.DrawTextMask(canvas.fSmall, meta, mx, ry, mw, kRowH - 2,
                                     DT_RIGHT | DT_VCENTER, 148, 163, 184);
@@ -550,26 +574,26 @@ struct TurboMenuRenderer {
                 if (g_cfg.preset == TurboPreset::Balanced)     { pname = L"BALANCED"; pr = 56;  pg = 189; pb = 248; }
                 else if (g_cfg.preset == TurboPreset::MaxFPS)  { pname = L"MAX FPS";  pr = 250; pg = 204; pb = 21;  }
                 else if (g_cfg.preset == TurboPreset::Extreme) { pname = L"EXTREME";  pr = 244; pg = 114; pb = 182; }
-                canvas.FillRect(374, ry + 2, 76, 18, 20, 32, 50, 240);
-                canvas.StrokeRect(374, ry + 2, 76, 18, pr, pg, pb, 160);
-                canvas.DrawTextMask(canvas.fBadge, pname, 374, ry + 2, 76, 18, DT_CENTER | DT_VCENTER, pr, pg, pb);
-            } else if (i == 16) {
+                canvas.FillRect(374, ry + 1, 76, 17, 20, 32, 50, 240);
+                canvas.StrokeRect(374, ry + 1, 76, 17, pr, pg, pb, 160);
+                canvas.DrawTextMask(canvas.fBadge, pname, 374, ry + 1, 76, 17, DT_CENTER | DT_VCENTER, pr, pg, pb);
+            } else if (i == 18) {
                 // FastJoin speed mode selector pill (NORMAL / HYPER — 0 ERRORs!)
                 const wchar_t* mname = (g_cfg.fastjoin_mode >= 1) ? L"HYPER" : L"NORMAL";
                 uint8_t mr = (g_cfg.fastjoin_mode >= 1) ? 56  : 74;
                 uint8_t mg = (g_cfg.fastjoin_mode >= 1) ? 189 : 222;
                 uint8_t mb = (g_cfg.fastjoin_mode >= 1) ? 248 : 128;
-                canvas.FillRect(374, ry + 2, 76, 18, 20, 32, 50, 240);
-                canvas.StrokeRect(374, ry + 2, 76, 18, mr, mg, mb, 180);
-                canvas.DrawTextMask(canvas.fBadge, mname, 374, ry + 2, 76, 18, DT_CENTER | DT_VCENTER, mr, mg, mb);
+                canvas.FillRect(374, ry + 1, 76, 17, 20, 32, 50, 240);
+                canvas.StrokeRect(374, ry + 1, 76, 17, mr, mg, mb, 180);
+                canvas.DrawTextMask(canvas.fBadge, mname, 374, ry + 1, 76, 17, DT_CENTER | DT_VCENTER, mr, mg, mb);
             } else {
                 if (kItems[i].requiresRestart) {
-                    canvas.FillRect(344, ry + 3, 58, 16, 50, 34, 14, 230);
-                    canvas.StrokeRect(344, ry + 3, 58, 16, 245, 158, 11, 140);
-                    canvas.DrawTextMask(canvas.fBadge, L"RESTART", 344, ry + 3, 58, 16,
+                    canvas.FillRect(344, ry + 2, 58, 15, 50, 34, 14, 230);
+                    canvas.StrokeRect(344, ry + 2, 58, 15, 245, 158, 11, 140);
+                    canvas.DrawTextMask(canvas.fBadge, L"RESTART", 344, ry + 2, 58, 15,
                                         DT_CENTER | DT_VCENTER, 251, 191, 36);
                 }
-                canvas.DrawToggleSwitch(414, ry + 3, GetItemBool(i));
+                canvas.DrawToggleSwitch(414, ry + 1, GetItemBool(i));
             }
         }
 

@@ -81,6 +81,14 @@ struct TurboConfig {
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
     bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
+    bool enable_fast_quit = true;         // v4.4 FastQuit: 0.6s clean exit watchdog after Host_WriteConfiguration (kills 5-10s quit hang)
+    bool enable_parallel_lua_unpack = true; // v4.4 Parallel Speculative LZMA unpack for GModDataPack Starting Lua (6-8 threads)
+    bool enable_sqlite_wal = true;        // v4.4 SQLite WAL + 64MB mmap for cl.db/mn.db/sv.db (kills inventory/addon sql.Query microstutters)
+    bool enable_fastdl_parallel = true;   // v4.4 8-thread WinHTTP keep-alive FastDL pre-downloader (sv_downloadurl)
+    bool enable_console_dedup = true;     // v4.4 GameUI CConsolePanel spam deduplicator (kills RichText console stutters)
+    bool enable_postspawn_prewarm = true; // v4.4 Post-spawn E-core prewarmer for mounted GMAs, weapons audio & spawnicons
+    bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)
+    bool enable_font_dedup = true;        // v4.4 C++ SetFontGlyphSet + Lua surface.CreateFont deduplicator
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional; default keeps cl_downloadfilter all so 0 ERRORs)
@@ -130,6 +138,12 @@ struct TurboStats {
     std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<double>   fastdisconnect_last_ms{0.0};
     std::atomic<uint64_t> fastdisconnect_async_cancels{0};
+    std::atomic<uint64_t> lua_spec_unpacked{0};
+    std::atomic<uint64_t> fastdl_prefetched{0};
+    std::atomic<uint64_t> console_spam_filtered{0};
+    std::atomic<uint64_t> fonts_deduped{0};
+    std::atomic<uint64_t> spawnicons_throttled{0};
+    std::atomic<uint64_t> postspawn_prewarmed_mb{0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
     std::atomic<uint32_t> fastboot_addons_skipped{0};
@@ -196,7 +210,13 @@ void EnginePatch_Shutdown();
 
 // Workshop Turbo module
 void WorkshopTurbo_TryHook();
+void WorkshopTurbo_OnDisconnect();
+void WorkshopTurbo_StartPostSpawnPrewarm();
 void WorkshopTurbo_Shutdown();
+
+// Parallel FastDL Pre-Downloader module (v4.4)
+void FastDLTurbo_TryHook();
+void FastDLTurbo_Shutdown();
 
 // VGUI Surface Turbo module (v3.6/v4.1)
 void SurfaceTurbo_TryHook();

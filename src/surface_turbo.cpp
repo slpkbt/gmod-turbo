@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 // ---------------------------------------------------------------------------
@@ -133,8 +134,41 @@ static inline uint64_t HashWString(const wchar_t* s, uint32_t& outLen) {
     return h;
 }
 
+struct FontGlyphKey {
+    std::string winName;
+    int tall = 0, weight = 0, blur = 0, scanlines = 0, flags = 0, rMin = 0, rMax = 0;
+    bool operator==(const FontGlyphKey& o) const noexcept {
+        return tall == o.tall && weight == o.weight && blur == o.blur &&
+               scanlines == o.scanlines && flags == o.flags &&
+               rMin == o.rMin && rMax == o.rMax && winName == o.winName;
+    }
+};
+static SRWLOCK g_fontDedupLock = SRWLOCK_INIT;
+static std::unordered_map<uint32_t, FontGlyphKey> g_fontGlyphCache;
+
 static bool Hook_SetFontGlyphSet(void* self, uint32_t font, const char* winName, int tall, int weight,
                                  int blur, int scanlines, int flags, int rMin, int rMax) {
+    if (g_cfg.enable_font_dedup && font != 0 && winName && winName[0]) {
+        FontGlyphKey k{ winName, tall, weight, blur, scanlines, flags, rMin, rMax };
+        AcquireSRWLockShared(&g_fontDedupLock);
+        auto it = g_fontGlyphCache.find(font);
+        if (it != g_fontGlyphCache.end() && it->second == k) {
+            ReleaseSRWLockShared(&g_fontDedupLock);
+            g_stats.fonts_deduped.fetch_add(1, std::memory_order_relaxed);
+            return true;
+        }
+        ReleaseSRWLockShared(&g_fontDedupLock);
+
+        bool ok = g_origSetFontGlyphSet(self, font, winName, tall, weight, blur, scanlines, flags, rMin, rMax);
+        g_fontGen.fetch_add(1, std::memory_order_relaxed);
+        if (ok) {
+            AcquireSRWLockExclusive(&g_fontDedupLock);
+            if (g_fontGlyphCache.size() > 4096) g_fontGlyphCache.clear();
+            g_fontGlyphCache[font] = std::move(k);
+            ReleaseSRWLockExclusive(&g_fontDedupLock);
+        }
+        return ok;
+    }
     g_fontGen.fetch_add(1, std::memory_order_relaxed);
     return g_origSetFontGlyphSet(self, font, winName, tall, weight, blur, scanlines, flags, rMin, rMax);
 }
@@ -322,9 +356,15 @@ void SurfaceTurbo_TryHook() {
 void SurfaceTurbo_OnReset() {
     g_fontGen.fetch_add(1, std::memory_order_relaxed);
     g_rgbaGen.fetch_add(1, std::memory_order_relaxed);
+    AcquireSRWLockExclusive(&g_fontDedupLock);
+    g_fontGlyphCache.clear();
+    ReleaseSRWLockExclusive(&g_fontDedupLock);
 }
 
 void SurfaceTurbo_Shutdown() {
+    AcquireSRWLockExclusive(&g_fontDedupLock);
+    g_fontGlyphCache.clear();
+    ReleaseSRWLockExclusive(&g_fontDedupLock);
     AcquireSRWLockExclusive(&g_rgbaLock);
     g_rgbaCache.clear();
     ReleaseSRWLockExclusive(&g_rgbaLock);

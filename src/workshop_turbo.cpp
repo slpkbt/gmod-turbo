@@ -594,6 +594,21 @@ static std::atomic<bool>       g_workshopHooked{false};
 static std::mutex              g_workshopHookMtx;
 static uint64_t                g_lastSweepTick = 0;
 static bool                    g_wsWasBusy     = false;
+static std::mutex              g_sessionGmaMtx;
+static std::vector<std::string> g_sessionMountedGmas;
+static std::unordered_set<uint64_t> g_sessionMountedIds;
+static std::atomic<uint64_t>   g_postSpawnPrewarmGen{0};
+
+static void RecordSessionMountedGma(const std::string& path) {
+    if (path.empty()) return;
+    std::lock_guard<std::mutex> lk(g_sessionGmaMtx);
+    for (const auto& s : g_sessionMountedGmas) {
+        if (s == path) return;
+    }
+    if (g_sessionMountedGmas.size() < 256) {
+        g_sessionMountedGmas.push_back(path);
+    }
+}
 
 static void Hook_ServerAddons_MountAll(void* self) {
     // Capture every legitimately mounted GMA path -> fileId + rtime into our persistent local cache!
@@ -615,6 +630,7 @@ static void Hook_ServerAddons_MountAll(void* self) {
                         uint64_t rt   = *reinterpret_cast<const uint64_t*>(entry + 0x28);
                         std::string p = strView->ToStdString();
                         if (fid != 0 && !p.empty()) {
+                            RecordSessionMountedGma(p);
                             auto it = g_wsCache.find(fid);
                             if (it == g_wsCache.end() || it->second.gmaPath != p || it->second.rtime != rt) {
                                 g_wsCache[fid] = CachedGmaEntry{ std::move(p), rt };
@@ -635,24 +651,37 @@ static void Hook_ServerAddons_MountAll(void* self) {
     }
 }
 
+// v4.4 Partial & Full Local Workshop Mount:
+// Mounts EVERY already-cached & up-to-date server GMA immediately (even if 1-N other addons
+// are missing/updated and still need Steam WebAPI), compacting rawQueue in-place so WebAPI
+// only queries the remaining missing IDs instead of stalling the entire 100-addon batch!
 static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>& rawIds, void* ugc) {
     if (!g_ppGarrysMod || !*g_ppGarrysMod || !ugc || rawIds.empty()) return false;
 
     std::vector<std::pair<uint64_t, CachedGmaEntry>> toMount;
+    std::vector<uint64_t> remaining;
     toMount.reserve(rawIds.size());
+    remaining.reserve(rawIds.size());
     {
         std::lock_guard<std::mutex> lk(g_wsCacheMtx);
         LoadWsCacheLocked();
         for (uint64_t fid : rawIds) {
             auto it = g_wsCache.find(fid);
-            if (it == g_wsCache.end()) return false;
+            if (it == g_wsCache.end()) {
+                remaining.push_back(fid);
+                continue;
+            }
             // Verify instant local Steam state (0.001ms in-memory call, zero network)
             uint32_t st = UGC_GetItemState(ugc, fid);
-            if (!(st & kEItemStateInstalled) || (st & kEItemStateNeedsUpdate)) return false;
-            if (!FileExistsUtf8(it->second.gmaPath)) return false;
+            if (!(st & kEItemStateInstalled) || (st & kEItemStateNeedsUpdate) || !FileExistsUtf8(it->second.gmaPath)) {
+                remaining.push_back(fid);
+                continue;
+            }
             toMount.push_back({ fid, it->second });
         }
     }
+
+    if (toMount.empty()) return false;
 
     // Resolve IGModWorkshop* via verified vt[5] chain: (*g_ppGarrysMod)->vt[+0x20]()->vt[+0x3b0]()
     void* pGmod = *g_ppGarrysMod;
@@ -674,32 +703,66 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
 
     size_t mountedOk = 0;
     for (const auto& item : toMount) {
+        bool alreadyMounted = false;
+        {
+            std::lock_guard<std::mutex> glk(g_sessionGmaMtx);
+            alreadyMounted = (g_sessionMountedIds.find(item.first) != g_sessionMountedIds.end());
+        }
+        if (alreadyMounted) {
+            ++mountedOk;
+            continue;
+        }
         MsvcStringView sv{};
         sv.ptr  = item.second.gmaPath.c_str();
         sv.size = item.second.gmaPath.size();
         sv.cap  = std::max<uint64_t>(sv.size | 0xFULL, 0x1FULL); // >= 16 -> non-SSO pointer mode (read-only!)
         if (fnMount(pWorkshop, &sv, nullptr, item.first, item.second.rtime, 1)) {
             ++mountedOk;
+            {
+                std::lock_guard<std::mutex> glk(g_sessionGmaMtx);
+                g_sessionMountedIds.insert(item.first);
+            }
+            RecordSessionMountedGma(item.second.gmaPath);
+        } else {
+            remaining.push_back(item.first);
         }
     }
 
-    if (mountedOk != toMount.size()) {
-        TurboLog("WorkshopTurbo: Instant cache mount partial (%zu/%zu), falling back to standard query.",
-                 mountedOk, toMount.size());
+    if (mountedOk == 0) return false;
+
+    // Compact raw queue [self+0x10..0x28] in-place so remaining IDs stay in already-allocated deque blocks!
+    auto* base = reinterpret_cast<uint8_t*>(self);
+    auto** rawMap     = *reinterpret_cast<uint64_t***>(base + 0x10);
+    size_t rawMapSize = *reinterpret_cast<size_t*>(base + 0x18);
+    size_t rawOff     = *reinterpret_cast<size_t*>(base + 0x20);
+    size_t rawSize    = *reinterpret_cast<size_t*>(base + 0x28);
+
+    if (remaining.empty()) {
+        *reinterpret_cast<size_t*>(base + 0x28) = 0;
+        *reinterpret_cast<size_t*>(base + 0x20) = 0;
+    } else if (rawMap && rawMapSize > 0 && (rawMapSize & (rawMapSize - 1)) == 0 && remaining.size() <= rawSize) {
+        for (size_t i = 0; i < remaining.size(); ++i) {
+            size_t idx = rawOff + i;
+            size_t blk = (idx >> 1) & (rawMapSize - 1);
+            if (rawMap[blk]) {
+                rawMap[blk][idx & 1] = remaining[i];
+            }
+        }
+        *reinterpret_cast<size_t*>(base + 0x28) = remaining.size();
+    } else {
         return false;
     }
-
-    // Clear raw queue [self+0x20..0x28] & set dirty flag [self+0x80]=1 so CServerAddons::Think
-    // immediately calls ReloadFilesystem + Refresh and finishes Workshop in 1 frame!
-    auto* base = reinterpret_cast<uint8_t*>(self);
-    *reinterpret_cast<size_t*>(base + 0x28) = 0;
-    *reinterpret_cast<size_t*>(base + 0x20) = 0;
-    *reinterpret_cast<uint8_t*>(base + 0x80) = 1;
+    *reinterpret_cast<uint8_t*>(base + 0x80) = 1; // Mark dirty so filesystem refreshes
 
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
-    TurboConsoleMsg("[GModTurbo v4.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
-                    mountedOk, toMount.size(), ms);
+    if (remaining.empty()) {
+        TurboConsoleMsg("[GModTurbo v4.4] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
+                        mountedOk, rawIds.size(), ms);
+    } else {
+        TurboConsoleMsg("[GModTurbo v4.4] WorkshopCache: Partial mount %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
+                        mountedOk, rawIds.size(), ms, remaining.size());
+    }
     return true;
 }
 
@@ -752,11 +815,12 @@ static bool Hook_ServerAddons_Think(void* self) {
                 }
 
                 if (preQueued > 0) {
-                    TurboConsoleMsg("[GModTurbo v4.0] WorkshopTurbo: Instant 0ms pre-download started for %u missing addons (before Steam WebAPI!)",
+                    TurboConsoleMsg("[GModTurbo v4.4] WorkshopTurbo: Instant 0ms pre-download started for %u missing addons (before Steam WebAPI!)",
                                     preQueued);
-                } else if (g_cfg.fastjoin_mode >= 1 && pendingQuery == UINT64_MAX && !rawIds.empty()) {
-                    // Hyper Mode: if ALL server addons are already cached & up-to-date locally,
-                    // mount all GMAs directly in ~50ms and skip the 4.5s Steam WebAPI query completely!
+                }
+                // v4.4: Always try mounting all already-cached local GMAs immediately (full OR partial!)
+                // while any missing/outdated addons download or query WebAPI!
+                if (g_cfg.fastjoin_mode >= 1 && pendingQuery == UINT64_MAX && !rawIds.empty()) {
                     TryInstantMountCachedAddons(self, rawIds, ugc);
                 }
             }
@@ -1510,6 +1574,425 @@ static void TryPatchFastLzmaInModule(HMODULE hMod, const char* modName, std::ato
     }
 }
 
+// ---------------------------------------------------------------------------
+// Parallel Speculative Lua Unpack (v4.4: GModDataPack::vt[0] + LZMA::Extract)
+//   During Starting Lua, GMod decompresses 1,500-3,000 server .lua scripts via
+//   single-threaded LZMA on the Main Thread (~2-4s stall!).
+//   We snapshot all compressed payloads from INetworkStringTable on the first
+//   GModDataPack::GetFile call and decompress them in parallel across 6 threads
+//   using 7-Zip LzmaDecode into a 128-bit keyed SRWLOCK RAM cache.
+// ---------------------------------------------------------------------------
+struct SpecUnpackKey {
+    uint64_t h1;
+    uint64_t h2;
+    uint32_t len;
+    bool operator==(const SpecUnpackKey& o) const noexcept {
+        return h1 == o.h1 && h2 == o.h2 && len == o.len;
+    }
+};
+struct SpecUnpackKeyHash {
+    size_t operator()(const SpecUnpackKey& k) const noexcept {
+        return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL) ^ k.len);
+    }
+};
+
+static inline SpecUnpackKey MakeSpecKey(const uint8_t* p, uint32_t n) {
+    uint64_t h1 = 14695981039346656037ULL;
+    uint64_t h2 = 0x517CC1B727220A95ULL ^ n;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint8_t b = p[i];
+        h1 ^= b; h1 *= 1099511628211ULL;
+        h2 = ((h2 << 7) | (h2 >> 57)) ^ (static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL);
+    }
+    return SpecUnpackKey{ h1, h2, n };
+}
+
+struct SpecUnpackTask {
+    SpecUnpackKey        key;
+    uint64_t             gen;
+    std::vector<uint8_t> comp;
+};
+
+using FnStrTbl_GetUserData = const void* (*)(void* tbl, int idx, int* outLen);
+using FnDataPack_GetFile   = void* (*)(void* self, const char* path);
+using FnBootilLzmaExtract  = bool  (*)(const uint8_t* pIn, uint32_t inSize, void* pOut, uint32_t unk4, uint64_t maxOut);
+using FnAutoBuf_EnsureCap  = bool  (*)(void* pOut, uint64_t newCap);
+
+static FnDataPack_GetFile  g_origDataPackGetFile = nullptr;
+static FnBootilLzmaExtract g_origLzmaExtract     = nullptr;
+static std::atomic<bool>   g_specUnpackHooked{false};
+static void*               g_specRelayPage       = nullptr;
+static void*               g_specLastTbl         = nullptr;
+static int                 g_specLastNumStrings  = 0;
+
+static SRWLOCK g_specCacheLock = SRWLOCK_INIT;
+static std::unordered_map<SpecUnpackKey, std::vector<uint8_t>, SpecUnpackKeyHash> g_specCache;
+static std::atomic<uint64_t> g_specGen{1};
+
+static std::mutex              g_specQueueMtx;
+static std::condition_variable g_specQueueCv;
+static std::deque<SpecUnpackTask> g_specQueue;
+static std::vector<std::thread>   g_specWorkers;
+static std::atomic<bool>       g_specPoolStarted{false};
+static std::atomic<bool>       g_specPoolStop{false};
+
+static bool DecodeLzmaMemory(const uint8_t* src, size_t srcLen, std::vector<uint8_t>& out) {
+    if (!src || srcLen <= 13) return false;
+    if (src[0] >= 225) return false; // Invalid LZMA props byte (matches client.dll 0x3c4a94)
+    uint32_t dictSize = static_cast<uint32_t>(src[1]) | (static_cast<uint32_t>(src[2]) << 8) |
+                        (static_cast<uint32_t>(src[3]) << 16) | (static_cast<uint32_t>(src[4]) << 24);
+    if (dictSize < 4096) return false;
+
+    uint64_t uncompSize = 0;
+    std::memcpy(&uncompSize, src + 5, 8);
+    if (uncompSize == 0 || uncompSize > (4ULL * 1024ULL * 1024ULL)) return false;
+
+    out.resize(static_cast<size_t>(uncompSize));
+    SizeT dstLen = static_cast<SizeT>(uncompSize);
+    SizeT inLen  = static_cast<SizeT>(srcLen - 13);
+    ELzmaStatus status = LZMA_STATUS_NOT_SPECIFIED;
+    SRes res = LzmaDecode(out.data(), &dstLen, src + 13, &inLen,
+                          src, LZMA_PROPS_SIZE, LZMA_FINISH_END, &status, &g_lzmaAlloc);
+    if (res != SZ_OK || dstLen != static_cast<SizeT>(uncompSize)) {
+        out.clear();
+        return false;
+    }
+    return true;
+}
+
+static void SpecUnpackWorkerLoop() {
+    for (;;) {
+        SpecUnpackTask task{};
+        {
+            std::unique_lock<std::mutex> lk(g_specQueueMtx);
+            g_specQueueCv.wait(lk, [] { return g_specPoolStop.load() || !g_specQueue.empty(); });
+            if (g_specPoolStop.load()) return;
+            task = std::move(g_specQueue.front());
+            g_specQueue.pop_front();
+        }
+        if (task.gen != g_specGen.load(std::memory_order_acquire)) continue;
+
+        std::vector<uint8_t> decoded;
+        if (DecodeLzmaMemory(task.comp.data(), task.comp.size(), decoded)) {
+            if (task.gen == g_specGen.load(std::memory_order_acquire)) {
+                AcquireSRWLockExclusive(&g_specCacheLock);
+                if (task.gen == g_specGen.load(std::memory_order_relaxed) && g_specCache.size() < 4096) {
+                    g_specCache.emplace(task.key, std::move(decoded));
+                }
+                ReleaseSRWLockExclusive(&g_specCacheLock);
+            }
+        }
+    }
+}
+
+static void EnsureSpecUnpackPool() {
+    if (g_specPoolStarted.exchange(true)) return;
+    SYSTEM_INFO si{};
+    GetSystemInfo(&si);
+    int n = std::clamp(static_cast<int>(si.dwNumberOfProcessors) / 2, 4, 8);
+    g_specWorkers.reserve(n);
+    for (int i = 0; i < n; ++i) {
+        g_specWorkers.emplace_back(SpecUnpackWorkerLoop);
+    }
+}
+
+static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
+    if (self && g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack) {
+        void* tbl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + 8);
+        if (tbl) {
+            void** vt = *reinterpret_cast<void***>(tbl);
+            if (vt && vt[3] && vt[11]) {
+                int numStrings = reinterpret_cast<FnStrTbl_GetNumStrings>(vt[3])(tbl);
+                if (numStrings > 16 && (tbl != g_specLastTbl || numStrings > g_specLastNumStrings + 64)) {
+                    bool isNewTable = (tbl != g_specLastTbl);
+                    int startIdx = isNewTable ? 0 : g_specLastNumStrings;
+                    g_specLastTbl = tbl;
+                    g_specLastNumStrings = numStrings;
+
+                    uint64_t curGen = g_specGen.load(std::memory_order_relaxed);
+                    if (isNewTable) {
+                        curGen = g_specGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+                        AcquireSRWLockExclusive(&g_specCacheLock);
+                        g_specCache.clear();
+                        g_specCache.reserve(static_cast<size_t>(std::min(numStrings, 4096)));
+                        ReleaseSRWLockExclusive(&g_specCacheLock);
+                        std::lock_guard<std::mutex> qlk(g_specQueueMtx);
+                        g_specQueue.clear();
+                    }
+
+                    EnsureSpecUnpackPool();
+                    auto fnGetUserData = reinterpret_cast<FnStrTbl_GetUserData>(vt[11]);
+                    std::vector<SpecUnpackTask> batch;
+                    batch.reserve(static_cast<size_t>(std::min(numStrings - startIdx, 4096)));
+                    size_t totalCompBytes = 0;
+
+                    for (int i = startIdx; i < numStrings && batch.size() < 4096; ++i) {
+                        int ulen = 0;
+                        const auto* ud = static_cast<const uint8_t*>(fnGetUserData(tbl, i, &ulen));
+                        if (!ud || ulen <= 0x20 + 13) continue;
+                        uint32_t clen = static_cast<uint32_t>(ulen - 0x20);
+                        if (totalCompBytes + clen > 48ULL * 1024ULL * 1024ULL) break;
+                        const uint8_t* cptr = ud + 0x20;
+                        SpecUnpackTask t{};
+                        t.key = MakeSpecKey(cptr, clen);
+                        t.gen = curGen;
+                        t.comp.assign(cptr, cptr + clen);
+                        totalCompBytes += clen;
+                        batch.push_back(std::move(t));
+                    }
+
+                    if (!batch.empty()) {
+                        size_t cnt = batch.size();
+                        {
+                            std::lock_guard<std::mutex> qlk(g_specQueueMtx);
+                            for (auto& t : batch) g_specQueue.push_back(std::move(t));
+                        }
+                        g_specQueueCv.notify_all();
+                        TurboLog("FastJoin v4.4: Speculative Parallel Lua Unpack queued %zu LZMA scripts (%.1f MB) across %zu threads.",
+                                 cnt, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
+                    }
+                }
+            }
+        }
+    }
+    return g_origDataPackGetFile(self, filePath);
+}
+
+static bool Hook_DataPackLzmaExtract(const uint8_t* pIn, uint32_t inSize, void* pOut, uint32_t unk4, uint64_t maxOut) {
+    if (g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack && pIn && inSize > 13 && pOut) {
+        SpecUnpackKey key = MakeSpecKey(pIn, inSize);
+        AcquireSRWLockShared(&g_specCacheLock);
+        auto it = g_specCache.find(key);
+        if (it != g_specCache.end()) {
+            const auto& dec = it->second;
+            size_t outLen = dec.size();
+            if (outLen > 0 && (maxOut == 0 || outLen <= maxOut)) {
+                auto* outBase = reinterpret_cast<uint8_t*>(pOut);
+                void** vt = *reinterpret_cast<void***>(outBase);
+                uint64_t curPos = *reinterpret_cast<uint64_t*>(outBase + 0x18);
+                if (vt && vt[2] && reinterpret_cast<FnAutoBuf_EnsureCap>(vt[2])(pOut, curPos + outLen)) {
+                    uint8_t* dst = *reinterpret_cast<uint8_t**>(outBase + 0x08);
+                    if (dst) {
+                        std::memcpy(dst + curPos, dec.data(), outLen);
+                        *reinterpret_cast<uint64_t*>(outBase + 0x20) = curPos + outLen; // m_iWritten
+                        *reinterpret_cast<uint64_t*>(outBase + 0x18) = curPos + outLen; // m_iPos
+                        ReleaseSRWLockShared(&g_specCacheLock);
+                        g_stats.lua_spec_unpacked.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                }
+            }
+        }
+        ReleaseSRWLockShared(&g_specCacheLock);
+    }
+    return g_origLzmaExtract(pIn, inSize, pOut, unk4, maxOut);
+}
+
+static void TryHookParallelLuaUnpack(HMODULE hClient) {
+    if (!g_cfg.enable_fast_join || !g_cfg.enable_parallel_lua_unpack || g_specUnpackHooked.load(std::memory_order_acquire)) return;
+
+    void** vt = FindRttiVTableInModule(hClient, ".?AVGModDataPack@@");
+    if (!vt || !vt[0]) {
+        g_specUnpackHooked.store(true, std::memory_order_release);
+        return;
+    }
+
+    auto* fnBytes = reinterpret_cast<uint8_t*>(vt[0]);
+    // Verified inside GModDataPack::vt[0] (client.dll):
+    //   4C 8D 44 24 50   lea r8, [rsp+0x50]
+    //   8B D3            mov edx, ebx
+    //   E8 xx xx xx xx   call Bootil::Compression::LZMA::Extract
+    //   84 C0            test al, al
+    uint8_t* callInstr = nullptr;
+    for (size_t off = 0; off < 640; ++off) {
+        if (fnBytes[off] == 0x4C && fnBytes[off + 1] == 0x8D && fnBytes[off + 2] == 0x44 &&
+            fnBytes[off + 3] == 0x24 && fnBytes[off + 4] == 0x50 &&
+            fnBytes[off + 5] == 0x8B && fnBytes[off + 6] == 0xD3 &&
+            fnBytes[off + 7] == 0xE8 && fnBytes[off + 12] == 0x84 && fnBytes[off + 13] == 0xC0) {
+            callInstr = fnBytes + off + 7;
+            break;
+        }
+    }
+    if (!callInstr) {
+        TurboLog("FastJoin v4.4: GModDataPack LZMA::Extract call-site not found (skipped safely).");
+        g_specUnpackHooked.store(true, std::memory_order_release);
+        return;
+    }
+
+    int32_t origRel = *reinterpret_cast<int32_t*>(callInstr + 1);
+    g_origLzmaExtract = reinterpret_cast<FnBootilLzmaExtract>(reinterpret_cast<uintptr_t>(callInstr + 5) + static_cast<intptr_t>(origRel));
+
+    void* relay = AllocNearAddress(reinterpret_cast<uintptr_t>(callInstr));
+    if (!relay) {
+        g_specUnpackHooked.store(true, std::memory_order_release);
+        return;
+    }
+    g_specRelayPage = relay;
+
+    auto* stub = static_cast<uint8_t*>(relay);
+    stub[0] = 0xFF; stub[1] = 0x25;
+    stub[2] = 0x00; stub[3] = 0x00; stub[4] = 0x00; stub[5] = 0x00;
+    uint64_t hookAddr = reinterpret_cast<uintptr_t>(&Hook_DataPackLzmaExtract);
+    std::memcpy(stub + 6, &hookAddr, sizeof(hookAddr));
+    FlushInstructionCache(GetCurrentProcess(), stub, 16);
+
+    intptr_t newRel = reinterpret_cast<intptr_t>(relay) - reinterpret_cast<intptr_t>(callInstr + 5);
+    if (newRel < INT32_MIN || newRel > INT32_MAX) {
+        g_specUnpackHooked.store(true, std::memory_order_release);
+        return;
+    }
+
+    DWORD oldProt = 0;
+    if (VirtualProtect(callInstr, 5, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        int32_t rel32 = static_cast<int32_t>(newRel);
+        std::memcpy(callInstr + 1, &rel32, 4);
+        VirtualProtect(callInstr, 5, oldProt, &oldProt);
+        FlushInstructionCache(GetCurrentProcess(), callInstr, 5);
+    }
+
+    DWORD vtProt = 0;
+    if (VirtualProtect(&vt[0], sizeof(void*), PAGE_EXECUTE_READWRITE, &vtProt)) {
+        g_origDataPackGetFile = reinterpret_cast<FnDataPack_GetFile>(vt[0]);
+        vt[0] = reinterpret_cast<void*>(&Hook_GModDataPack_GetFile);
+        VirtualProtect(&vt[0], sizeof(void*), vtProt, &vtProt);
+        g_specUnpackHooked.store(true, std::memory_order_release);
+        TurboLog("FastJoin v4.4: Hooked GModDataPack::vt[0] + LZMA::Extract call-site (%p -> parallel unpack ready!).", callInstr);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Post-Spawn E-Core Audio/GMA & SpawnIcons Prewarmer (v4.4)
+//   Gently warms mounted server GMAs (weapons/doors/audio), FastDL sound/, and
+//   materials/spawnicons/ into OS Page Cache at LOWEST priority after spawn so
+//   first gunshot & first Q-menu/Inventory open have 0 disk stutter!
+// ---------------------------------------------------------------------------
+static uint64_t GentlePrewarmFile(const std::wstring& path, uint64_t maxBytes, uint64_t expectedGen) {
+    if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != expectedGen) return 0;
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    std::vector<uint8_t> buf(256 * 1024);
+    uint64_t total = 0;
+    DWORD got = 0;
+    while (total < maxBytes && g_postSpawnPrewarmGen.load(std::memory_order_relaxed) == expectedGen) {
+        DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(buf.size(), maxBytes - total));
+        if (!ReadFile(h, buf.data(), toRead, &got, nullptr) || got == 0) break;
+        total += got;
+        if ((total & ((4ULL * 1024ULL * 1024ULL) - 1ULL)) == 0) Sleep(1); // Zero gameplay disk contention
+    }
+    CloseHandle(h);
+    return total;
+}
+
+static void GentlePrewarmDirRec(const std::wstring& dir, uint64_t& budgetBytes, uint32_t& budgetFiles, uint64_t expectedGen, int depth = 0) {
+    if (depth > 4 || budgetBytes == 0 || budgetFiles == 0) return;
+    if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != expectedGen) return;
+
+    WIN32_FIND_DATAW fd{};
+    HANDLE hFind = FindFirstFileW((dir + L"\\*").c_str(), &fd);
+    if (hFind == INVALID_HANDLE_VALUE) return;
+    do {
+        if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != expectedGen) break;
+        if (fd.cFileName[0] == L'.' && (fd.cFileName[1] == L'\0' || (fd.cFileName[1] == L'.' && fd.cFileName[2] == L'\0'))) continue;
+        std::wstring full = dir + L"\\" + fd.cFileName;
+        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) {
+            GentlePrewarmDirRec(full, budgetBytes, budgetFiles, expectedGen, depth + 1);
+        } else {
+            uint64_t sz = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
+            if (sz > 0 && sz <= 16ULL * 1024ULL * 1024ULL) {
+                uint64_t read = GentlePrewarmFile(full, std::min(sz, budgetBytes), expectedGen);
+                budgetBytes = (read >= budgetBytes) ? 0 : (budgetBytes - read);
+                --budgetFiles;
+                if ((budgetFiles & 31) == 0) Sleep(1);
+            }
+        }
+    } while (budgetBytes > 0 && budgetFiles > 0 && FindNextFileW(hFind, &fd));
+    FindClose(hFind);
+}
+
+void WorkshopTurbo_StartPostSpawnPrewarm() {
+    if (!g_cfg.enable_postspawn_prewarm) return;
+    uint64_t gen = g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+
+    std::vector<std::string> gmas;
+    {
+        std::lock_guard<std::mutex> lk(g_sessionGmaMtx);
+        gmas = g_sessionMountedGmas;
+    }
+
+    std::wstring gmodRoot(g_moduleDir);
+    for (int i = 0; i < 2; ++i) {
+        size_t pos = gmodRoot.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) gmodRoot.resize(pos);
+    }
+
+    std::thread([gen, gmas = std::move(gmas), gmodRoot = std::move(gmodRoot)]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        // Wait 1.5s after spawn so initial 3D rendering frames get 100% disk/CPU headroom
+        for (int i = 0; i < 15; ++i) {
+            if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != gen) return;
+            Sleep(100);
+        }
+
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        uint64_t gmaBudget = 160ULL * 1024ULL * 1024ULL;
+        uint64_t totalRead = 0;
+        for (const auto& pathUtf8 : gmas) {
+            if (gmaBudget == 0 || g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != gen) break;
+            int wlen = MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, nullptr, 0);
+            if (wlen <= 1) continue;
+            std::wstring wp(wlen - 1, L'\0');
+            MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, wp.data(), wlen);
+            uint64_t r = GentlePrewarmFile(wp, std::min<uint64_t>(gmaBudget, 24ULL * 1024ULL * 1024ULL), gen);
+            totalRead += r;
+            gmaBudget = (r >= gmaBudget) ? 0 : (gmaBudget - r);
+        }
+
+        uint64_t sndBudget = 48ULL * 1024ULL * 1024ULL;
+        uint32_t sndFiles  = 1500;
+        GentlePrewarmDirRec(gmodRoot + L"\\garrysmod\\download\\sound", sndBudget, sndFiles, gen);
+        totalRead += (48ULL * 1024ULL * 1024ULL - sndBudget);
+
+        uint64_t iconBudget = 48ULL * 1024ULL * 1024ULL;
+        uint32_t iconFiles  = 3000;
+        GentlePrewarmDirRec(gmodRoot + L"\\garrysmod\\materials\\spawnicons", iconBudget, iconFiles, gen);
+        totalRead += (48ULL * 1024ULL * 1024ULL - iconBudget);
+
+        if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead > 0) {
+            QueryPerformanceCounter(&t1);
+            double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+            uint64_t mb = totalRead / (1024ULL * 1024ULL);
+            g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
+            TurboLog("PostSpawn Prewarm: Gently warmed %llu MB (%zu GMAs + sound + spawnicons) into OS RAM cache in %.0f ms.",
+                     (unsigned long long)mb, gmas.size(), ms);
+        }
+    }).detach();
+}
+
+void WorkshopTurbo_OnDisconnect() {
+    g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel);
+    g_specGen.fetch_add(1, std::memory_order_acq_rel);
+    g_specLastTbl = nullptr;
+    g_specLastNumStrings = 0;
+    {
+        AcquireSRWLockExclusive(&g_specCacheLock);
+        g_specCache.clear();
+        ReleaseSRWLockExclusive(&g_specCacheLock);
+    }
+    {
+        std::lock_guard<std::mutex> qlk(g_specQueueMtx);
+        g_specQueue.clear();
+    }
+    {
+        std::lock_guard<std::mutex> glk(g_sessionGmaMtx);
+        g_sessionMountedGmas.clear();
+        g_sessionMountedIds.clear();
+    }
+}
+
 void WorkshopTurbo_TryHook() {
     if (g_cfg.enable_fast_join && !g_serverLzmaPatched.load(std::memory_order_relaxed)) {
         HMODULE hServer = GetModuleHandleA("server.dll");
@@ -1530,6 +2013,10 @@ void WorkshopTurbo_TryHook() {
 
     if (g_cfg.enable_fast_join && !g_dpPatched.load(std::memory_order_relaxed)) {
         TryPatchGModDataPackO1(hClient);
+    }
+
+    if (g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack && !g_specUnpackHooked.load(std::memory_order_relaxed)) {
+        TryHookParallelLuaUnpack(hClient);
     }
 
     if (g_cfg.enable_async_lua_cache && !g_luaCacheHooked.load(std::memory_order_relaxed)) {
@@ -1574,6 +2061,15 @@ void WorkshopTurbo_TryHook() {
 }
 
 void WorkshopTurbo_Shutdown() {
+    g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel);
+    if (g_specPoolStarted.load()) {
+        g_specPoolStop.store(true);
+        g_specQueueCv.notify_all();
+        for (auto& t : g_specWorkers) {
+            if (t.joinable()) t.join();
+        }
+        g_specWorkers.clear();
+    }
     if (g_poolStarted.load()) {
         g_poolStop.store(true);
         g_poolCv.notify_all();
