@@ -983,17 +983,104 @@ hook.Add("Think", "GModTurbo_ServerBrowserDrain", function()
 end)
 )LUA";
 
+// FastBoot v2 MenuBoot Turbo: runs BEFORE timer.Simple(0) in mainmenu.lua on the very first Menu Cycle!
+// Eliminates the 1.2-2.0s synchronous startup freeze caused by:
+//   1. resources.dll decoding 2-4MB background PNG synchronously on frame 1
+//   2. UpdateSubscribedAddons() serializing 600+ Workshop addons to JSON while Chromium bootstraps AngularJS
+//   3. getmaps.lua RefreshMaps() scanning maps/*.bsp across 600+ GMAs + 9 VPKs 0.1s after boot!
+static const char* kMenuBootTurboLua = R"LUA(
+if _G._gtMenuBootPatched then return end
+_G._gtMenuBootPatched = true
+local bootT0 = SysTime()
+
+-- 1. Defer initial background PNG decode by 0.45s so Chromium menu buttons appear immediately!
+if type(ChangeBackground) == "function" then
+    local origChangeBg = ChangeBackground
+    local bgDeferred = false
+    function ChangeBackground(currentgm)
+        if not bgDeferred and (SysTime() - bootT0) < 0.4 then
+            bgDeferred = true
+            local gmArg = currentgm
+            timer.Simple(0.45, function()
+                origChangeBg(gmArg)
+            end)
+            return
+        end
+        return origChangeBg(currentgm)
+    end
+end
+
+-- 2. Defer initial 600+ addon JSON dump to Chromium by 1.1s so menu.html AngularJS renders stutter-free!
+if type(UpdateSubscribedAddons) == "function" then
+    local origUpdAddons = UpdateSubscribedAddons
+    local addonsDeferred = false
+    function UpdateSubscribedAddons()
+        if not addonsDeferred and (SysTime() - bootT0) < 1.0 then
+            addonsDeferred = true
+            timer.Create("gt_defer_addons", 1.1, 1, function()
+                origUpdAddons()
+            end)
+            return
+        end
+        return origUpdAddons()
+    end
+end
+
+-- 3. Defer initial getmaps.lua RefreshMaps() (0.1s -> 1.8s) so 686-GMA BSP scan doesn't stall Main Menu boot!
+if timer and type(timer.Create) == "function" then
+    local origTimerCreate = timer.Create
+    local mapsDeferred = false
+    function timer.Create(id, delay, reps, fn)
+        if not mapsDeferred and id == "menu_refreshmaps" and delay and delay <= 0.2 and (SysTime() - bootT0) < 1.5 then
+            mapsDeferred = true
+            return origTimerCreate(id, 1.8, reps, fn)
+        end
+        return origTimerCreate(id, delay, reps, fn)
+    end
+end
+)LUA";
+
+static std::atomic<bool> g_menuBootPatched{false};
 static std::atomic<bool> g_menuInjected{false};
 static std::atomic<bool> g_prewarmStarted{false};
+static uint64_t          g_menuInjectedTick = 0;
 static uint64_t          g_lastCheckTick = 0;
 
 } // namespace
 
+void MenuBootTurbo_OnPreCycle(void* pMenuLuaState) {
+    if (!pMenuLuaState || !g_cfg.enable_fast_boot ||
+        g_menuBootPatched.load(std::memory_order_acquire)) {
+        return;
+    }
+    if (!ResolveMenuLuaApi()) return;
+
+    int top = l_gettop(pMenuLuaState);
+    // Wait until mainmenu.lua + background.lua have loaded (ChangeBackground exists)
+    l_getfield(pMenuLuaState, kLuaGlobalsIndex, "ChangeBackground");
+    bool hasBg = (l_type(pMenuLuaState, -1) == kLuaTFunction);
+    l_settop(pMenuLuaState, top);
+    if (!hasBg) return;
+
+    g_menuBootPatched.store(true, std::memory_order_release);
+    if (l_loadstring(pMenuLuaState, kMenuBootTurboLua) == 0) {
+        if (l_pcall(pMenuLuaState, 0, 0, 0) == 0) {
+            TurboLog("FastBoot v2: MenuBoot Turbo active (deferred BG PNG 0.45s, Addons JSON 1.1s, Maps GMA scan 1.8s).");
+        } else {
+            const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
+            TurboLog("FastBoot v2: MenuBoot Turbo Lua error: %s", err ? err : "unknown");
+        }
+    }
+    l_settop(pMenuLuaState, top);
+}
+
 void ServerBrowserTurbo_TryHook() {
     if (!g_cfg.enable_server_browser_turbo) return;
 
-    // Load persistent server cache early & trigger background pre-warm once on boot!
-    if (g_cfg.server_browser_prewarm && !g_prewarmStarted.exchange(true)) {
+    // Delay UDP server pre-warm until 1.5s AFTER Main Menu is live so startup has zero socket/thread contention!
+    if (g_cfg.server_browser_prewarm && g_menuInjected.load(std::memory_order_relaxed) &&
+        g_menuInjectedTick > 0 && (GetTickCount64() - g_menuInjectedTick) >= 1500ULL &&
+        !g_prewarmStarted.exchange(true)) {
         LaunchPingJob(true);
     }
 
@@ -1036,7 +1123,7 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
     }
 
     uint64_t now = GetTickCount64();
-    if (now - g_lastCheckTick < 250) return;
+    if (now - g_lastCheckTick < 16) return;
     g_lastCheckTick = now;
 
     if (!ResolveMenuLuaApi()) return;
@@ -1053,6 +1140,7 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
 
     if (!hasGetServers || !hasPnl) return;
 
+    g_menuInjectedTick = GetTickCount64();
     g_menuInjected.store(true, std::memory_order_release);
 
     if (l_loadstring(pMenuLuaState, kMenuLuaBootstrap) == 0) {

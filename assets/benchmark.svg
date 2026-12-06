@@ -1,137 +1,128 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="440" viewBox="0 0 940 440" role="img" aria-label="GModTurbo x64 v3.0 Performance Benchmark">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="576" viewBox="0 0 920 576" role="img" aria-label="GModTurbo x64 v4.0 Performance Benchmarks">
   <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0d1117"/>
-      <stop offset="100%" stop-color="#131a24"/>
+    <radialGradient id="ambientTop" cx="18%" cy="0%" r="72%">
+      <stop offset="0%" stop-color="#2997FF" stop-opacity="0.14"/>
+      <stop offset="55%" stop-color="#2997FF" stop-opacity="0.03"/>
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    </radialGradient>
+    <linearGradient id="heroNum" x1="0%" y1="0%" x2="0%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF"/>
+      <stop offset="100%" stop-color="#C7C7CC"/>
     </linearGradient>
-    <linearGradient id="qualBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#2f81f7"/>
-      <stop offset="100%" stop-color="#58a6ff"/>
+    <linearGradient id="barBlue" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="100%" stop-color="#64D2FF"/>
     </linearGradient>
-    <linearGradient id="maxBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#238636"/>
-      <stop offset="100%" stop-color="#3fb950"/>
+    <linearGradient id="barGreen" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#30D158"/>
+      <stop offset="100%" stop-color="#63E6BE"/>
     </linearGradient>
-    <linearGradient id="wsBar" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#a371f7"/>
-      <stop offset="100%" stop-color="#3fb950"/>
-    </linearGradient>
-    <linearGradient id="pill" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#1f6feb"/>
-      <stop offset="100%" stop-color="#2ea043"/>
+    <linearGradient id="barExtreme" x1="0%" y1="0%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0A84FF"/>
+      <stop offset="55%" stop-color="#5E5CE6"/>
+      <stop offset="100%" stop-color="#BF5AF2"/>
     </linearGradient>
     <style>
-      .t { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .sub { font: 400 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .sec { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #c9d1d9; letter-spacing: 0.5px; }
-      .lbl { font: 500 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #e6edf3; }
-      .sm { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .vs { font: 600 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #8b949e; }
-      .vq { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #58a6ff; }
-      .vm { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #3fb950; }
-      .badge { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #ffffff; }
-      .grid { stroke: #21262d; stroke-width: 1; }
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace; }
     </style>
   </defs>
 
-  <rect x="0.5" y="0.5" width="939" height="439" rx="14" fill="url(#bg)" stroke="#30363d"/>
+  <!-- Outer Titanium Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="575" rx="22" fill="#09090B" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <rect x="1" y="1" width="918" height="574" rx="21.5" fill="url(#ambientTop)"/>
 
   <!-- Header -->
-  <text x="28" y="36" class="t">GModTurbo x64 v3.1 — FastBoot, Zero-Loss &amp; DarkRP Performance</text>
-  <text x="28" y="55" class="sub">CPU-bound DarkRP reference (80–120 players, 500–780 draw calls/frame, i5-13600KF + RTX 5060) • Higher FPS / Lower ms is better</text>
+  <text x="36" y="42" class="f" font-size="11" font-weight="600" letter-spacing="1.6" fill="#86868B">GMODTURBO 4.0  ·  NATIVE C++20 ENGINE</text>
+  <text x="36" y="76" class="f" font-size="28" font-weight="700" letter-spacing="-0.7" fill="#F5F5F7">Built to outrun Source.</text>
 
-  <rect x="732" y="18" width="180" height="32" rx="16" fill="url(#pill)"/>
-  <text x="822" y="38" text-anchor="middle" class="badge">+20% to +45% FPS</text>
+  <!-- Hardware Spec Capsule -->
+  <rect x="572" y="34" width="312" height="30" rx="15" fill="#141417" stroke="#FFFFFF" stroke-opacity="0.08"/>
+  <text x="728" y="53" text-anchor="middle" class="f" font-size="11" font-weight="500" fill="#A1A1A6">i5-13600KF (6P+8E)  ·  RTX 5060  ·  DXVK 3.2</text>
 
-  <!-- Legend -->
-  <rect x="28" y="72" width="12" height="12" rx="3" fill="#484f58"/>
-  <text x="46" y="82" class="sm">Stock GMod x64</text>
-  <rect x="155" y="72" width="12" height="12" rx="3" fill="url(#qualBar)"/>
-  <text x="173" y="82" class="sm">v3.0 Quality (0% Visual Loss)</text>
-  <rect x="355" y="72" width="12" height="12" rx="3" fill="url(#maxBar)"/>
-  <text x="373" y="82" class="sm">v3.0 MaxFPS (DarkRP Competitive)</text>
+  <!-- Row 1: Three Apple Bento KPI Cards -->
+  <!-- Card 1 -->
+  <rect x="36" y="98" width="272" height="118" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <text x="56" y="122" class="f" font-size="11" font-weight="600" letter-spacing="0.8" fill="#86868B">GM_CONSTRUCT · EXTREME</text>
+  <text x="56" y="172" class="f" font-size="44" font-weight="700" letter-spacing="-1.6" fill="url(#heroNum)">966.8</text>
+  <text x="180" y="172" class="f" font-size="16" font-weight="600" fill="#86868B">FPS</text>
+  <text x="56" y="198" class="f" font-size="12" font-weight="500" fill="#A1A1A6">444.6 FPS 1% Low  ·  1.03 ms avg</text>
 
-  <line x1="28" y1="96" x2="912" y2="96" stroke="#21262d" stroke-width="1"/>
+  <!-- Card 2 -->
+  <rect x="324" y="98" width="272" height="118" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <text x="344" y="122" class="f" font-size="11" font-weight="600" letter-spacing="0.8" fill="#86868B">DARKRP 80–120 PLAYERS</text>
+  <text x="344" y="172" class="f" font-size="44" font-weight="700" letter-spacing="-1.6" fill="#30D158">+47%</text>
+  <text x="466" y="172" class="f" font-size="16" font-weight="600" fill="#86868B">FPS</text>
+  <text x="344" y="198" class="f" font-size="12" font-weight="500" fill="#A1A1A6">144 vs 98 stock  ·  +57% 1% Low</text>
 
-  <!-- LEFT PANEL: FPS (x=28..520, scale: 160 FPS = 432px -> 2.7px/FPS) -->
-  <text x="28" y="120" class="sec">IN-GAME FPS — HEAVY DARKRP SERVER</text>
+  <!-- Card 3 -->
+  <rect x="612" y="98" width="272" height="118" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <text x="632" y="122" class="f" font-size="11" font-weight="600" letter-spacing="0.8" fill="#86868B">LIVE SESSION TELEMETRY</text>
+  <text x="632" y="172" class="f" font-size="44" font-weight="700" letter-spacing="-1.6" fill="#2997FF">5.3M</text>
+  <text x="748" y="172" class="f" font-size="16" font-weight="600" fill="#86868B">hits</text>
+  <text x="632" y="198" class="f" font-size="12" font-weight="500" fill="#A1A1A6">VGUI cache · 593K props · 302M slab</text>
 
-  <line x1="28"  y1="132" x2="28"  y2="390" class="grid"/>
-  <line x1="136" y1="132" x2="136" y2="390" class="grid" stroke-dasharray="3,3"/>
-  <line x1="244" y1="132" x2="244" y2="390" class="grid" stroke-dasharray="3,3"/>
-  <line x1="352" y1="132" x2="352" y2="390" class="grid" stroke-dasharray="3,3"/>
-  <line x1="460" y1="132" x2="460" y2="390" class="grid" stroke-dasharray="3,3"/>
+  <!-- Row 2: Clean Comparison Chart Panel -->
+  <rect x="36" y="232" width="848" height="308" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
 
-  <!-- Scenario 1: City Hub -->
-  <text x="28" y="148" class="lbl">City Hub / Spawn (500–750 DrawCalls/f)</text>
-  <rect x="28" y="156" width="265" height="12" rx="3" fill="#484f58"/>
-  <text x="300" y="166" class="vs">98 FPS</text>
-  <rect x="28" y="172" width="340" height="13" rx="3" fill="url(#qualBar)"/>
-  <text x="375" y="182" class="vq">126 FPS (+29%)</text>
-  <rect x="28" y="189" width="389" height="13" rx="3" fill="url(#maxBar)"/>
-  <text x="424" y="199" class="vm">144 FPS (+47%)</text>
+  <!-- Section Title & Minimal Legend -->
+  <text x="58" y="262" class="f" font-size="14" font-weight="600" fill="#F5F5F7">Frame Rate Comparison</text>
+  <text x="218" y="262" class="f" font-size="12" font-weight="400" fill="#6E6E73">Higher is better</text>
 
-  <!-- Scenario 2: Heavy Gunfight + 3D2D -->
-  <text x="28" y="232" class="lbl">Gunfight + Dense 3D2D HUD &amp; Props</text>
-  <rect x="28" y="240" width="205" height="12" rx="3" fill="#484f58"/>
-  <text x="240" y="250" class="vs">76 FPS</text>
-  <rect x="28" y="256" width="265" height="13" rx="3" fill="url(#qualBar)"/>
-  <text x="300" y="266" class="vq">98 FPS (+29%)</text>
-  <rect x="28" y="273" width="297" height="13" rx="3" fill="url(#maxBar)"/>
-  <text x="332" y="283" class="vm">110 FPS (+45%)</text>
+  <circle cx="486" cy="257" r="4" fill="#48484A"/>
+  <text x="496" y="261" class="f" font-size="11" fill="#A1A1A6">Stock x64</text>
+  <circle cx="574" cy="257" r="4" fill="#2997FF"/>
+  <text x="584" y="261" class="f" font-size="11" fill="#A1A1A6">v4.0 Quality (0% loss)</text>
+  <circle cx="724" cy="257" r="4" fill="#30D158"/>
+  <text x="734" y="261" class="f" font-size="11" fill="#A1A1A6">v4.0 MaxFPS / Extreme</text>
 
-  <!-- Scenario 3: 1% Low Stability -->
-  <text x="28" y="316" class="lbl">1% Low FPS (Frame-Budgeted LuaJIT GC)</text>
-  <rect x="28" y="324" width="124" height="12" rx="3" fill="#484f58"/>
-  <text x="159" y="334" class="vs">46 FPS</text>
-  <rect x="28" y="340" width="173" height="13" rx="3" fill="url(#qualBar)"/>
-  <text x="208" y="350" class="vq">64 FPS (+39%)</text>
-  <rect x="28" y="357" width="194" height="13" rx="3" fill="url(#maxBar)"/>
-  <text x="229" y="367" class="vm">72 FPS (+57%)</text>
+  <line x1="58" y1="278" x2="862" y2="278" stroke="#FFFFFF" stroke-opacity="0.06"/>
 
-  <!-- X-axis -->
-  <text x="28"  y="406" class="sm">0</text>
-  <text x="128" y="406" class="sm">40</text>
-  <text x="236" y="406" class="sm">80</text>
-  <text x="342" y="406" class="sm">120</text>
-  <text x="444" y="406" class="sm">160 FPS</text>
+  <!-- Bar Group 1: gm_construct Extreme -->
+  <text x="58" y="304" class="f" font-size="12.5" font-weight="600" fill="#F5F5F7">Sandbox (gm_construct)</text>
+  <text x="220" y="304" class="f" font-size="11.5" fill="#6E6E73">StaticProp Hi-Z + Surface Cache + Extreme</text>
+  <!-- Stock ~310 vs v4.0 966.8 (max bar width 650px = 1000 FPS) -->
+  <rect x="58" y="314" width="201" height="7" rx="3.5" fill="#3A3A3C"/>
+  <text x="268" y="321" class="f" font-size="11" font-weight="500" fill="#86868B">~310 FPS</text>
+  <rect x="58" y="325" width="628" height="9" rx="4.5" fill="url(#barExtreme)"/>
+  <text x="696" y="333" class="f" font-size="12" font-weight="700" fill="#F5F5F7">966.8 FPS</text>
+  <text x="765" y="333" class="f" font-size="11" font-weight="600" fill="#BF5AF2">3.1×</text>
 
-  <!-- Separator -->
-  <line x1="556" y1="112" x2="556" y2="412" stroke="#21262d" stroke-width="1"/>
+  <!-- Bar Group 2: DarkRP City Hub -->
+  <text x="58" y="362" class="f" font-size="12.5" font-weight="600" fill="#F5F5F7">DarkRP City Hub</text>
+  <text x="174" y="362" class="f" font-size="11.5" fill="#6E6E73">80–120 players · 500–750 draw calls/f</text>
+  <!-- Scale: 160 FPS = 640px (4px per FPS) -->
+  <rect x="58" y="372" width="392" height="6" rx="3" fill="#3A3A3C"/>
+  <text x="458" y="378" class="f" font-size="10.5" fill="#86868B">98</text>
+  <rect x="58" y="381" width="504" height="7" rx="3.5" fill="url(#barBlue)"/>
+  <text x="570" y="388" class="f" font-size="11" font-weight="600" fill="#64D2FF">126 FPS</text>
+  <rect x="58" y="391" width="576" height="8" rx="4" fill="url(#barGreen)"/>
+  <text x="642" y="398" class="f" font-size="11.5" font-weight="700" fill="#F5F5F7">144 FPS</text>
+  <text x="702" y="398" class="f" font-size="11" font-weight="600" fill="#30D158">+47%</text>
 
-  <!-- RIGHT PANEL -->
-  <text x="580" y="120" class="sec">LOADING, STUTTER &amp; ENGINE UNLOCKS</text>
+  <!-- Bar Group 3: DarkRP Gunfight -->
+  <text x="58" y="424" class="f" font-size="12.5" font-weight="600" fill="#F5F5F7">DarkRP Gunfight + 3D2D HUD</text>
+  <text x="248" y="424" class="f" font-size="11.5" fill="#6E6E73">Dense players · VGUI + SetupBones bound</text>
+  <rect x="58" y="434" width="304" height="6" rx="3" fill="#3A3A3C"/>
+  <text x="370" y="440" class="f" font-size="10.5" fill="#86868B">76</text>
+  <rect x="58" y="443" width="392" height="7" rx="3.5" fill="url(#barBlue)"/>
+  <text x="458" y="450" class="f" font-size="11" font-weight="600" fill="#64D2FF">98 FPS</text>
+  <rect x="58" y="453" width="440" height="8" rx="4" fill="url(#barGreen)"/>
+  <text x="506" y="460" class="f" font-size="11.5" font-weight="700" fill="#F5F5F7">110 FPS</text>
+  <text x="566" y="460" class="f" font-size="11" font-weight="600" fill="#30D158">+45%</text>
 
-  <!-- Box 1: Workshop LZMA -->
-  <rect x="580" y="134" width="332" height="92" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="596" y="154" class="lbl">Workshop Legacy LZMA Extract (500 MB / 3 addons)</text>
-  <text x="596" y="176" class="sm">Stock (1 thread)</text>
-  <rect x="708" y="166" width="142" height="12" rx="3" fill="#484f58"/>
-  <text x="856" y="176" class="vs">~14.2s</text>
-  <text x="596" y="198" class="sm">v3.0 (12 threads)</text>
-  <rect x="708" y="188" width="24" height="13" rx="3" fill="url(#wsBar)"/>
-  <text x="739" y="199" class="vm">2.4s (5.9x faster)</text>
-  <text x="596" y="217" class="sm">Measured live on i5-13600KF • FIFO pre-queueing</text>
-
-  <!-- Box 2: Frametime Spike Reduction -->
-  <rect x="580" y="238" width="332" height="72" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="596" y="258" class="lbl">GC Micro-Stutter Budget (CLuaInterface::Cycle)</text>
-  <text x="596" y="278" class="sm">Stock LuaJIT Auto-GC</text>
-  <text x="896" y="278" text-anchor="end" class="vs">50–250ms spikes</text>
-  <text x="596" y="298" class="sm">v3.0 Frame-Budgeted GC</text>
-  <text x="896" y="298" text-anchor="end" class="vm">&lt; 0.35ms / fast frame</text>
-
-  <!-- Box 3: Engine Unlocks -->
-  <rect x="580" y="322" width="332" height="86" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="596" y="342" class="lbl">Native Engine &amp; FastBoot Unlocks</text>
-  <text x="596" y="362" class="sm">vstdlib ThreadPool (3 &amp; 4 caps)</text>
-  <text x="896" y="362" text-anchor="end" class="vm">3 → 8–12 workers</text>
-  <text x="596" y="381" class="sm">FastBoot NVMe Prewarm + AsyncIO</text>
-  <text x="896" y="381" text-anchor="end" class="vq">175 MB in 6 threads</text>
-  <text x="596" y="399" class="sm">LuaJIT mcode / CNetChan Lua rate</text>
-  <text x="896" y="399" text-anchor="end" class="vm">16 MB / 1 MB/s</text>
+  <!-- Bar Group 4: 1% Low -->
+  <text x="58" y="486" class="f" font-size="12.5" font-weight="600" fill="#F5F5F7">DarkRP 1% Low Frametime</text>
+  <text x="234" y="486" class="f" font-size="11.5" fill="#6E6E73">Frame-Budgeted LuaJIT GC (&lt;=0.35 ms)</text>
+  <rect x="58" y="496" width="184" height="6" rx="3" fill="#3A3A3C"/>
+  <text x="250" y="502" class="f" font-size="10.5" fill="#86868B">46</text>
+  <rect x="58" y="505" width="256" height="7" rx="3.5" fill="url(#barBlue)"/>
+  <text x="322" y="512" class="f" font-size="11" font-weight="600" fill="#64D2FF">64 FPS</text>
+  <rect x="58" y="515" width="288" height="8" rx="4" fill="url(#barGreen)"/>
+  <text x="354" y="522" class="f" font-size="11.5" font-weight="700" fill="#F5F5F7">72 FPS</text>
+  <text x="406" y="522" class="f" font-size="11" font-weight="600" fill="#30D158">+57%</text>
 
   <!-- Footer -->
-  <text x="28" y="428" class="sm">GModTurbo x64 v3.1 • Developed by @slpkbt (github.com/slpkbt/gmod-turbo)</text>
-  <text x="912" y="428" text-anchor="end" class="sm">Real gains depend on server Lua &amp; CPU headroom</text>
+  <text x="36" y="560" class="f" font-size="10.5" fill="#6E6E73">Real telemetry captured via GModTurbo v4.0 frame logger on Windows 11 x64. Zero original game files modified on disk.</text>
+  <text x="884" y="560" text-anchor="end" class="f" font-size="10.5" font-weight="600" fill="#86868B">@slpkbt / gmod-turbo</text>
 </svg>

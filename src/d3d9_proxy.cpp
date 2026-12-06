@@ -21,6 +21,7 @@ const char* TurboPresetName(TurboPreset p) {
         case TurboPreset::Quality:  return "Quality";
         case TurboPreset::Balanced: return "Balanced";
         case TurboPreset::MaxFPS:   return "MaxFPS";
+        case TurboPreset::Extreme:  return "Extreme";
     }
     return "Quality";
 }
@@ -90,11 +91,11 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v3.5 Configuration (auto-generated)\n"
-        "; Hotkeys: F11 = Control Menu | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
+        "; GModTurbo x64 v4.0 Configuration (auto-generated)\n"
+        "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
-        "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive)\n"
+        "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive), Extreme (absurd max CPU FPS)\n"
         "Preset=Quality\n\n"
         "[FastBoot]\n"
         "EnablePageCachePrewarm=1\n"
@@ -114,7 +115,9 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSlabAllocator=1\n"
         "EnableBoneCache=1\n"
         "EnableSmartShadows=1\n"
-        "EnableHiZOcclusion=1\n\n"
+        "EnableHiZOcclusion=1\n"
+        "EnableStaticPropCull=1\n"
+        "EnableSurfaceTurbo=1\n\n"
         "[CPU]\n"
         "UnlockThreadPool=1\n"
         "ThreadPoolMaxThreads=0\n"
@@ -161,7 +164,9 @@ void TurboLoadConfig() {
 
     wchar_t presetBuf[64] = {};
     GetPrivateProfileStringW(L"General", L"Preset", L"Quality", presetBuf, 64, iniPath);
-    if (_wcsicmp(presetBuf, L"MaxFPS") == 0) {
+    if (_wcsicmp(presetBuf, L"Extreme") == 0) {
+        g_cfg.preset = TurboPreset::Extreme;
+    } else if (_wcsicmp(presetBuf, L"MaxFPS") == 0) {
         g_cfg.preset = TurboPreset::MaxFPS;
     } else if (_wcsicmp(presetBuf, L"Balanced") == 0) {
         g_cfg.preset = TurboPreset::Balanced;
@@ -184,6 +189,8 @@ void TurboLoadConfig() {
     g_cfg.enable_bone_cache           = ReadIniBool(iniPath, L"DeepTurbo", L"EnableBoneCache", true);
     g_cfg.enable_smart_shadows        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSmartShadows", true);
     g_cfg.enable_hiz_occlusion        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableHiZOcclusion", true);
+    g_cfg.enable_staticprop_cull      = ReadIniBool(iniPath, L"DeepTurbo", L"EnableStaticPropCull", true);
+    g_cfg.enable_surface_turbo        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSurfaceTurbo", true);
 
     g_cfg.enable_threadpool_unlock    = ReadIniBool(iniPath, L"CPU",       L"UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ReadIniInt (iniPath, L"CPU",       L"ThreadPoolMaxThreads", 0);
@@ -247,6 +254,7 @@ void TurboSaveConfig() {
     const wchar_t* presetW = L"Quality";
     if (g_cfg.preset == TurboPreset::Balanced) presetW = L"Balanced";
     else if (g_cfg.preset == TurboPreset::MaxFPS) presetW = L"MaxFPS";
+    else if (g_cfg.preset == TurboPreset::Extreme) presetW = L"Extreme";
     WritePrivateProfileStringW(L"General", L"Preset", presetW, iniPath);
 
     wBool(L"FastBoot",  L"EnablePageCachePrewarm", g_cfg.enable_fast_boot);
@@ -269,6 +277,8 @@ void TurboSaveConfig() {
     wBool(L"DeepTurbo", L"EnableBoneCache",        g_cfg.enable_bone_cache);
     wBool(L"DeepTurbo", L"EnableSmartShadows",     g_cfg.enable_smart_shadows);
     wBool(L"DeepTurbo", L"EnableHiZOcclusion",     g_cfg.enable_hiz_occlusion);
+    wBool(L"DeepTurbo", L"EnableStaticPropCull",   g_cfg.enable_staticprop_cull);
+    wBool(L"DeepTurbo", L"EnableSurfaceTurbo",     g_cfg.enable_surface_turbo);
 
     wBool(L"CPU",       L"UnlockThreadPool",       g_cfg.enable_threadpool_unlock);
     wBool(L"LuaJIT",    L"EnableFrameBudgetGC",    g_cfg.enable_frame_budget_gc);
@@ -340,7 +350,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v3.5 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v4.0 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -349,10 +359,10 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
         MemTurbo_Init();
     }
 
-    // Start parallel NVMe OS page-cache prewarm for libcef/client/menusystem/VPKs IMMEDIATELY
-    // so disk I/O overlaps 100% with Vulkan/DXVK initialization!
+    // FastBoot v2: inject verified fast-startup flags (-novid -nohltv -nopreload...) into tier0 CommandLine()
+    // BEFORE engine.dll::Host_Init reads them!
     if (g_cfg.enable_fast_boot) {
-        FastBoot_StartPrewarmAsync();
+        FastBoot_InjectCommandLine();
     }
 
     if (g_cfg.use_dxvk) {
@@ -400,6 +410,12 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     }
 
     EnginePatch_Init();
+
+    // Start FastBoot v2 zero-contention E-core NVMe prewarmer AFTER DXVK load & CPU topology detection
+    // so d3d9_dxvk.dll loads without I/O contention and prewarm workers stay strictly on E-cores!
+    if (g_cfg.enable_fast_boot) {
+        FastBoot_StartPrewarmAsync();
+    }
     return TRUE;
 }
 
@@ -627,6 +643,7 @@ static HWND g_deviceFocusHwnd = nullptr;
 static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     LoadingHud_OnReset();
     TurboMenu_OnReset();
+    SurfaceTurbo_OnReset();
     g_cache.Invalidate();
     return g_origReset(dev, pp);
 }
@@ -634,6 +651,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PA
 static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode) {
     LoadingHud_OnReset();
     TurboMenu_OnReset();
+    SurfaceTurbo_OnReset();
     g_cache.Invalidate();
     return g_origResetEx(dev, pp, mode);
 }

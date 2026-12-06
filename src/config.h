@@ -8,9 +8,10 @@
 #include <string>
 
 enum class TurboPreset : int {
-    Quality  = 0, // Zero visual quality loss (default in v3.0)
+    Quality  = 0, // Zero visual quality loss (default)
     Balanced = 1, // Slight shadow/decal trim, keeps water & facials
-    MaxFPS   = 2  // Competitive DarkRP maximum FPS
+    MaxFPS   = 2, // Competitive DarkRP maximum FPS
+    Extreme  = 3  // Absurd FPS: r_dynamic 0, aggressive LOD, 18px small-prop culler, 1/12 behind-cam bones
 };
 
 struct TurboConfig {
@@ -23,11 +24,13 @@ struct TurboConfig {
     bool enable_shader_const_cache = true;
     bool enable_resource_cache = true; // v3.2: SetTexture/VS/PS/Decl/Stream/Indices/ConstB cache
 
-    // v3.2 Deep Engine Optimizations (0% visual loss)
-    bool enable_slab_allocator = true; // tier0.dll g_pMemAlloc lock-free thread-local slab
-    bool enable_bone_cache = true;     // Adaptive C_BaseAnimating::SetupBones distance cache
-    bool enable_smart_shadows = true;  // Half-rate RTT shadow cache in Quality preset
-    bool enable_hiz_occlusion = true;  // Conservative BSP worldspawn software Hi-Z occlusion culler
+    // v3.2/v3.6 Deep Engine Optimizations
+    bool enable_slab_allocator = true;  // tier0.dll g_pMemAlloc lock-free thread-local slab
+    bool enable_bone_cache = true;      // Adaptive + Behind-Camera Frustum C_BaseAnimating::SetupBones cache
+    bool enable_smart_shadows = true;   // Half-rate RTT shadow cache in Quality preset
+    bool enable_hiz_occlusion = true;   // Conservative BSP worldspawn software Hi-Z occlusion culler
+    bool enable_staticprop_cull = true; // v3.6: StaticPropMgr Hi-Z + Screen-Size Projected Culler
+    bool enable_surface_turbo = true;   // v3.6: VGUI_Surface030 GetTextSize L1 cache + DrawSetTextureRGBA FNV-1a skip cache
 
     // CPU & Threading
     bool enable_threadpool_unlock = true;
@@ -97,6 +100,10 @@ struct TurboStats {
     std::atomic<uint64_t> shadows_throttled{0};
     std::atomic<uint64_t> hiz_culled_models{0};
     std::atomic<uint64_t> hiz_occluder_tris{0};
+    std::atomic<uint64_t> staticprops_culled{0};
+    std::atomic<uint64_t> small_models_culled{0};
+    std::atomic<uint64_t> surface_text_hits{0};
+    std::atomic<uint64_t> surface_rgba_skipped{0};
     std::atomic<uint64_t> slab_alloc_hits{0};
     std::atomic<uint64_t> luajit_states_patched{0};
     std::atomic<uint64_t> luajit_gc_steps{0};
@@ -154,7 +161,9 @@ void TurboLog(const char* fmt, ...);
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
 void TurboSaveConfig();
+void FastBoot_InjectCommandLine();
 void FastBoot_StartPrewarmAsync();
+void MenuBootTurbo_OnPreCycle(void* pMenuLuaState);
 void FastJoin_OnConnectStart();
 void FastJoin_OnWorkshopDone();
 void FastJoin_OnFirstWorldFrame();
@@ -164,11 +173,17 @@ void EnginePatch_OnPresent(DWORD renderThreadId);
 void EnginePatch_OnHotReloadMainThread();
 void EnginePatch_RequestApplyCVars();
 void EnginePatch_PrintLiveStatus();
+void EnginePatch_StartCombatProfiler();
 void EnginePatch_Shutdown();
 
 // Workshop Turbo module
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_Shutdown();
+
+// VGUI Surface Turbo module (v3.6)
+void SurfaceTurbo_TryHook();
+void SurfaceTurbo_OnReset();
+void SurfaceTurbo_Shutdown();
 
 // Native D3D9 Loading & Network Telemetry HUD Overlay
 void LoadingHud_Render(void* pD3DDevice9);

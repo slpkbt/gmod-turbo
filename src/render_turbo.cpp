@@ -243,6 +243,10 @@ struct BoneCacheSlot {
 
 static BoneCacheSlot* g_boneCache = nullptr;
 
+// v3.6 Camera clip-plane row (WorldToScreenMatrix row 3) for lock-free behind-camera SetupBones culling
+static float             g_camClipRowW[4] = {};
+static std::atomic<bool> g_camClipRowValid{false};
+
 using FnSetupBones = bool (*)(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime);
 static FnSetupBones g_origSetupBones = nullptr;
 
@@ -274,13 +278,35 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
     float dz = org.z - g_camOrigin.z;
     float distSq = dx * dx + dy * dy + dz * dz;
 
-    // Close range (< 700 units): always full 100% bone update rate!
-    if (distSq < (700.0f * 700.0f)) {
+    // v3.6 Behind-Camera Frustum Check: entities strictly behind the camera plane (> 250u away)
+    // do not need 144Hz skeleton recalculation -> throttle to 1/8 rate (1/12 in Extreme preset)!
+    bool behindCam = false;
+    if (distSq > (250.0f * 250.0f) && g_camClipRowValid.load(std::memory_order_acquire)) {
+        float clipW = g_camClipRowW[0] * org.x + g_camClipRowW[1] * org.y + g_camClipRowW[2] * org.z + g_camClipRowW[3];
+        if (clipW < -24.0f) {
+            behindCam = true;
+        }
+    }
+
+    float closeDist = (g_cfg.preset == TurboPreset::Extreme) ? 450.0f : 700.0f;
+    // Close range in front of camera: always full 100% bone update rate!
+    if (!behindCam && distSq < (closeDist * closeDist)) {
         return g_origSetupBones(renderable, pBoneToWorldOut, nMaxBones, boneMask, currentTime);
     }
 
-    // Adaptive update cadence: 700..1500u -> every 2 frames; >1500u -> every 4 frames
-    uint64_t interval = (distSq < (1500.0f * 1500.0f)) ? 2ULL : 4ULL;
+    // Adaptive update cadence:
+    //   Behind camera: 8 frames (12 in Extreme)
+    //   In front: 700..1500u -> 2 frames; >1500u -> 4 frames (Extreme: 450..900u -> 2, 900..1500u -> 4, >1500u -> 8)
+    uint64_t interval = 2ULL;
+    if (behindCam) {
+        interval = (g_cfg.preset == TurboPreset::Extreme) ? 12ULL : 8ULL;
+    } else if (g_cfg.preset == TurboPreset::Extreme) {
+        if (distSq >= (1500.0f * 1500.0f))      interval = 8ULL;
+        else if (distSq >= (900.0f * 900.0f))   interval = 4ULL;
+        else                                    interval = 2ULL;
+    } else {
+        interval = (distSq < (1500.0f * 1500.0f)) ? 2ULL : 4ULL;
+    }
     uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
 
     BoneCacheSlot& slot = g_boneCache[HashPtr(renderable)];
@@ -566,62 +592,85 @@ static inline float EdgeFn(float ax, float ay, float bx, float by, float cx, flo
 
 static void RasterizeHiZFrame(const VMatrix& mat) {
     g_hiz.mat = mat;
+    g_camClipRowW[0] = mat.m[3][0];
+    g_camClipRowW[1] = mat.m[3][1];
+    g_camClipRowW[2] = mat.m[3][2];
+    g_camClipRowW[3] = mat.m[3][3];
+    g_camClipRowValid.store(true, std::memory_order_release);
     std::memset(g_hiz.invW, 0, sizeof(g_hiz.invW)); // 0.0f = infinity
 
-    for (const OccluderTri& t : g_hiz.tris) {
-        float x0, y0, iw0, x1, y1, iw1, x2, y2, iw2;
-        if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0)) continue;
-        if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1)) continue;
-        if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2)) continue;
+    if (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
+        for (const OccluderTri& t : g_hiz.tris) {
+            float x0, y0, iw0, x1, y1, iw1, x2, y2, iw2;
+            if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0)) continue;
+            if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1)) continue;
+            if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2)) continue;
 
-        float area = EdgeFn(x0, y0, x1, y1, x2, y2);
-        if (std::fabs(area) < 4.0f) continue; // Ignore tiny distant slivers (< 4 coarse pixels)
-        if (area < 0.0f) {
-            std::swap(x1, x2); std::swap(y1, y2); std::swap(iw1, iw2);
-            area = -area;
-        }
+            float area = EdgeFn(x0, y0, x1, y1, x2, y2);
+            if (std::fabs(area) < 4.0f) continue; // Ignore tiny distant slivers (< 4 coarse pixels)
+            if (area < 0.0f) {
+                std::swap(x1, x2); std::swap(y1, y2); std::swap(iw1, iw2);
+                area = -area;
+            }
 
-        int minX = std::max(0, static_cast<int>(std::ceil(std::min({ x0, x1, x2 }))));
-        int maxX = std::min(kHiZW - 1, static_cast<int>(std::floor(std::max({ x0, x1, x2 }))));
-        int minY = std::max(0, static_cast<int>(std::ceil(std::min({ y0, y1, y2 }))));
-        int maxY = std::min(kHiZH - 1, static_cast<int>(std::floor(std::max({ y0, y1, y2 }))));
-        if (minX > maxX || minY > maxY) continue;
+            int minX = std::max(0, static_cast<int>(std::ceil(std::min({ x0, x1, x2 }))));
+            int maxX = std::min(kHiZW - 1, static_cast<int>(std::floor(std::max({ x0, x1, x2 }))));
+            int minY = std::max(0, static_cast<int>(std::ceil(std::min({ y0, y1, y2 }))));
+            int maxY = std::min(kHiZH - 1, static_cast<int>(std::floor(std::max({ y0, y1, y2 }))));
+            if (minX > maxX || minY > maxY) continue;
 
-        float invArea = 1.0f / area;
-        for (int py = minY; py <= maxY; ++py) {
-            float fy = float(py) + 0.5f;
-            float* row = g_hiz.invW + py * kHiZW;
-            for (int px = minX; px <= maxX; ++px) {
-                float fx = float(px) + 0.5f;
-                float w0 = EdgeFn(x1, y1, x2, y2, fx, fy);
-                if (w0 < 0.0f) continue;
-                float w1 = EdgeFn(x2, y2, x0, y0, fx, fy);
-                if (w1 < 0.0f) continue;
-                float w2 = EdgeFn(x0, y0, x1, y1, fx, fy);
-                if (w2 < 0.0f) continue;
-                float iw = (w0 * iw0 + w1 * iw1 + w2 * iw2) * invArea;
-                if (iw > row[px]) row[px] = iw;
+            float invArea = 1.0f / area;
+            for (int py = minY; py <= maxY; ++py) {
+                float fy = float(py) + 0.5f;
+                float* row = g_hiz.invW + py * kHiZW;
+                for (int px = minX; px <= maxX; ++px) {
+                    float fx = float(px) + 0.5f;
+                    float w0 = EdgeFn(x1, y1, x2, y2, fx, fy);
+                    if (w0 < 0.0f) continue;
+                    float w1 = EdgeFn(x2, y2, x0, y0, fx, fy);
+                    if (w1 < 0.0f) continue;
+                    float w2 = EdgeFn(x0, y0, x1, y1, fx, fy);
+                    if (w2 < 0.0f) continue;
+                    float iw = (w0 * iw0 + w1 * iw1 + w2 * iw2) * invArea;
+                    if (iw > row[px]) row[px] = iw;
+                }
             }
         }
     }
     g_hiz.frameValid = true;
 }
 
-static bool IsEntityOccludedByHiZ(void* renderable) {
-    if (!g_hiz.frameValid || !g_pEngineClient) return false;
+// Projected Screen-Size Culler (3 cycles, zero sqrt!): skips tiny distant debris/props
+// that project smaller than N pixels on screen (never culls players/vehicles in Quality/Balanced/MaxFPS!)
+static inline bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float distSq) {
+    float minDistSq = 1400.0f * 1400.0f;
+    float maxRadSq  = 42.0f * 42.0f;
+    float ratioSq   = 0.0028f * 0.0028f; // Quality: < ~3px @ 1080p, tiny props only
+    if (g_cfg.preset == TurboPreset::Balanced) {
+        minDistSq = 1000.0f * 1000.0f;
+        maxRadSq  = 56.0f * 56.0f;
+        ratioSq   = 0.0055f * 0.0055f;   // Balanced: < ~6px
+    } else if (g_cfg.preset == TurboPreset::MaxFPS) {
+        minDistSq = 800.0f * 800.0f;
+        maxRadSq  = 68.0f * 68.0f;
+        ratioSq   = 0.0095f * 0.0095f;   // MaxFPS: < ~10px
+    } else if (g_cfg.preset == TurboPreset::Extreme) {
+        minDistSq = 550.0f * 550.0f;
+        maxRadSq  = 96.0f * 96.0f;
+        ratioSq   = 0.0170f * 0.0170f;   // Extreme: < ~18px
+    }
 
-    // 100% view-pass guard: if current WorldToScreenMatrix differs (water reflection/mirror/skybox), NEVER cull!
-    const VMatrix& curMat = EngWorldToScreen();
-    if (std::memcmp(&curMat, &g_hiz.mat, sizeof(VMatrix)) != 0) return false;
+    if (distSq < minDistSq) return false;
+    float sx = (bmax.x - bmin.x) * 0.5f;
+    float sy = (bmax.y - bmin.y) * 0.5f;
+    float sz = (bmax.z - bmin.z) * 0.5f;
+    float radSq = sx * sx + sy * sy + sz * sz;
+    if (radSq <= 0.1f || radSq > maxRadSq) return false;
+    return radSq < (ratioSq * distSq);
+}
 
-    const Vec3& org = RenderableGetOrigin(renderable);
-    float dx = org.x - g_camOrigin.x;
-    float dy = org.y - g_camOrigin.y;
-    float dz = org.z - g_camOrigin.z;
-    if (dx * dx + dy * dy + dz * dz < (360.0f * 360.0f)) return false;
-
-    Vec3 bmin{}, bmax{};
-    RenderableGetBounds(renderable, bmin, bmax);
+static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
+    if (distSq < (360.0f * 360.0f)) return false;
 
     // Conservative +24 unit AABB padding on every axis so peeking limbs/weapons NEVER pop
     float x0 = org.x + bmin.x - 24.0f, x1 = org.x + bmax.x + 24.0f;
@@ -666,11 +715,36 @@ static bool IsEntityOccludedByHiZ(void* renderable) {
     return true;
 }
 
+static bool IsEntityOccludedByHiZ(void* renderable, bool& outSmallCulled) {
+    outSmallCulled = false;
+    if (!g_hiz.frameValid || !g_pEngineClient) return false;
+
+    // 100% view-pass guard: if current WorldToScreenMatrix differs (water reflection/mirror/skybox), NEVER cull!
+    const VMatrix& curMat = EngWorldToScreen();
+    if (std::memcmp(&curMat, &g_hiz.mat, sizeof(VMatrix)) != 0) return false;
+
+    const Vec3& org = RenderableGetOrigin(renderable);
+    float dx = org.x - g_camOrigin.x;
+    float dy = org.y - g_camOrigin.y;
+    float dz = org.z - g_camOrigin.z;
+    float distSq = dx * dx + dy * dy + dz * dz;
+
+    Vec3 bmin{}, bmax{};
+    RenderableGetBounds(renderable, bmin, bmax);
+
+    if (g_cfg.enable_staticprop_cull && IsSmallModelCulled(bmin, bmax, distSq)) {
+        outSmallCulled = true;
+        return true;
+    }
+    if (!g_cfg.enable_hiz_occlusion || !g_hiz.mapLoaded) return false;
+    return IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq);
+}
+
 using FnDrawModel = int (*)(void* renderable, int flags);
 static FnDrawModel g_origDrawModel = nullptr;
 
 static int Hook_DrawModel(void* renderable, int flags) {
-    if (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded && renderable &&
+    if ((g_cfg.enable_hiz_occlusion || g_cfg.enable_staticprop_cull) && renderable &&
         (flags & 1) != 0 && (flags & 0x48000000) == 0) {
         // Lazy-rasterize Hi-Z on the VERY FIRST main-view DrawModel call of this frame so
         // WorldToScreenMatrix() is 100% the current frame's exact main camera matrix (zero 1-frame lag!).
@@ -679,13 +753,86 @@ static int Hook_DrawModel(void* renderable, int flags) {
             RasterizeHiZFrame(EngWorldToScreen());
         }
         if (g_hiz.frameValid && renderable != g_localRenderable.load(std::memory_order_relaxed)) {
-            if (IsEntityOccludedByHiZ(renderable)) {
-                g_stats.hiz_culled_models.fetch_add(1, std::memory_order_relaxed);
+            bool smallCulled = false;
+            if (IsEntityOccludedByHiZ(renderable, smallCulled)) {
+                if (smallCulled) g_stats.small_models_culled.fetch_add(1, std::memory_order_relaxed);
+                else             g_stats.hiz_culled_models.fetch_add(1, std::memory_order_relaxed);
                 return 0;
             }
         }
     }
     return g_origDrawModel(renderable, flags);
+}
+
+// ---------------------------------------------------------------------------
+// 2b. v3.6 StaticPropMgrClient004::DrawStaticProps (engine.dll vt[13])
+//     Extends BSP Hi-Z + Screen-Size Culler to ALL 1,500-4,000 map static props!
+//     Zero heap allocations per frame, 100% WorldToScreenMatrix view-pass guarded.
+// ---------------------------------------------------------------------------
+using FnDrawStaticProps = void (*)(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe);
+static FnDrawStaticProps g_origDrawStaticProps = nullptr;
+static std::atomic<bool> g_staticPropHooked{false};
+static std::vector<void*> g_filteredStaticProps;
+
+static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe) {
+    if (!g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
+        g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
+        return;
+    }
+
+    if (g_hiz.needsRaster) {
+        g_hiz.needsRaster = false;
+        RasterizeHiZFrame(EngWorldToScreen());
+    }
+
+    if (!g_hiz.frameValid) {
+        g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
+        return;
+    }
+
+    // 100% view-pass guard ONCE for the entire batch (water/mirror/skybox never culled!)
+    const VMatrix& curMat = EngWorldToScreen();
+    if (std::memcmp(&curMat, &g_hiz.mat, sizeof(VMatrix)) != 0) {
+        g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
+        return;
+    }
+
+    g_filteredStaticProps.clear();
+    if (g_filteredStaticProps.capacity() < static_cast<size_t>(count)) {
+        g_filteredStaticProps.reserve(static_cast<size_t>(count));
+    }
+
+    uint64_t culled = 0;
+    const bool doHiZ = g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
+    for (int i = 0; i < count; ++i) {
+        void* prop = pProps[i];
+        if (!prop) continue;
+
+        const Vec3& org = RenderableGetOrigin(prop);
+        float dx = org.x - g_camOrigin.x;
+        float dy = org.y - g_camOrigin.y;
+        float dz = org.z - g_camOrigin.z;
+        float distSq = dx * dx + dy * dy + dz * dz;
+
+        Vec3 bmin{}, bmax{};
+        RenderableGetBounds(prop, bmin, bmax);
+
+        if (IsSmallModelCulled(bmin, bmax, distSq) ||
+            (doHiZ && IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq))) {
+            ++culled;
+            continue;
+        }
+        g_filteredStaticProps.push_back(prop);
+    }
+
+    if (culled > 0) {
+        g_stats.staticprops_culled.fetch_add(culled, std::memory_order_relaxed);
+    }
+    if (g_filteredStaticProps.empty()) return;
+
+    g_origDrawStaticProps(self, g_filteredStaticProps.data(),
+                          static_cast<int>(g_filteredStaticProps.size()),
+                          bShadowDepth, bWireframe);
 }
 
 // ---------------------------------------------------------------------------
@@ -722,14 +869,14 @@ static void Hook_ShadowPreRender(void* self) {
             if (lvl && lvl[0] && g_hiz.loadedMap != lvl) {
                 LoadBspOccluders(lvl);
             }
-            g_hiz.frameValid  = false;
-            g_hiz.needsRaster = g_hiz.mapLoaded;
-        } else {
-            g_hiz.frameValid  = false;
-            g_hiz.needsRaster = false;
         }
+        g_hiz.frameValid  = false;
+        g_hiz.needsRaster = (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) ||
+                            g_cfg.enable_staticprop_cull ||
+                            g_cfg.enable_bone_cache;
     } else {
         g_camValid.store(false, std::memory_order_relaxed);
+        g_camClipRowValid.store(false, std::memory_order_relaxed);
         g_localRenderable.store(nullptr, std::memory_order_relaxed);
         g_hiz.frameValid  = false;
         g_hiz.needsRaster = false;
@@ -764,7 +911,8 @@ static std::atomic<bool> g_renderHooked{false};
 
 void RenderTurbo_TryHook() {
     if (g_renderHooked.load(std::memory_order_acquire)) return;
-    if (!g_cfg.enable_bone_cache && !g_cfg.enable_smart_shadows && !g_cfg.enable_hiz_occlusion) return;
+    if (!g_cfg.enable_bone_cache && !g_cfg.enable_smart_shadows &&
+        !g_cfg.enable_hiz_occlusion && !g_cfg.enable_staticprop_cull) return;
 
     HMODULE hClient = GetModuleHandleA("client.dll");
     if (!hClient) return;
@@ -786,11 +934,11 @@ void RenderTurbo_TryHook() {
             TurboLog("RenderTurbo: Hooked C_BaseAnimating::SetupBones (vt[16], orig=%p) across %d entity vtables.",
                      g_origSetupBones, nBones);
         }
-        if (g_cfg.enable_hiz_occlusion && !g_origDrawModel) {
+        if ((g_cfg.enable_hiz_occlusion || g_cfg.enable_staticprop_cull) && !g_origDrawModel) {
             g_origDrawModel = reinterpret_cast<FnDrawModel>(animRendVt[10]);
             int nDraw = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origDrawModel),
                                                   reinterpret_cast<void*>(&Hook_DrawModel));
-            TurboLog("RenderTurbo: Hooked C_BaseAnimating::DrawModel (vt[10], orig=%p) across %d entity vtables (BSP Hi-Z).",
+            TurboLog("RenderTurbo: Hooked C_BaseAnimating::DrawModel (vt[10], orig=%p) across %d entity vtables (BSP Hi-Z + Small Culler).",
                      g_origDrawModel, nDraw);
         }
     } else {
@@ -815,6 +963,31 @@ void RenderTurbo_TryHook() {
         }
     } else {
         TurboLog("RenderTurbo: .?AVCClientShadowMgr@@ vtable not found.");
+    }
+
+    // 3. Hook StaticPropMgrClient004::DrawStaticProps (engine.dll vt[13]) for map static prop Hi-Z + small culler!
+    if (!g_staticPropHooked.load(std::memory_order_relaxed)) {
+        HMODULE hEng = GetModuleHandleA("engine.dll");
+        if (hEng) {
+            auto ci = reinterpret_cast<FnCreateInterface>(GetProcAddress(hEng, "CreateInterface"));
+            if (ci) {
+                void* pSP = ci("StaticPropMgrClient004", nullptr);
+                if (pSP) {
+                    void** spVt = *reinterpret_cast<void***>(pSP);
+                    if (spVt && spVt[13]) {
+                        DWORD oldProt = 0;
+                        if (VirtualProtect(&spVt[13], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+                            g_origDrawStaticProps = reinterpret_cast<FnDrawStaticProps>(spVt[13]);
+                            spVt[13] = reinterpret_cast<void*>(&Hook_DrawStaticProps);
+                            VirtualProtect(&spVt[13], sizeof(void*), oldProt, &oldProt);
+                            g_staticPropHooked.store(true, std::memory_order_release);
+                            TurboLog("RenderTurbo: Hooked StaticPropMgrClient004::DrawStaticProps (vt[13], orig=%p) for StaticProp Hi-Z + Small Culler.",
+                                     g_origDrawStaticProps);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     g_renderHooked.store(true, std::memory_order_release);

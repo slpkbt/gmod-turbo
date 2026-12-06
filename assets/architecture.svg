@@ -1,101 +1,125 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="940" height="330" viewBox="0 0 940 330" role="img" aria-label="GModTurbo x64 v3.0 Architecture Diagram">
+<svg xmlns="http://www.w3.org/2000/svg" width="920" height="500" viewBox="0 0 920 500" role="img" aria-label="GModTurbo x64 v4.0 Native Architecture">
   <defs>
-    <linearGradient id="bg2" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0%" stop-color="#0d1117"/>
-      <stop offset="100%" stop-color="#131922"/>
-    </linearGradient>
-    <linearGradient id="coreGrad" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0%" stop-color="#1f6feb"/>
-      <stop offset="100%" stop-color="#238636"/>
-    </linearGradient>
+    <radialGradient id="ambientArch" cx="50%" cy="0%" r="75%">
+      <stop offset="0%" stop-color="#0A84FF" stop-opacity="0.11"/>
+      <stop offset="100%" stop-color="#09090B" stop-opacity="0"/>
+    </radialGradient>
     <style>
-      .t { font: 700 16px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .sub { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #8b949e; }
-      .bt { font: 700 12px -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; fill: #f0f6fc; }
-      .bl { font: 400 11px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #c9d1d9; }
-      .tag { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #58a6ff; }
-      .tagG { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #3fb950; }
-      .tagP { font: 700 10px ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; fill: #d2a8ff; }
-      .arr { stroke: #58a6ff; stroke-width: 1.8; fill: none; }
-      .arrG { stroke: #3fb950; stroke-width: 1.8; fill: none; }
+      .f { font-family: -apple-system, BlinkMacSystemFont, "SF Pro Display", "SF Pro Text", "Segoe UI", system-ui, sans-serif; }
+      .mono { font-family: "SF Mono", ui-monospace, "Cascadia Code", Consolas, monospace; }
     </style>
-    <marker id="arrow" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#58a6ff"/>
-    </marker>
-    <marker id="arrowG" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse">
-      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3fb950"/>
-    </marker>
   </defs>
 
-  <rect x="0.5" y="0.5" width="939" height="329" rx="14" fill="url(#bg2)" stroke="#30363d"/>
-  <text x="26" y="32" class="t">GModTurbo x64 v3.1 — FastBoot &amp; Drop-In Native Runtime Architecture</text>
-  <text x="26" y="49" class="sub">Zero original game DLLs modified on disk • Single drop-in proxy in GarrysMod\bin\win64\d3d9.dll</text>
+  <!-- Outer Titanium Canvas -->
+  <rect x="0.5" y="0.5" width="919" height="499" rx="22" fill="#09090B" stroke="#FFFFFF" stroke-opacity="0.09"/>
+  <rect x="1" y="1" width="918" height="498" rx="21.5" fill="url(#ambientArch)"/>
 
-  <!-- Column 1: GMod Process -->
-  <rect x="26" y="72" width="190" height="84" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="40" y="94" class="tag">SOURCE ENGINE x64</text>
-  <text x="40" y="114" class="bt">gmod.exe / shaderapidx9</text>
-  <text x="40" y="132" class="bl">LoadLibrary("d3d9.dll")</text>
-  <text x="40" y="147" class="sub">Direct3DCreate9 / Ex</text>
+  <!-- Header -->
+  <text x="36" y="42" class="f" font-size="11" font-weight="600" letter-spacing="1.6" fill="#86868B">SYSTEM ARCHITECTURE</text>
+  <text x="36" y="74" class="f" font-size="26" font-weight="700" letter-spacing="-0.6" fill="#F5F5F7">One drop-in DLL. Four native subsystems.</text>
 
-  <!-- Arrow 1 -> 2 -->
-  <line x1="216" y1="114" x2="254" y2="114" class="arr" marker-end="url(#arrow)"/>
+  <!-- Top Entry Bar -->
+  <rect x="36" y="96" width="848" height="48" rx="14" fill="#141418" stroke="#FFFFFF" stroke-opacity="0.10"/>
+  <circle cx="58" cy="120" r="5" fill="#30D158"/>
+  <text x="74" y="124" class="f" font-size="13" font-weight="600" fill="#F5F5F7">gmod.exe (x86-64)</text>
+  <text x="206" y="124" class="f" font-size="13" fill="#6E6E73">→</text>
+  <text x="228" y="124" class="mono" font-size="12.5" font-weight="600" fill="#64D2FF">bin\win64\d3d9.dll</text>
+  <text x="380" y="124" class="f" font-size="12" fill="#A1A1A6">Standalone C++20 Proxy (2.1 MB · Zero external runtimes)</text>
+  <rect x="752" y="108" width="118" height="24" rx="12" fill="#1C1C22" stroke="#FFFFFF" stroke-opacity="0.08"/>
+  <text x="811" y="124" text-anchor="middle" class="f" font-size="11" font-weight="600" fill="#F5F5F7">v4.0 · 9 Modules</text>
 
-  <!-- Column 2: GModTurbo Proxy Core -->
-  <rect x="256" y="66" width="234" height="96" rx="10" fill="#161b22" stroke="url(#coreGrad)" stroke-width="2"/>
-  <text x="272" y="88" class="tagG">GMODTURBO PROXY (d3d9.dll)</text>
-  <text x="272" y="108" class="bt">L1 State &amp; ShaderConst Cache</text>
-  <text x="272" y="126" class="bl">RS/SS/TSS/FVF/VP/Scissor</text>
-  <text x="272" y="142" class="bl">VS/PS ConstantF Dedup</text>
-  <text x="272" y="155" class="sub">FastBoot Prewarm • F11 / Shift+F11</text>
+  <!-- Connector Hairlines -->
+  <line x1="136" y1="144" x2="136" y2="164" stroke="#2997FF" stroke-opacity="0.45" stroke-width="1.2"/>
+  <line x1="352" y1="144" x2="352" y2="164" stroke="#FF375F" stroke-opacity="0.45" stroke-width="1.2"/>
+  <line x1="568" y1="144" x2="568" y2="164" stroke="#30D158" stroke-opacity="0.45" stroke-width="1.2"/>
+  <line x1="784" y1="144" x2="784" y2="164" stroke="#BF5AF2" stroke-opacity="0.45" stroke-width="1.2"/>
 
-  <!-- Arrow 2 -> 3 -->
-  <line x1="490" y1="100" x2="534" y2="100" class="arrG" marker-end="url(#arrowG)"/>
-  <line x1="490" y1="132" x2="534" y2="132" class="arr" stroke-dasharray="4,3" marker-end="url(#arrow)"/>
+  <!-- Column 1: Boot & Menu -->
+  <rect x="36" y="164" width="200" height="270" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <rect x="52" y="180" width="28" height="3" rx="1.5" fill="#2997FF"/>
+  <text x="52" y="204" class="f" font-size="14" font-weight="700" fill="#F5F5F7">FastBoot v2</text>
+  <text x="52" y="220" class="f" font-size="11" fill="#86868B">Launch &amp; Main Menu</text>
+  <line x1="52" y1="232" x2="220" y2="232" stroke="#FFFFFF" stroke-opacity="0.06"/>
 
-  <!-- Column 3: Render Backends -->
-  <rect x="536" y="66" width="378" height="50" rx="8" fill="#161b22" stroke="#2ea043"/>
-  <text x="552" y="86" class="tagG">PRIMARY BACKEND (VULKAN 1.3)</text>
-  <text x="552" y="104" class="bl">d3d9_dxvk.dll (DXVK 3.2) + GPL + NvLowLatency2</text>
+  <text x="52" y="254" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">CommandLine() Inject</text>
+  <text x="52" y="269" class="f" font-size="10.5" fill="#86868B">7 fast flags in tier0.dll</text>
 
-  <rect x="536" y="122" width="378" height="40" rx="8" fill="#161b22" stroke="#30363d"/>
-  <text x="552" y="140" class="tag">AUTO-FALLBACK (IF NO VULKAN OR UseDXVK=0)</text>
-  <text x="552" y="155" class="bl">C:\Windows\System32\d3d9.dll</text>
+  <text x="52" y="295" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">E-Core NVMe Prewarm</text>
+  <text x="52" y="310" class="f" font-size="10.5" fill="#86868B">DLLs, VPKs, CEF + 686 GMAs</text>
 
-  <!-- Vertical distribution line from GModTurbo Core to 4 runtime patch modules -->
-  <line x1="373" y1="162" x2="373" y2="188" class="arrG"/>
-  <line x1="135" y1="188" x2="805" y2="188" class="arrG"/>
-  <line x1="135" y1="188" x2="135" y2="206" class="arrG" marker-end="url(#arrowG)"/>
-  <line x1="358" y1="188" x2="358" y2="206" class="arrG" marker-end="url(#arrowG)"/>
-  <line x1="581" y1="188" x2="581" y2="206" class="arrG" marker-end="url(#arrowG)"/>
-  <line x1="805" y1="188" x2="805" y2="206" class="arrG" marker-end="url(#arrowG)"/>
+  <text x="52" y="336" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">MenuBoot Turbo</text>
+  <text x="52" y="351" class="f" font-size="10.5" fill="#86868B">Zero-JIT/GC + deferred PNG/maps</text>
 
-  <!-- Bottom 4 Native Modules -->
-  <rect x="26" y="208" width="212" height="98" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="40" y="228" class="tag">CPU &amp; THREADPOOL</text>
-  <text x="40" y="246" class="bt">vstdlib.dll + Win32</text>
-  <text x="40" y="264" class="bl">• Caps 3 &amp; 4 → 8–12T</text>
-  <text x="40" y="280" class="bl">• Main/Render → P-Cores</text>
-  <text x="40" y="296" class="bl">• Smart CEF Boot Boost</text>
+  <text x="52" y="377" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">ServerBrowserTurbo</text>
+  <text x="52" y="392" class="f" font-size="10.5" fill="#86868B">Winsock2 UDP + 80× JS batch</text>
 
-  <rect x="252" y="208" width="212" height="98" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="266" y="228" class="tagG">LUAJIT 2.1 VM + GC</text>
-  <text x="266" y="246" class="bt">lua_shared.dll Hooks</text>
-  <text x="266" y="264" class="bl">• maxmcode 512KB→16MB</text>
-  <text x="266" y="280" class="bl">• maxtrace 1000→8000</text>
-  <text x="266" y="296" class="bl">• BudgetGC &lt;0.35ms/f</text>
+  <text x="52" y="420" class="mono" font-size="10" fill="#64D2FF">tier0 · lua · steam_api</text>
 
-  <rect x="478" y="208" width="212" height="98" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="492" y="228" class="tagP">WORKSHOP TURBO</text>
-  <text x="492" y="246" class="bt">client.dll RTTI Hook</text>
-  <text x="492" y="264" class="bl">• FIFO Steam UGC queue</text>
-  <text x="492" y="280" class="bl">• 12-thread 7-Zip LZMA</text>
-  <text x="492" y="296" class="bl">• Atomic MoveFileExW</text>
+  <!-- Column 2: FastJoin v3 -->
+  <rect x="252" y="164" width="200" height="270" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <rect x="268" y="180" width="28" height="3" rx="1.5" fill="#FF375F"/>
+  <text x="268" y="204" class="f" font-size="14" font-weight="700" fill="#F5F5F7">FastJoin v3</text>
+  <text x="268" y="220" class="f" font-size="11" fill="#86868B">Server &amp; Local World</text>
+  <line x1="268" y1="232" x2="436" y2="232" stroke="#FFFFFF" stroke-opacity="0.06"/>
 
-  <rect x="704" y="208" width="210" height="98" rx="10" fill="#161b22" stroke="#30363d"/>
-  <text x="718" y="228" class="tag">ENGINE &amp; NETWORK</text>
-  <text x="718" y="246" class="bt">VEngineCvar007/004</text>
-  <text x="718" y="264" class="bl">• Quality/Bal/MaxFPS</text>
-  <text x="718" y="280" class="bl">• mcore + mat_queue 2</text>
-  <text x="718" y="296" class="bl">• CNetChan 1 MB/s Lua</text>
+  <text x="268" y="254" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">Zero-Stall MatCache</text>
+  <text x="268" y="269" class="f" font-size="10.5" fill="#86868B">Kills 5.1s VRAM texture upload</text>
+
+  <text x="268" y="295" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">Fast LZMA-0 Patch</text>
+  <text x="268" y="310" class="f" font-size="10.5" fill="#86868B">3.7× in client.dll &amp; server.dll</text>
+
+  <text x="268" y="336" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">O(1) DataPack + Dedup</text>
+  <text x="268" y="351" class="f" font-size="10.5" fill="#86868B">FindFile hash + shaderapidx9</text>
+
+  <text x="268" y="377" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">WorkshopCache v2</text>
+  <text x="268" y="392" class="f" font-size="10.5" fill="#86868B">0ms pre-DL + 12-thr LZMA + HUD</text>
+
+  <text x="268" y="420" class="mono" font-size="10" fill="#FF6482">client · server · matsys</text>
+
+  <!-- Column 3: Render & GPU -->
+  <rect x="468" y="164" width="200" height="270" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <rect x="484" y="180" width="28" height="3" rx="1.5" fill="#30D158"/>
+  <text x="484" y="204" class="f" font-size="14" font-weight="700" fill="#F5F5F7">Render &amp; GPU</text>
+  <text x="484" y="220" class="f" font-size="11" fill="#86868B">Vulkan, Culling &amp; VGUI</text>
+  <line x1="484" y1="232" x2="652" y2="232" stroke="#FFFFFF" stroke-opacity="0.06"/>
+
+  <text x="484" y="254" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">DXVK 3.2 + L1 Cache</text>
+  <text x="484" y="269" class="f" font-size="10.5" fill="#86868B">D3D9 → Vulkan 1.3 + State/Res</text>
+
+  <text x="484" y="295" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">StaticProp + Small Cull</text>
+  <text x="484" y="310" class="f" font-size="10.5" fill="#86868B">BSP 160×90 Hi-Z on all props</text>
+
+  <text x="484" y="336" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">Frustum SetupBones</text>
+  <text x="484" y="351" class="f" font-size="10.5" fill="#86868B">Distance + behind-cam throttle</text>
+
+  <text x="484" y="377" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">VGUI_Surface030 Cache</text>
+  <text x="484" y="392" class="f" font-size="10.5" fill="#86868B">4096 TextSize + FNV-1a RGBA</text>
+
+  <text x="484" y="420" class="mono" font-size="10" fill="#30D158">engine · vgui · d3d9_dxvk</text>
+
+  <!-- Column 4: CPU & Telemetry -->
+  <rect x="684" y="164" width="200" height="270" rx="16" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.07"/>
+  <rect x="700" y="180" width="28" height="3" rx="1.5" fill="#BF5AF2"/>
+  <text x="700" y="204" class="f" font-size="14" font-weight="700" fill="#F5F5F7">CPU &amp; Control</text>
+  <text x="700" y="220" class="f" font-size="11" fill="#86868B">Memory, LuaJIT &amp; UI</text>
+  <line x1="700" y1="232" x2="868" y2="232" stroke="#FFFFFF" stroke-opacity="0.06"/>
+
+  <text x="700" y="254" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">256 MB TLS Slab</text>
+  <text x="700" y="269" class="f" font-size="10.5" fill="#86868B">Lock-free tier0 g_pMemAlloc</text>
+
+  <text x="700" y="295" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">ThreadPool 3 → 8–12</text>
+  <text x="700" y="310" class="f" font-size="10.5" fill="#86868B">Dual vstdlib unlock + P/E pin</text>
+
+  <text x="700" y="336" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">LuaJIT 16 MB + GC</text>
+  <text x="700" y="351" class="f" font-size="10.5" fill="#86868B">Budgeted &lt;=0.35 ms · Zero _G</text>
+
+  <text x="700" y="377" class="f" font-size="11.5" font-weight="600" fill="#E5E5EA">F11 UI + Alt+F11 Prof</text>
+  <text x="700" y="392" class="f" font-size="10.5" fill="#86868B">19 live toggles · 100Hz RIP</text>
+
+  <text x="700" y="420" class="mono" font-size="10" fill="#BF5AF2">vstdlib · lua_shared · D3D9</text>
+
+  <!-- Bottom Safety Bar -->
+  <rect x="36" y="450" width="848" height="32" rx="10" fill="#111114" stroke="#FFFFFF" stroke-opacity="0.06"/>
+  <text x="56" y="470" class="f" font-size="11" fill="#A1A1A6">Zero original game files modified  ·  Auto-fallback to Native DX9 if Vulkan missing  ·  100% reversible uninstall</text>
+  <text x="864" y="470" text-anchor="end" class="f" font-size="11" font-weight="600" fill="#86868B">@slpkbt</text>
 </svg>

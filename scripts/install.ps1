@@ -1,6 +1,6 @@
 ﻿param(
     [string]$GModPath = "",
-    [ValidateSet("Quality", "Balanced", "MaxFPS")]
+    [ValidateSet("Quality", "Balanced", "MaxFPS", "Extreme")]
     [string]$Preset = "Quality",
     [switch]$AddDefenderExclusion
 )
@@ -109,10 +109,10 @@ if ($AddDefenderExclusion) {
 
 Write-Host ""
 if ($needsRestart) {
-    Write-Host "GModTurbo v3.5 installed (hot-replaced) — RESTART Garry's Mod to activate."
+    Write-Host "GModTurbo v4.0 installed (hot-replaced) — RESTART Garry's Mod to activate."
 } else {
-    Write-Host "GModTurbo v3.5 installed successfully to: $TargetWin64"
+    Write-Host "GModTurbo v4.0 installed successfully to: $TargetWin64"
 }
-Write-Host "In-game hotkeys: F11 = Interactive Control Menu | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin Loading HUD"
-Write-Host "Optional Steam Launch Options for even faster boot: -novid -nojoy -nohltv -nosteamcontroller"
+Write-Host "In-game hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin Loading HUD"
+Write-Host "FastBoot v2 auto-injects -novid -nohltv -nopreload -nojoy -nosteamcontroller at runtime (zero Steam launch options needed!)"
 Write-Host "Telemetry log:   $TargetWin64\gmod_turbo.log"

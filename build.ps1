@@ -38,6 +38,7 @@ $Src5   = Join-Path $Root "src\mem_turbo.cpp"
 $Src6   = Join-Path $Root "src\render_turbo.cpp"
 $Src7   = Join-Path $Root "src\turbo_menu.cpp"
 $Src8   = Join-Path $Root "src\server_browser_turbo.cpp"
+$Src9   = Join-Path $Root "src\surface_turbo.cpp"
 $LzmaC  = Join-Path $Root "third_party\lzma\LzmaDec.c"
 $LzmaO  = Join-Path $Root "third_party\lzma\LzmaDec.o"
 $Def    = Join-Path $Root "src\d3d9.def"
@@ -53,7 +54,7 @@ Write-Host "[build] Compiling native x64 d3d9.dll..."
     -target x86_64-windows-gnu `
     -O3 -std=c++20 -DNDEBUG `
     -shared `
-    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $Src8 $LzmaO $Def `
+    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $Src8 $Src9 $LzmaO $Def `
     -lwinmm -lkernel32 -luser32 -ladvapi32 -lgdi32 -liphlpapi -lws2_32 `
     -o $OutDll
 
@@ -70,6 +71,7 @@ Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "READ
 Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
 New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
 Copy-Item (Join-Path $Root "assets\benchmark.svg")     (Join-Path $DistDir "assets\benchmark.svg") -Force
+Copy-Item (Join-Path $Root "assets\fastjoin.svg")      (Join-Path $DistDir "assets\fastjoin.svg") -Force
 Copy-Item (Join-Path $Root "assets\architecture.svg")  (Join-Path $DistDir "assets\architecture.svg") -Force
 
 Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue

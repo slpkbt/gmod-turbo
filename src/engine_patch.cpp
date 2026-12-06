@@ -2,6 +2,8 @@
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
+#include <string>
+#include <unordered_map>
 #include <thread>
 #include <algorithm>
 #include <mutex>
@@ -10,31 +12,80 @@
 #include <cstdio>
 
 // ---------------------------------------------------------------------------
-// FastBoot: Parallel NVMe OS Page-Cache Prewarmer (overlaps with Vulkan init!)
+// FastBoot v2: Runtime ICommandLine Injection + Zero-Contention E-Core Prewarmer
 // ---------------------------------------------------------------------------
 static std::atomic<bool> g_prewarmStarted{false};
 static std::atomic<bool> g_inGameClientActive{false};
+static std::atomic<bool> g_cmdLineInjected{false};
 
-static uint64_t PrewarmSingleFile(const std::wstring& fullPath) {
+using FnTier0CommandLine = void* (*)();
+using FnCmdFindParm      = int   (*)(void* self, const char* psz);
+using FnCmdAppendParm    = void  (*)(void* self, const char* psz, const char* pszValues);
+
+void FastBoot_InjectCommandLine() {
+    if (g_cmdLineInjected.exchange(true)) return;
+    HMODULE hTier0 = GetModuleHandleA("tier0.dll");
+    if (!hTier0) return;
+    auto fnCmdLine = reinterpret_cast<FnTier0CommandLine>(GetProcAddress(hTier0, "CommandLine"));
+    if (!fnCmdLine) return;
+    void* pCmd = fnCmdLine();
+    if (!pCmd) return;
+    void** vt = *reinterpret_cast<void***>(pCmd);
+    if (!vt || !vt[6] || !vt[11]) return;
+
+    // Verified on real GMod x64 tier0.dll: vt[6]=AppendParm, vt[11]=FindParm
+    auto fnFind   = reinterpret_cast<FnCmdFindParm>(vt[11]);
+    auto fnAppend = reinterpret_cast<FnCmdAppendParm>(vt[6]);
+
+    static const char* kFastFlags[] = {
+        "-novid",
+        "-nohltv",
+        "-nopreload",
+        "-nopreloadmodels",
+        "-nopreloadsounds",
+        "-nojoy",
+        "-nosteamcontroller",
+    };
+
+    int added = 0;
+    std::string addedList;
+    for (const char* flag : kFastFlags) {
+        if (fnFind(pCmd, flag) == 0) {
+            fnAppend(pCmd, flag, nullptr);
+            if (!addedList.empty()) addedList += ' ';
+            addedList += flag;
+            ++added;
+        }
+    }
+    if (added > 0) {
+        TurboLog("FastBoot v2: Injected %d startup flags into tier0 CommandLine(): %s", added, addedList.c_str());
+    }
+}
+
+static uint64_t PrewarmSingleFile(const std::wstring& fullPath, uint64_t maxBytes = 0) {
     HANDLE h = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
                            nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
     if (h == INVALID_HANDLE_VALUE) return 0;
 
-    constexpr DWORD kChunk = 1024 * 1024; // 1 MB sequential reads
+    constexpr DWORD kChunk = 512 * 1024; // 512 KB sequential reads
     std::vector<uint8_t> buf(kChunk);
     uint64_t total = 0;
     DWORD got = 0;
     while (ReadFile(h, buf.data(), kChunk, &got, nullptr) && got > 0) {
         total += got;
+        if (maxBytes > 0 && total >= maxBytes) break;
     }
     CloseHandle(h);
     return total;
 }
 
+static DWORD_PTR g_prewarmECoreMask = 0;
+
 void FastBoot_StartPrewarmAsync() {
     if (g_prewarmStarted.exchange(true)) return;
 
-    std::thread([]() {
+    DWORD_PTR eMask = g_prewarmECoreMask;
+    std::thread([eMask]() {
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
@@ -46,22 +97,86 @@ void FastBoot_StartPrewarmAsync() {
             size_t pos = rootDir.find_last_of(L"\\/");
             if (pos != std::wstring::npos) rootDir.resize(pos);
         }
+        // steamapps\common\GarrysMod -> steamapps
+        std::wstring steamAppsDir = rootDir;
+        for (int i = 0; i < 2; ++i) {
+            size_t pos = steamAppsDir.find_last_of(L"\\/");
+            if (pos != std::wstring::npos) steamAppsDir.resize(pos);
+        }
 
-        // Biggest cold-boot stalls between gmod.exe launch and main menu (~175 MB total)
-        std::vector<std::wstring> files = {
-            win64Dir + L"\\libcef.dll",
+        struct PrewarmJob { std::wstring path; uint64_t maxBytes; };
+        std::vector<PrewarmJob> jobs;
+        jobs.reserve(1024);
+
+        // Wave 1: Exact load order needed in 0.1s..0.7s (core game DLLs + all _dir.vpk indices)
+        const std::wstring wave1[] = {
             win64Dir + L"\\client.dll",
             win64Dir + L"\\server.dll",
-            win64Dir + L"\\menusystem.dll",
-            win64Dir + L"\\libGLESv2.dll",
             win64Dir + L"\\lua_shared.dll",
+            win64Dir + L"\\menusystem.dll",
+            win64Dir + L"\\resources.dll",
+            win64Dir + L"\\GameUI.dll",
+            win64Dir + L"\\ServerBrowser.dll",
+            win64Dir + L"\\soundemittersystem.dll",
             win64Dir + L"\\vguimatsurface.dll",
+            win64Dir + L"\\vgui2.dll",
+            win64Dir + L"\\datacache.dll",
             win64Dir + L"\\studiorender.dll",
             win64Dir + L"\\vphysics.dll",
+            win64Dir + L"\\scenefilecache.dll",
+            win64Dir + L"\\inputsystem.dll",
             rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
+            rootDir  + L"\\garrysmod\\fallbacks_dir.vpk",
             rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
             rootDir  + L"\\sourceengine\\hl2_textures_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_sound_misc_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_sound_vo_english_dir.vpk",
+            rootDir  + L"\\sourceengine\\content_cstrike_dir.vpk",
+            rootDir  + L"\\sourceengine\\content_hl2_dir.vpk",
+            rootDir  + L"\\platform\\platform_misc_dir.vpk",
+            // Wave 2: Full Chromium/CEF Main Menu stack (~155 MB)
+            win64Dir + L"\\html_chromium.dll",
+            win64Dir + L"\\chrome_elf.dll",
+            win64Dir + L"\\libcef.dll",
+            win64Dir + L"\\icudtl.dat",
+            win64Dir + L"\\libGLESv2.dll",
+            win64Dir + L"\\libEGL.dll",
+            win64Dir + L"\\d3dcompiler_47.dll",
+            win64Dir + L"\\d3dcompiler_43.dll",
+            win64Dir + L"\\v8_context_snapshot.bin",
+            win64Dir + L"\\snapshot_blob.bin",
         };
+        for (const auto& p : wave1) {
+            jobs.push_back(PrewarmJob{ p, 0 });
+        }
+
+        // Wave 3: First 64KB header+index of ALL subscribed Workshop GMAs (turns 686x single-thread disk stalls into QD6 parallel NVMe!)
+        uint32_t gmaCount = 0;
+        std::wstring wsDir = steamAppsDir + L"\\workshop\\content\\4000";
+        WIN32_FIND_DATAW fd{};
+        HANDLE hFind = FindFirstFileW((wsDir + L"\\*").c_str(), &fd);
+        if (hFind != INVALID_HANDLE_VALUE) {
+            do {
+                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+                if (fd.cFileName[0] == L'.') continue;
+                std::wstring sub = wsDir + L"\\" + fd.cFileName;
+                WIN32_FIND_DATAW fd2{};
+                HANDLE h2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
+                if (h2 != INVALID_HANDLE_VALUE) {
+                    do {
+                        if (fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                        const wchar_t* dot = wcsrchr(fd2.cFileName, L'.');
+                        if (dot && (_wcsicmp(dot, L".gma") == 0 || _wcsicmp(dot, L".bin") == 0)) {
+                            jobs.push_back(PrewarmJob{ sub + L"\\" + fd2.cFileName, 65536 });
+                            ++gmaCount;
+                            break;
+                        }
+                    } while (FindNextFileW(h2, &fd2));
+                    FindClose(h2);
+                }
+            } while (FindNextFileW(hFind, &fd));
+            FindClose(hFind);
+        }
 
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalBytes{0};
@@ -70,10 +185,15 @@ void FastBoot_StartPrewarmAsync() {
         workers.reserve(kWorkers);
         for (int w = 0; w < kWorkers; ++w) {
             workers.emplace_back([&]() {
+                // Keep prewarm strictly off P-cores & BELOW_NORMAL so Main Thread & Vulkan init have 0% contention!
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                if (eMask != 0) {
+                    SetThreadAffinityMask(GetCurrentThread(), eMask);
+                }
                 for (;;) {
                     size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= files.size()) break;
-                    totalBytes.fetch_add(PrewarmSingleFile(files[idx]), std::memory_order_relaxed);
+                    if (idx >= jobs.size()) break;
+                    totalBytes.fetch_add(PrewarmSingleFile(jobs[idx].path, jobs[idx].maxBytes), std::memory_order_relaxed);
                 }
             });
         }
@@ -84,8 +204,8 @@ void FastBoot_StartPrewarmAsync() {
         uint64_t mb = totalBytes.load() / (1024 * 1024);
         g_stats.prewarmed_mb.store(mb, std::memory_order_relaxed);
         g_stats.prewarm_ms.store(ms, std::memory_order_relaxed);
-        TurboLog("FastBoot: Pre-warmed %llu MB of startup DLLs/VPKs into OS page cache in %.0f ms (%d threads)",
-                 (unsigned long long)mb, ms, kWorkers);
+        TurboLog("FastBoot v2: Pre-warmed %llu MB (DLLs/CEF/VPKs + %u Workshop GMA headers) on E-cores in %.0f ms (%d threads)",
+                 (unsigned long long)mb, gmaCount, ms, kWorkers);
     }).detach();
 }
 
@@ -430,6 +550,11 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_occlusion",                   1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_software_aa_strength_vgui", 0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_powersavingsmode",          0, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_forcehardwaresync",         0, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_decals",               1, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "snd_defer_trace",               1, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "sv_parallel_packentities",      1, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "sv_parallel_sendsnapshot",      1, applied);
 
     // 1b. FastBoot & Deferred Post-Spawn Asset Streaming (verified in datacache.dll, filesystem_stdio.dll, engine.dll):
     //     cl_forcepreload=0 + snd_async_minsize=0 defer model & sound loading asynchronously AFTER spawn!
@@ -446,13 +571,19 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_native",           1,   applied);
     }
 
-    // 1c. v3.4/v3.5-EXP FastJoin Connect-to-Spawn Accelerators
+    // 1c. v3.4/v3.5/v3.6-EXP FastJoin Connect-to-Spawn & Local World Accelerators
     if (g_cfg.enable_fast_join) {
+        // CRITICAL v3.6-EXP breakthrough: mat_forcemanagedtextureintohardware=0 skips ONLY
+        // CTextureManager::ForceAllTexturesIntoHardware() (engine/preloadtexture, 3-5s stall!)
+        // while keeping 100% of CMaterial::Precache() (m_VertexFormat + shaders -> 0 crashes, 0 ERRORs!).
+        SetConVarInt  (icvar, fnFindVar, isCvar007, "mat_forcemanagedtextureintohardware", 0, applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "snd_async_minsize",       0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "mat_levelflush",          0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "r_unloadlightmaps",       0,    applied);
+        SetConVarInt  (icvar, fnFindVar, isCvar007, "r_hunkalloclightmaps",    0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "engine_no_focus_sleep",   0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "cl_allowupload",          0,    applied);
+        SetConVarInt  (icvar, fnFindVar, isCvar007, "net_maxfilesize",         64,   applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "cl_resend",               2.0f, applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "net_maxcleartime",        0.0f, applied);
         if (g_cfg.fastjoin_mode >= 1) {
@@ -474,7 +605,7 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
     // 2. Preset-specific visual tuning:
     if (g_cfg.preset == TurboPreset::Quality) {
-        // Restore stock visuals if user hot-switched from MaxFPS -> Quality via F8!
+        // Restore stock visuals if user hot-switched from MaxFPS/Extreme -> Quality via F11!
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     32, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       1,  applied);
@@ -483,6 +614,18 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            32, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1,  applied);
+        if (!g_cfg.disable_3dsky) {
+            SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",             1,  applied);
+        }
     } else if (g_cfg.preset == TurboPreset::Balanced) {
         // Trim only the heaviest DarkRP CPU killers (RTT player shadows & model decals), keep water & facials
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0,  applied);
@@ -493,6 +636,14 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            16, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1,  applied);
     } else if (g_cfg.preset == TurboPreset::MaxFPS) {
         // Competitive DarkRP maximum FPS
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0, applied);
@@ -506,6 +657,38 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   0, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ejectbrass",           0, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "muzzleflash_light",       0, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            4, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           2, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1, applied);
+    } else if (g_cfg.preset == TurboPreset::Extreme) {
+        // v3.6-EXP EXTREME FPS: kills dynamic lightmap uploads, specular/bump passes, 3D sky, detail props, LODs -> max CPU FPS!
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxmodeldecal",         0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_teeth",                 0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_eyes",                  0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ejectbrass",           0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "muzzleflash_light",       0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                   2,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               1,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_decals",                32, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mp_decals",               32, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",                 0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            0,  applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             0,  applied);
     }
 
     if (g_cfg.disable_3dsky) {
@@ -541,12 +724,144 @@ void EnginePatch_RequestApplyCVars() {
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v3.2] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ResCache=%s | BoneCache=%s | HiZ=%s",
+    TurboConsoleMsg("[GModTurbo v4.0] Hot-reloaded gmod_turbo.ini | Preset=%s | StateCache=%s | ResCache=%s | BoneCache=%s | HiZ=%s | SP=%s | VGUI=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_resource_cache ? "ON" : "OFF",
                     g_cfg.enable_bone_cache ? "ON" : "OFF",
-                    g_cfg.enable_hiz_occlusion ? "ON" : "OFF");
+                    g_cfg.enable_hiz_occlusion ? "ON" : "OFF",
+                    g_cfg.enable_staticprop_cull ? "ON" : "OFF",
+                    g_cfg.enable_surface_turbo ? "ON" : "OFF");
+}
+
+static std::atomic<bool> g_combatProfActive{false};
+
+void EnginePatch_StartCombatProfiler() {
+    if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
+        TurboConsoleMsg("[GModTurbo v4.0] Combat Profiler already running (wait for 10s capture to finish)...");
+        return;
+    }
+
+    DWORD mainTid   = g_mainThreadId;
+    DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
+
+    TurboConsoleMsg("[GModTurbo v4.0] Combat Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)... Look at heavy scene / players!",
+                    mainTid, renderTid);
+
+    std::thread([mainTid, renderTid]() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+
+        HANDLE hMain = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, mainTid);
+        HANDLE hRend = (renderTid != 0 && renderTid != mainTid)
+                       ? OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT, FALSE, renderTid)
+                       : nullptr;
+
+        std::vector<uintptr_t> mainRips;
+        std::vector<uintptr_t> rendRips;
+        mainRips.reserve(1050);
+        rendRips.reserve(1050);
+
+        uint64_t f0 = g_stats.frames.load(std::memory_order_relaxed);
+        uint64_t t0 = GetTickCount64();
+
+        for (int i = 0; i < 1000 && g_running.load(std::memory_order_relaxed); ++i) {
+            Sleep(10);
+            if (hMain && SuspendThread(hMain) != (DWORD)-1) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(hMain, &ctx)) {
+                    mainRips.push_back(static_cast<uintptr_t>(ctx.Rip));
+                }
+                ResumeThread(hMain);
+            }
+            if (hRend && SuspendThread(hRend) != (DWORD)-1) {
+                CONTEXT ctx{};
+                ctx.ContextFlags = CONTEXT_CONTROL;
+                if (GetThreadContext(hRend, &ctx)) {
+                    rendRips.push_back(static_cast<uintptr_t>(ctx.Rip));
+                }
+                ResumeThread(hRend);
+            }
+        }
+
+        uint64_t f1 = g_stats.frames.load(std::memory_order_relaxed);
+        uint64_t dtMs = GetTickCount64() - t0;
+        double sec = dtMs > 0 ? double(dtMs) / 1000.0 : 1.0;
+        double avgFps = double(f1 - f0) / sec;
+
+        if (hMain) CloseHandle(hMain);
+        if (hRend) CloseHandle(hRend);
+
+        struct ModRange { uintptr_t base; uintptr_t end; std::string name; };
+        std::vector<ModRange> mods;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+        if (snap != INVALID_HANDLE_VALUE) {
+            MODULEENTRY32 me{};
+            me.dwSize = sizeof(me);
+            if (Module32First(snap, &me)) {
+                do {
+                    uintptr_t b = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                    mods.push_back(ModRange{ b, b + me.modBaseSize, me.szModule });
+                } while (Module32Next(snap, &me));
+            }
+            CloseHandle(snap);
+        }
+
+        auto reportThread = [&](const char* title, const std::vector<uintptr_t>& rips, int topN) {
+            if (rips.empty()) return;
+            std::unordered_map<std::string, uint32_t> byMod;
+            std::unordered_map<std::string, uint32_t> byBucket;
+            char kbuf[128];
+
+            for (uintptr_t ip : rips) {
+                const ModRange* hit = nullptr;
+                for (const auto& m : mods) {
+                    if (ip >= m.base && ip < m.end) { hit = &m; break; }
+                }
+                if (hit) {
+                    byMod[hit->name]++;
+                    uint32_t rva = static_cast<uint32_t>((ip - hit->base) & ~uintptr_t(0x1F));
+                    snprintf(kbuf, sizeof(kbuf), "%s+0x%X", hit->name.c_str(), rva);
+                    byBucket[kbuf]++;
+                } else {
+                    byMod["<JIT/Unknown>"]++;
+                    byBucket["<JIT/Unknown>"]++;
+                }
+            }
+
+            std::vector<std::pair<std::string, uint32_t>> modVec(byMod.begin(), byMod.end());
+            std::sort(modVec.begin(), modVec.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+            std::string modLine;
+            for (size_t i = 0; i < modVec.size() && i < 6; ++i) {
+                char tmp[96];
+                snprintf(tmp, sizeof(tmp), "%s%s(%.1f%%)", i ? ", " : "",
+                         modVec[i].first.c_str(), 100.0 * double(modVec[i].second) / double(rips.size()));
+                modLine += tmp;
+            }
+            TurboConsoleMsg("[CombatProf %s MODS | %zu samples] %s", title, rips.size(), modLine.c_str());
+
+            std::vector<std::pair<std::string, uint32_t>> hotVec(byBucket.begin(), byBucket.end());
+            std::sort(hotVec.begin(), hotVec.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
+
+            std::string hotLine;
+            for (size_t i = 0; i < hotVec.size() && i < static_cast<size_t>(topN); ++i) {
+                char tmp[96];
+                snprintf(tmp, sizeof(tmp), "%s%s(%.1f%%)", i ? ", " : "",
+                         hotVec[i].first.c_str(), 100.0 * double(hotVec[i].second) / double(rips.size()));
+                hotLine += tmp;
+            }
+            TurboConsoleMsg("[CombatProf %s TOP-%d] %s", title, topN, hotLine.c_str());
+        };
+
+        TurboConsoleMsg("========== [GModTurbo v4.0 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+                        avgFps, sec, TurboPresetName(g_cfg.preset), g_stats.last_avg_draws.load(std::memory_order_relaxed));
+        reportThread("MAIN", mainRips, 8);
+        if (!rendRips.empty()) {
+            reportThread("RENDER", rendRips, 5);
+        }
+        g_combatProfActive.store(false, std::memory_order_release);
+    }).detach();
 }
 
 void EnginePatch_PrintLiveStatus() {
@@ -562,9 +877,9 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v3.2] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "[GModTurbo v4.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
-        "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | Shadows=%llu | Slab=%llu\n"
+        "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | VGUI=%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
         TurboPresetName(g_cfg.preset),
         g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
@@ -579,6 +894,10 @@ void EnginePatch_PrintLiveStatus() {
         (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.hiz_occluder_tris.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
+        (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
         (unsigned long long)g_stats.luajit_states_patched.load(std::memory_order_relaxed),
@@ -690,7 +1009,12 @@ static std::atomic<bool>     g_fastJoinSrvGcDeferred{false};
 static std::atomic<bool>     g_fastJoinSrvJitDeferred{false};
 static std::atomic<uint64_t> g_fastJoinSrvStartTick{0};
 static std::atomic<uint32_t> g_fastJoinSrvCycles{0};
+static std::atomic<bool>     g_fastBootMenuGcDeferred{false};
+static std::atomic<bool>     g_fastBootMenuJitDeferred{false};
+static std::atomic<uint64_t> g_fastBootMenuStartTick{0};
+static std::atomic<uint32_t> g_fastBootMenuCycles{0};
 static std::atomic<void*>    g_serverLuaIface{nullptr};
+static std::atomic<void*>    g_menuLuaIface{nullptr};
 static std::atomic<uint64_t> g_fastJoinGcStartTick{0};
 static std::atomic<uint32_t> g_fastJoinClientCycles{0};
 static std::atomic<uint64_t> g_fastJoinConnectTick{0};
@@ -932,7 +1256,7 @@ void FastJoin_OnFirstWorldFrame() {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v3.5] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums",
+            "[GModTurbo v4.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk);
     }
@@ -985,6 +1309,21 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                 g_fastJoinSrvCycles.store(0, std::memory_order_relaxed);
                 TurboLog("FastJoin [%s]: Local World SERVER Lua burst active on %p (GC=OFF, JIT=OFF->Interpreter).",
                          FastJoinModeName(g_cfg.fastjoin_mode), L);
+            } else if (g_cfg.enable_fast_boot &&
+                       pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
+                // FastBoot v2: Zero-JIT + Zero-GC burst during initial Menu Lua bootstrap!
+                uint64_t now = GetTickCount64();
+                if (g_lua_gc) {
+                    g_lua_gc(L, kLUA_GCSTOP, 0);
+                    g_fastBootMenuGcDeferred.store(true, std::memory_order_release);
+                }
+                if (g_luaJIT_setmode) {
+                    g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
+                    g_fastBootMenuJitDeferred.store(true, std::memory_order_release);
+                }
+                g_fastBootMenuStartTick.store(now, std::memory_order_relaxed);
+                g_fastBootMenuCycles.store(0, std::memory_order_relaxed);
+                TurboLog("FastBoot v2: Menu Lua boot burst active on %p (GC=OFF, JIT=OFF->Interpreter).", L);
             }
         }
     }
@@ -993,19 +1332,38 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
     return ret;
 }
 
-static std::atomic<void*> g_menuLuaIface{nullptr};
-
 // Verified CLuaInterface::Cycle (vtable[57]) — called once per frame strictly on Main Thread!
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
+    // FastBoot v2: Inject MenuBoot deferred hooks BEFORE the very first timer.Simple(0) fires inside Cycle!
+    if (pLuaIface && g_cfg.enable_fast_boot && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
+        void* menuL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (menuL) {
+            MenuBootTurbo_OnPreCycle(menuL);
+        }
+    }
+
     g_origLuaInterfaceCycle(pLuaIface);
 
     if (!pLuaIface || g_qpcFreq.QuadPart == 0) return;
 
-    // 0. Server Browser + FastJoin Loading Screen Optimizer (Menu state only — zero footprint in CLIENT!)
+    // 0. Server Browser + FastJoin Loading Screen Optimizer + Menu Boot Burst Restore (Menu state only!)
     if (pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
         void* menuL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
         if (menuL) {
             ServerBrowserTurbo_OnMenuCycle(menuL);
+            if (g_fastBootMenuGcDeferred.load(std::memory_order_relaxed) || g_fastBootMenuJitDeferred.load(std::memory_order_relaxed)) {
+                uint32_t mc = g_fastBootMenuCycles.fetch_add(1, std::memory_order_relaxed) + 1;
+                uint64_t el = GetTickCount64() - g_fastBootMenuStartTick.load(std::memory_order_relaxed);
+                if (mc >= 35 || el >= 2500ULL) {
+                    if (g_fastBootMenuJitDeferred.exchange(false, std::memory_order_acq_rel) && g_luaJIT_setmode) {
+                        g_luaJIT_setmode(menuL, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_ON);
+                    }
+                    if (g_fastBootMenuGcDeferred.exchange(false, std::memory_order_acq_rel) && g_lua_gc) {
+                        g_lua_gc(menuL, kLUA_GCRESTART, 0);
+                    }
+                    TurboLog("FastBoot v2: Restored Menu LuaJIT=ON + GC after %u frames (%.2fs).", mc, double(el) / 1000.0);
+                }
+            }
         }
     }
 
@@ -1104,10 +1462,13 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                     g_lastHotkeyTick = nowMs;
                     bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
                     bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
-                    if (ctrl) {
+                    bool alt   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
+                    if (alt) {
+                        EnginePatch_StartCombatProfiler();
+                    } else if (ctrl) {
                         bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                         g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                        TurboConsoleMsg("[GModTurbo v3.2] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                        TurboConsoleMsg("[GModTurbo v4.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                                         next ? "ON" : "OFF");
                     } else if (shift) {
                         EnginePatch_OnHotReloadMainThread();
@@ -1331,6 +1692,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         TryPatchShaderApiTransitionDedup();
         WorkshopTurbo_TryHook();
         RenderTurbo_TryHook();
+        SurfaceTurbo_TryHook();
         ServerBrowserTurbo_TryHook();
         if (tick % 4 == 0) {
             SweepThreadsAndSubprocesses();
@@ -1366,6 +1728,7 @@ void EnginePatch_Init() {
 
     g_mainThreadId = GetCurrentThreadId();
     DetectCpuTopology();
+    g_prewarmECoreMask = g_topo.eCoreMask;
 
     if (g_cfg.high_process_priority) {
         SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);
@@ -1390,6 +1753,7 @@ void EnginePatch_Init() {
     TryPatchShaderApiTransitionDedup();
     WorkshopTurbo_TryHook();
     RenderTurbo_TryHook();
+    SurfaceTurbo_TryHook();
     ServerBrowserTurbo_TryHook();
     ApplyEngineCVarsMainThread("Startup");
 
@@ -1421,7 +1785,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
         TurboConsoleMsg(
-            "[GModTurbo v3.5] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | FastJoin=%s | F11=Menu",
+            "[GModTurbo v4.0] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | FastJoin=%s | F11=Menu | Alt+F11=Profiler",
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
@@ -1470,10 +1834,14 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_stats.last_low1_fps.store(low1Fps, std::memory_order_relaxed);
         g_stats.last_avg_draws.store(drawsPerFrame, std::memory_order_relaxed);
 
-        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu | Shadows: %llu | Slab: %llu | Pool: %u",
+        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu | SP: %llu | Small: %llu | VGUI: %llu/%llu | Shadows: %llu | Slab: %llu | Pool: %u",
                  fps, low1Fps, avgMs, g_worstFrameMs, drawsPerFrame, stPct, cPct,
                  (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
                  (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
                  g_stats.threadpool_threads.load(std::memory_order_relaxed));
@@ -1492,6 +1860,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
 
 void EnginePatch_Shutdown() {
     g_running.store(false, std::memory_order_release);
+    SurfaceTurbo_Shutdown();
     ServerBrowserTurbo_Shutdown();
     WorkshopTurbo_Shutdown();
     if (g_watcherThread) {
@@ -1502,5 +1871,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v3.5 shutdown complete.");
+    TurboLog("GModTurbo v4.0 shutdown complete.");
 }
