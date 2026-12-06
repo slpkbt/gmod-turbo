@@ -371,7 +371,7 @@ void FileSystemTurbo_TryHook() {
     void** vt0 = *reinterpret_cast<void***>(pFs);
     void*  pBaseFs = reinterpret_cast<uint8_t*>(pFs) + 8;
     void** vt8 = *reinterpret_cast<void***>(pBaseFs);
-    if (!vt0 || !vt8 || !vt0[11] || !vt0[12] || !vt0[13] || !vt0[14] || !vt0[16] || !vt0[18] || !vt0[73] ||
+    if (!vt0 || !vt8 || !vt0[11] || !vt0[12] || !vt0[13] || !vt0[14] || !vt0[18] || !vt0[19] || !vt0[73] ||
         !vt8[10] || !vt8[13]) {
         return;
     }
@@ -385,20 +385,26 @@ void FileSystemTurbo_TryHook() {
         return true;
     };
 
+    // Verified on real GMod x64 filesystem_stdio.dll by full disassembly:
+    //   vt[11]=AddSearchPath(path,pathID,addType), vt[12]=RemoveSearchPath(path,pathID),
+    //   vt[13]=RemoveAllSearchPaths(), vt[14]=RemoveSearchPaths(pathID),
+    //   vt[18]=AddPackFile(fullpath,pathID), vt[19]=RemoveFile(relPath,pathID),
+    //   vt[73]=OpenEx(name,opts,flags,pathID,resolvedOut)
+    //   (vt[16] is 6-arg RelativePathToFullPath — MUST NOT be hooked as 3-arg RemoveFile!)
     bool ok = true;
     ok &= patchSlot(vt0, 11, reinterpret_cast<void*>(Hook_AddSearchPath),        reinterpret_cast<void**>(&g_origAddSearchPath));
     ok &= patchSlot(vt0, 12, reinterpret_cast<void*>(Hook_RemoveSearchPath),     reinterpret_cast<void**>(&g_origRemoveSearchPath));
     ok &= patchSlot(vt0, 13, reinterpret_cast<void*>(Hook_RemoveAllSearchPaths), reinterpret_cast<void**>(&g_origRemoveAllSearchPaths));
     ok &= patchSlot(vt0, 14, reinterpret_cast<void*>(Hook_RemoveSearchPaths),    reinterpret_cast<void**>(&g_origRemoveSearchPaths));
-    ok &= patchSlot(vt0, 16, reinterpret_cast<void*>(Hook_RemoveFile),           reinterpret_cast<void**>(&g_origRemoveFile));
     ok &= patchSlot(vt0, 18, reinterpret_cast<void*>(Hook_AddPackFile),          reinterpret_cast<void**>(&g_origAddPackFile));
+    ok &= patchSlot(vt0, 19, reinterpret_cast<void*>(Hook_RemoveFile),           reinterpret_cast<void**>(&g_origRemoveFile));
     ok &= patchSlot(vt0, 73, reinterpret_cast<void*>(Hook_OpenEx),               reinterpret_cast<void**>(&g_origOpenEx));
     ok &= patchSlot(vt8, 10, reinterpret_cast<void*>(Hook_FileExists),           reinterpret_cast<void**>(&g_origFileExists));
     ok &= patchSlot(vt8, 13, reinterpret_cast<void*>(Hook_GetFileTime),          reinterpret_cast<void**>(&g_origGetFileTime));
 
     g_fsHooked.store(true, std::memory_order_release);
     if (ok) {
-        TurboLog("FileSystemTurbo v4.1: Hooked VFileSystem022 (OpenEx vt[73] + FileExists/GetFileTime + 6 path-mutation invalidators, 16K lock-free neg-cache).");
+        TurboLog("FileSystemTurbo v4.1: Hooked VFileSystem022 (OpenEx vt[73] + FileExists/GetFileTime + 6 verified invalidators vt[11..14,18,19]).");
     }
 }
 
