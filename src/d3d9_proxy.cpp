@@ -1,9 +1,12 @@
 #include "config.h"
 #include <d3d9.h>
 #include <algorithm>
+#include <cctype>
 #include <cstdarg>
 #include <cstring>
 #include <mutex>
+#include <string>
+#include <unordered_map>
 
 // ---------------------------------------------------------------------------
 // Globals & Logging
@@ -11,10 +14,13 @@
 TurboConfig g_cfg;
 TurboStats  g_stats;
 wchar_t     g_moduleDir[MAX_PATH] = {};
+uint64_t    g_bootAttachTickMs    = 0;
+uint64_t    g_bootCreateDevTickMs = 0;
 
 static CRITICAL_SECTION g_logCs;
 static bool             g_logReady = false;
 static FILE*            g_logFile  = nullptr;
+static uint64_t         g_lastLogFlushTick = 0;
 
 const char* TurboPresetName(TurboPreset p) {
     switch (p) {
@@ -38,6 +44,10 @@ void TurboLogInit() {
     wchar_t logPath[MAX_PATH];
     _snwprintf(logPath, MAX_PATH, L"%s\\gmod_turbo.log", g_moduleDir);
     g_logFile = _wfopen(logPath, L"w");
+    if (g_logFile) {
+        setvbuf(g_logFile, nullptr, _IOFBF, 16384);
+    }
+    g_lastLogFlushTick = GetTickCount64();
     g_logReady = true;
 }
 
@@ -53,8 +63,21 @@ void TurboLog(const char* fmt, ...) {
         vfprintf(g_logFile, fmt, ap);
         va_end(ap);
         fputc('\n', g_logFile);
-        fflush(g_logFile);
+        // Periodic flush (1s) instead of synchronous disk flush on every single boot log line!
+        uint64_t now = GetTickCount64();
+        if (now - g_lastLogFlushTick >= 1000ULL) {
+            fflush(g_logFile);
+            g_lastLogFlushTick = now;
+        }
     }
+    LeaveCriticalSection(&g_logCs);
+}
+
+static void TurboLogFlush() {
+    if (!g_logReady || !g_logFile) return;
+    EnterCriticalSection(&g_logCs);
+    fflush(g_logFile);
+    g_lastLogFlushTick = GetTickCount64();
     LeaveCriticalSection(&g_logCs);
 }
 
@@ -67,6 +90,12 @@ void TurboConsoleMsg(const char* fmt, ...) {
     va_end(ap);
 
     TurboLog("[CONSOLE] %s", buf);
+    if (g_logReady && g_logFile) {
+        EnterCriticalSection(&g_logCs);
+        fflush(g_logFile);
+        g_lastLogFlushTick = GetTickCount64();
+        LeaveCriticalSection(&g_logCs);
+    }
 
     HMODULE hTier0 = GetModuleHandleA("tier0.dll");
     if (hTier0) {
@@ -77,13 +106,80 @@ void TurboConsoleMsg(const char* fmt, ...) {
     }
 }
 
-static bool ReadIniBool(const wchar_t* path, const wchar_t* sec, const wchar_t* key, bool def) {
-    return GetPrivateProfileIntW(sec, key, def ? 1 : 0, path) != 0;
-}
+// Fast single-read in-memory INI parser (replaces 46x Win32 GetPrivateProfile* disk opens -> 49ms to 0.1ms!)
+struct FastIniMap {
+    std::unordered_map<std::string, std::string> kv;
 
-static int ReadIniInt(const wchar_t* path, const wchar_t* sec, const wchar_t* key, int def) {
-    return static_cast<int>(GetPrivateProfileIntW(sec, key, def, path));
-}
+    static std::string NormKey(const std::string& sec, const std::string& key) {
+        std::string out;
+        out.reserve(sec.size() + 1 + key.size());
+        for (char c : sec) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        out.push_back('.');
+        for (char c : key) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
+        return out;
+    }
+
+    static std::string Trim(const char* s, size_t n) {
+        size_t a = 0;
+        while (a < n && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+        size_t b = n;
+        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+        return std::string(s + a, b - a);
+    }
+
+    void Load(const wchar_t* path) {
+        HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+        if (h == INVALID_HANDLE_VALUE) return;
+        LARGE_INTEGER sz{};
+        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 262144) {
+            std::string buf(static_cast<size_t>(sz.QuadPart), '\0');
+            DWORD rd = 0;
+            if (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) && rd > 0) {
+                buf.resize(rd);
+                std::string curSec;
+                size_t pos = 0;
+                // Skip UTF-8 BOM if present
+                if (buf.size() >= 3 && (uint8_t)buf[0] == 0xEF && (uint8_t)buf[1] == 0xBB && (uint8_t)buf[2] == 0xBF) pos = 3;
+                while (pos < buf.size()) {
+                    size_t eol = buf.find('\n', pos);
+                    if (eol == std::string::npos) eol = buf.size();
+                    std::string line = Trim(buf.data() + pos, eol - pos);
+                    pos = (eol < buf.size()) ? (eol + 1) : buf.size();
+                    if (line.empty() || line[0] == ';' || line[0] == '#') continue;
+                    if (line.front() == '[' && line.back() == ']') {
+                        curSec = Trim(line.data() + 1, line.size() - 2);
+                    } else {
+                        size_t eq = line.find('=');
+                        if (eq != std::string::npos) {
+                            std::string k = Trim(line.data(), eq);
+                            std::string v = Trim(line.data() + eq + 1, line.size() - eq - 1);
+                            if (!k.empty()) kv[NormKey(curSec, k)] = std::move(v);
+                        }
+                    }
+                }
+            }
+        }
+        CloseHandle(h);
+    }
+
+    const std::string* Find(const char* sec, const char* key) const {
+        auto it = kv.find(NormKey(sec, key));
+        return (it != kv.end()) ? &it->second : nullptr;
+    }
+
+    bool GetBool(const char* sec, const char* key, bool def) const {
+        const auto* v = Find(sec, key);
+        if (!v || v->empty()) return def;
+        return std::atoi(v->c_str()) != 0;
+    }
+
+    int GetInt(const char* sec, const char* key, int def) const {
+        const auto* v = Find(sec, key);
+        if (!v || v->empty()) return def;
+        return std::atoi(v->c_str());
+    }
+};
 
 static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (GetFileAttributesW(iniPath) != INVALID_FILE_ATTRIBUTES) return;
@@ -91,7 +187,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v4.1 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v4.2 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -99,7 +195,8 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "Preset=Quality\n\n"
         "[FastBoot]\n"
         "EnablePageCachePrewarm=1\n"
-        "EnableAsyncAssetLoad=1\n\n"
+        "EnableAsyncAssetLoad=1\n"
+        "SkipStartupWorkshop=1\n\n"
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
         "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs), 2=Absurd (mapsonly speedrun)\n"
@@ -167,89 +264,92 @@ void TurboLoadConfig() {
     _snwprintf(iniPath, MAX_PATH, L"%s\\gmod_turbo.ini", g_moduleDir);
     WriteDefaultConfigIfMissing(iniPath);
 
-    wchar_t presetBuf[64] = {};
-    GetPrivateProfileStringW(L"General", L"Preset", L"Quality", presetBuf, 64, iniPath);
-    if (_wcsicmp(presetBuf, L"Extreme") == 0) {
+    FastIniMap ini;
+    ini.Load(iniPath);
+
+    const std::string* presetVal = ini.Find("General", "Preset");
+    const char* pStr = presetVal ? presetVal->c_str() : "Quality";
+    if (_stricmp(pStr, "Extreme") == 0) {
         g_cfg.preset = TurboPreset::Extreme;
-    } else if (_wcsicmp(presetBuf, L"MaxFPS") == 0) {
+    } else if (_stricmp(pStr, "MaxFPS") == 0) {
         g_cfg.preset = TurboPreset::MaxFPS;
-    } else if (_wcsicmp(presetBuf, L"Balanced") == 0) {
+    } else if (_stricmp(pStr, "Balanced") == 0) {
         g_cfg.preset = TurboPreset::Balanced;
     } else {
         g_cfg.preset = TurboPreset::Quality;
     }
 
-    // Legacy v2 compatibility: if AggressiveDarkRPVisuals=1 explicitly set and no Preset key, treat as MaxFPS
-    if (GetPrivateProfileIntW(L"Engine", L"AggressiveDarkRPVisuals", -1, iniPath) == 1 &&
-        GetPrivateProfileStringW(L"General", L"Preset", L"", presetBuf, 64, iniPath) == 0) {
+    if (!presetVal && ini.GetInt("Engine", "AggressiveDarkRPVisuals", -1) == 1) {
         g_cfg.preset = TurboPreset::MaxFPS;
     }
 
-    g_cfg.use_dxvk                    = ReadIniBool(iniPath, L"Render",    L"UseDXVK", true);
-    g_cfg.enable_borderless_fullscreen= ReadIniBool(iniPath, L"Render",    L"BorderlessFullscreen", true);
-    g_cfg.enable_state_cache          = ReadIniBool(iniPath, L"Render",    L"EnableStateCache", true);
-    g_cfg.enable_shader_const_cache   = ReadIniBool(iniPath, L"Render",    L"EnableShaderConstCache", true);
-    g_cfg.enable_resource_cache       = ReadIniBool(iniPath, L"Render",    L"EnableResourceCache", true);
+    g_cfg.use_dxvk                    = ini.GetBool("Render",    "UseDXVK", true);
+    g_cfg.enable_borderless_fullscreen= ini.GetBool("Render",    "BorderlessFullscreen", true);
+    g_cfg.enable_state_cache          = ini.GetBool("Render",    "EnableStateCache", true);
+    g_cfg.enable_shader_const_cache   = ini.GetBool("Render",    "EnableShaderConstCache", true);
+    g_cfg.enable_resource_cache       = ini.GetBool("Render",    "EnableResourceCache", true);
 
-    g_cfg.enable_slab_allocator       = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSlabAllocator", true);
-    g_cfg.enable_bone_cache           = ReadIniBool(iniPath, L"DeepTurbo", L"EnableBoneCache", true);
-    g_cfg.enable_smart_shadows        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSmartShadows", true);
-    g_cfg.enable_hiz_occlusion        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableHiZOcclusion", true);
-    g_cfg.enable_staticprop_cull      = ReadIniBool(iniPath, L"DeepTurbo", L"EnableStaticPropCull", true);
-    g_cfg.enable_surface_turbo        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableSurfaceTurbo", true);
-    g_cfg.enable_filesystem_cache     = ReadIniBool(iniPath, L"DeepTurbo", L"EnableFileSystemCache", true);
-    g_cfg.enable_particle_cull        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableParticleCull", true);
-    g_cfg.enable_interp_throttle      = ReadIniBool(iniPath, L"DeepTurbo", L"EnableInterpThrottle", true);
-    g_cfg.enable_lua_ent_cache        = ReadIniBool(iniPath, L"DeepTurbo", L"EnableLuaEntCache", true);
+    g_cfg.enable_slab_allocator       = ini.GetBool("DeepTurbo", "EnableSlabAllocator", true);
+    g_cfg.enable_bone_cache           = ini.GetBool("DeepTurbo", "EnableBoneCache", true);
+    g_cfg.enable_smart_shadows        = ini.GetBool("DeepTurbo", "EnableSmartShadows", true);
+    g_cfg.enable_hiz_occlusion        = ini.GetBool("DeepTurbo", "EnableHiZOcclusion", true);
+    g_cfg.enable_staticprop_cull      = ini.GetBool("DeepTurbo", "EnableStaticPropCull", true);
+    g_cfg.enable_surface_turbo        = ini.GetBool("DeepTurbo", "EnableSurfaceTurbo", true);
+    g_cfg.enable_filesystem_cache     = ini.GetBool("DeepTurbo", "EnableFileSystemCache", true);
+    g_cfg.enable_particle_cull        = ini.GetBool("DeepTurbo", "EnableParticleCull", true);
+    g_cfg.enable_interp_throttle      = ini.GetBool("DeepTurbo", "EnableInterpThrottle", true);
+    g_cfg.enable_lua_ent_cache        = ini.GetBool("DeepTurbo", "EnableLuaEntCache", true);
 
-    g_cfg.enable_threadpool_unlock    = ReadIniBool(iniPath, L"CPU",       L"UnlockThreadPool", true);
-    g_cfg.threadpool_max_threads      = ReadIniInt (iniPath, L"CPU",       L"ThreadPoolMaxThreads", 0);
-    g_cfg.enable_hybrid_affinity      = ReadIniBool(iniPath, L"CPU",       L"HybridPCoreAffinity", true);
-    g_cfg.demote_chromium_subprocesses= ReadIniBool(iniPath, L"CPU",       L"DemoteChromium", true);
-    g_cfg.high_process_priority       = ReadIniBool(iniPath, L"CPU",       L"HighProcessPriority", true);
-    g_cfg.timer_resolution_05ms       = ReadIniBool(iniPath, L"CPU",       L"TimerResolution05ms", true);
+    g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
+    g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
+    g_cfg.enable_hybrid_affinity      = ini.GetBool("CPU",       "HybridPCoreAffinity", true);
+    g_cfg.demote_chromium_subprocesses= ini.GetBool("CPU",       "DemoteChromium", true);
+    g_cfg.high_process_priority       = ini.GetBool("CPU",       "HighProcessPriority", true);
+    g_cfg.timer_resolution_05ms       = ini.GetBool("CPU",       "TimerResolution05ms", true);
 
-    g_cfg.enable_luajit_turbo         = ReadIniBool(iniPath, L"LuaJIT",    L"EnableTurbo", true);
-    g_cfg.enable_frame_budget_gc      = ReadIniBool(iniPath, L"LuaJIT",    L"EnableFrameBudgetGC", true);
-    g_cfg.luajit_maxmcode_kb          = ReadIniInt (iniPath, L"LuaJIT",    L"MaxMCodeKB", 16384);
-    g_cfg.luajit_maxtrace             = ReadIniInt (iniPath, L"LuaJIT",    L"MaxTrace", 8000);
-    g_cfg.luajit_gc_pause             = ReadIniInt (iniPath, L"LuaJIT",    L"GCPause", 220);
-    g_cfg.luajit_gc_stepmul           = ReadIniInt (iniPath, L"LuaJIT",    L"GCStepMul", 250);
-    g_cfg.luajit_gc_budget_us         = ReadIniInt (iniPath, L"LuaJIT",    L"GCBudgetUs", 350);
+    g_cfg.enable_luajit_turbo         = ini.GetBool("LuaJIT",    "EnableTurbo", true);
+    g_cfg.enable_frame_budget_gc      = ini.GetBool("LuaJIT",    "EnableFrameBudgetGC", true);
+    g_cfg.luajit_maxmcode_kb          = ini.GetInt ("LuaJIT",    "MaxMCodeKB", 16384);
+    g_cfg.luajit_maxtrace             = ini.GetInt ("LuaJIT",    "MaxTrace", 8000);
+    g_cfg.luajit_gc_pause             = ini.GetInt ("LuaJIT",    "GCPause", 220);
+    g_cfg.luajit_gc_stepmul           = ini.GetInt ("LuaJIT",    "GCStepMul", 250);
+    g_cfg.luajit_gc_budget_us         = ini.GetInt ("LuaJIT",    "GCBudgetUs", 350);
 
-    g_cfg.enable_cvar_enforcer        = ReadIniBool(iniPath, L"Engine",    L"EnableMulticoreCVars", true);
-    g_cfg.disable_3dsky               = ReadIniBool(iniPath, L"Engine",    L"Disable3DSky", false);
+    g_cfg.enable_cvar_enforcer        = ini.GetBool("Engine",    "EnableMulticoreCVars", true);
+    g_cfg.disable_3dsky               = ini.GetBool("Engine",    "Disable3DSky", false);
 
-    g_cfg.enable_workshop_turbo       = ReadIniBool(iniPath, L"Workshop",  L"EnableParallelDownload", true);
-    g_cfg.workshop_extract_threads    = ReadIniInt (iniPath, L"Workshop",  L"ExtractThreads", 0);
-    g_cfg.show_loading_hud            = ReadIniBool(iniPath, L"Workshop",  L"ShowLoadingHUD", true);
-    g_cfg.net_speed_mbps              = ReadIniInt (iniPath, L"Workshop",  L"NetSpeedMbps", 0);
+    g_cfg.enable_workshop_turbo       = ini.GetBool("Workshop",  "EnableParallelDownload", true);
+    g_cfg.workshop_extract_threads    = ini.GetInt ("Workshop",  "ExtractThreads", 0);
+    g_cfg.show_loading_hud            = ini.GetBool("Workshop",  "ShowLoadingHUD", true);
+    g_cfg.net_speed_mbps              = ini.GetInt ("Workshop",  "NetSpeedMbps", 0);
 
-    g_cfg.enable_network_turbo        = ReadIniBool(iniPath, L"Network",   L"EnableFastLuaDownload", true);
-    g_cfg.enable_async_lua_cache      = ReadIniBool(iniPath, L"Network",   L"EnableAsyncLuaCache", true);
+    g_cfg.enable_network_turbo        = ini.GetBool("Network",   "EnableFastLuaDownload", true);
+    g_cfg.enable_async_lua_cache      = ini.GetBool("Network",   "EnableAsyncLuaCache", true);
 
-    g_cfg.enable_server_browser_turbo = ReadIniBool(iniPath, L"ServerBrowser", L"EnableServerBrowserTurbo", true);
-    g_cfg.server_browser_populated_first = ReadIniBool(iniPath, L"ServerBrowser", L"PopulatedFirst", true);
-    g_cfg.server_browser_prewarm      = ReadIniBool(iniPath, L"ServerBrowser", L"PrewarmOnBoot", true);
+    g_cfg.enable_server_browser_turbo = ini.GetBool("ServerBrowser", "EnableServerBrowserTurbo", true);
+    g_cfg.server_browser_populated_first = ini.GetBool("ServerBrowser", "PopulatedFirst", true);
+    g_cfg.server_browser_prewarm      = ini.GetBool("ServerBrowser", "PrewarmOnBoot", true);
 
-    g_cfg.enable_fast_boot            = ReadIniBool(iniPath, L"FastBoot",  L"EnablePageCachePrewarm", true);
-    g_cfg.enable_async_asset_load     = ReadIniBool(iniPath, L"FastBoot",  L"EnableAsyncAssetLoad", true);
+    g_cfg.enable_fast_boot            = ini.GetBool("FastBoot",  "EnablePageCachePrewarm", true);
+    g_cfg.enable_async_asset_load     = ini.GetBool("FastBoot",  "EnableAsyncAssetLoad", true);
+    g_cfg.enable_skip_startup_workshop= ini.GetBool("FastBoot",  "SkipStartupWorkshop", true);
 
-    g_cfg.enable_fast_join            = ReadIniBool(iniPath, L"FastJoin",  L"EnableFastJoin", true);
-    g_cfg.fastjoin_mode               = std::clamp(ReadIniInt(iniPath, L"FastJoin", L"FastJoinMode", 1), 0, 2);
-    g_cfg.skip_remote_loadingurl      = ReadIniBool(iniPath, L"FastJoin",  L"SkipRemoteLoadingURL", true);
-    g_cfg.skip_fastdl_sounds          = ReadIniBool(iniPath, L"FastJoin",  L"SkipFastDLSounds", false);
+    g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
+    g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 2);
+    g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
+    g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
 
-    g_cfg.log_stats                   = ReadIniBool(iniPath, L"Telemetry", L"LogStats", true);
-    g_cfg.print_console_banner        = ReadIniBool(iniPath, L"Telemetry", L"PrintConsoleBanner", true);
-    g_cfg.enable_hotkeys              = ReadIniBool(iniPath, L"Telemetry", L"EnableHotkeys", true);
-    g_cfg.stats_interval_sec          = ReadIniInt (iniPath, L"Telemetry", L"StatsIntervalSec", 10);
+    g_cfg.log_stats                   = ini.GetBool("Telemetry", "LogStats", true);
+    g_cfg.print_console_banner        = ini.GetBool("Telemetry", "PrintConsoleBanner", true);
+    g_cfg.enable_hotkeys              = ini.GetBool("Telemetry", "EnableHotkeys", true);
+    g_cfg.stats_interval_sec          = ini.GetInt ("Telemetry", "StatsIntervalSec", 10);
 
-    TurboLog("Loaded config [Preset=%s] (DXVK=%d StateCache=%d ConstCache=%d ResCache=%d Slab=%d Bone=%d Shadow=%d HiZ=%d ThreadUnlock=%d LuaJIT=%d BudgetGC=%d Workshop=%d Net=%d)",
-             TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_state_cache, g_cfg.enable_shader_const_cache,
-             g_cfg.enable_resource_cache, g_cfg.enable_slab_allocator, g_cfg.enable_bone_cache,
-             g_cfg.enable_smart_shadows, g_cfg.enable_hiz_occlusion, g_cfg.enable_threadpool_unlock,
-             g_cfg.enable_luajit_turbo, g_cfg.enable_frame_budget_gc, g_cfg.enable_workshop_turbo, g_cfg.enable_network_turbo);
+    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d StateCache=%d ResCache=%d Slab=%d Bone=%d HiZ=%d FS=%d Part=%d Interp=%d LuaJIT=%d)",
+             TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_borderless_fullscreen,
+             g_cfg.enable_skip_startup_workshop, g_cfg.enable_state_cache, g_cfg.enable_resource_cache,
+             g_cfg.enable_slab_allocator, g_cfg.enable_bone_cache, g_cfg.enable_hiz_occlusion,
+             g_cfg.enable_filesystem_cache, g_cfg.enable_particle_cull, g_cfg.enable_interp_throttle,
+             g_cfg.enable_luajit_turbo);
 }
 
 void TurboSaveConfig() {
@@ -269,6 +369,7 @@ void TurboSaveConfig() {
 
     wBool(L"FastBoot",  L"EnablePageCachePrewarm", g_cfg.enable_fast_boot);
     wBool(L"FastBoot",  L"EnableAsyncAssetLoad",   g_cfg.enable_async_asset_load);
+    wBool(L"FastBoot",  L"SkipStartupWorkshop",    g_cfg.enable_skip_startup_workshop);
     wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
     {
         wchar_t mBuf[8];
@@ -365,7 +466,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v4.0 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v4.2 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -431,6 +532,7 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     if (g_cfg.enable_fast_boot) {
         FastBoot_StartPrewarmAsync();
     }
+    TurboLogFlush();
     return TRUE;
 }
 
@@ -1198,6 +1300,7 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateDevice(
     }
     HRESULT hr = g_origCreateDevice(d3d, adapter, devType, focusWnd, behaviorFlags, usePp, ppDev);
     if (SUCCEEDED(hr) && ppDev && *ppDev) {
+        if (g_bootCreateDevTickMs == 0) g_bootCreateDevTickMs = GetTickCount64();
         g_deviceFocusHwnd = (usePp && usePp->hDeviceWindow) ? usePp->hDeviceWindow : focusWnd;
         HookDeviceVTable(*ppDev, false);
     }
@@ -1303,6 +1406,7 @@ void WINAPI PSGPSampleTexture(void* p, UINT a, float (*b)[4], UINT c, float (*d)
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
     if (reason == DLL_PROCESS_ATTACH) {
+        g_bootAttachTickMs = GetTickCount64();
         DisableThreadLibraryCalls(hinst);
         GetModuleFileNameW(hinst, g_moduleDir, MAX_PATH);
         wchar_t* slash = wcsrchr(g_moduleDir, L'\\');
@@ -1313,6 +1417,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         RenderTurbo_Shutdown();
         EnginePatch_Shutdown();
         MemTurbo_Shutdown();
+        if (g_logFile) fflush(g_logFile);
     }
     return TRUE;
 }

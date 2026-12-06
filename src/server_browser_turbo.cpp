@@ -983,57 +983,50 @@ hook.Add("Think", "GModTurbo_ServerBrowserDrain", function()
 end)
 )LUA";
 
-// FastBoot v2 MenuBoot Turbo: runs BEFORE timer.Simple(0) in mainmenu.lua on the very first Menu Cycle!
-// Eliminates the 1.2-2.0s synchronous startup freeze caused by:
-//   1. resources.dll decoding 2-4MB background PNG synchronously on frame 1
-//   2. UpdateSubscribedAddons() serializing 600+ Workshop addons to JSON while Chromium bootstraps AngularJS
-//   3. getmaps.lua RefreshMaps() scanning maps/*.bsp across 600+ GMAs + 9 VPKs 0.1s after boot!
+// FastBoot v3 MenuBoot Turbo v2: runs BEFORE timer.Simple(0) in mainmenu.lua on the very first Menu Cycle!
+// Eliminates ALL 6 synchronous startup freezes on Frame 1 so Chromium menu buttons appear instantaneously:
+//   1. ChangeBackground() (2-4MB PNG decode in resources.dll) -> deferred +0.35s
+//   2. UpdateLanguages() (file.Find localization PNGs + JSON) -> deferred +0.50s
+//   3. UpdateGames() / UpdateServerSettings() / LoadLastMap() (Steam game scan + BSP exists) -> deferred +0.80s
+//   4. UpdateSubscribedAddons() (JSON dump of all Workshop addons to AngularJS) -> deferred +1.40s
+//   5. getmaps.lua RefreshMaps() (maps/*.bsp scan across VPKs/GMAs) -> deferred +2.20s
 static const char* kMenuBootTurboLua = R"LUA(
 if _G._gtMenuBootPatched then return end
 _G._gtMenuBootPatched = true
 local bootT0 = SysTime()
 
--- 1. Defer initial background PNG decode by 0.45s so Chromium menu buttons appear immediately!
-if type(ChangeBackground) == "function" then
-    local origChangeBg = ChangeBackground
-    local bgDeferred = false
-    function ChangeBackground(currentgm)
-        if not bgDeferred and (SysTime() - bootT0) < 0.4 then
-            bgDeferred = true
-            local gmArg = currentgm
-            timer.Simple(0.45, function()
-                origChangeBg(gmArg)
+local function deferOnce(globalName, windowSec, delaySec)
+    local orig = _G[globalName]
+    if type(orig) ~= "function" then return end
+    local done = false
+    _G[globalName] = function(...)
+        if not done and (SysTime() - bootT0) < windowSec then
+            done = true
+            local args = { ... }
+            local argc = select("#", ...)
+            timer.Simple(delaySec, function()
+                orig(unpack(args, 1, argc))
             end)
             return
         end
-        return origChangeBg(currentgm)
+        return orig(...)
     end
 end
 
--- 2. Defer initial 600+ addon JSON dump to Chromium by 1.1s so menu.html AngularJS renders stutter-free!
-if type(UpdateSubscribedAddons) == "function" then
-    local origUpdAddons = UpdateSubscribedAddons
-    local addonsDeferred = false
-    function UpdateSubscribedAddons()
-        if not addonsDeferred and (SysTime() - bootT0) < 1.0 then
-            addonsDeferred = true
-            timer.Create("gt_defer_addons", 1.1, 1, function()
-                origUpdAddons()
-            end)
-            return
-        end
-        return origUpdAddons()
-    end
-end
+deferOnce("ChangeBackground",       0.4, 0.35)
+deferOnce("UpdateLanguages",        0.6, 0.50)
+deferOnce("UpdateGames",            0.8, 0.80)
+deferOnce("UpdateServerSettings",   0.8, 0.85)
+deferOnce("LoadLastMap",            0.9, 0.95)
+deferOnce("UpdateSubscribedAddons", 1.2, 1.40)
 
--- 3. Defer initial getmaps.lua RefreshMaps() (0.1s -> 1.8s) so 686-GMA BSP scan doesn't stall Main Menu boot!
 if timer and type(timer.Create) == "function" then
     local origTimerCreate = timer.Create
     local mapsDeferred = false
     function timer.Create(id, delay, reps, fn)
-        if not mapsDeferred and id == "menu_refreshmaps" and delay and delay <= 0.2 and (SysTime() - bootT0) < 1.5 then
+        if not mapsDeferred and id == "menu_refreshmaps" and delay and delay <= 0.2 and (SysTime() - bootT0) < 1.8 then
             mapsDeferred = true
-            return origTimerCreate(id, 1.8, reps, fn)
+            return origTimerCreate(id, 2.2, reps, fn)
         end
         return origTimerCreate(id, delay, reps, fn)
     end
@@ -1065,7 +1058,7 @@ void MenuBootTurbo_OnPreCycle(void* pMenuLuaState) {
     g_menuBootPatched.store(true, std::memory_order_release);
     if (l_loadstring(pMenuLuaState, kMenuBootTurboLua) == 0) {
         if (l_pcall(pMenuLuaState, 0, 0, 0) == 0) {
-            TurboLog("FastBoot v2: MenuBoot Turbo active (deferred BG PNG 0.45s, Addons JSON 1.1s, Maps GMA scan 1.8s).");
+            TurboLog("FastBoot v3: MenuBoot Turbo v2 active (deferred BG 0.35s, Lang 0.5s, Games/Settings/LastMap 0.8s, Addons 1.4s, Maps 2.2s).");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
             TurboLog("FastBoot v2: MenuBoot Turbo Lua error: %s", err ? err : "unknown");

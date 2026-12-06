@@ -76,6 +76,7 @@ struct TurboConfig {
     // FastBoot (EXE -> Main Menu acceleration)
     bool enable_fast_boot = true;
     bool enable_async_asset_load = true;
+    bool enable_skip_startup_workshop = true; // v4.2 FastBoot v3: skip mounting local subscribed Workshop GMAs at boot (server Workshop 100% intact!)
 
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
@@ -128,6 +129,8 @@ struct TurboStats {
     std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
+    std::atomic<uint32_t> fastboot_addons_skipped{0};
+    std::atomic<double>   fastboot_total_sec{0.0};
     std::atomic<double>   last_avg_fps{0.0};
     std::atomic<double>   last_low1_fps{0.0};
     std::atomic<double>   last_avg_draws{0.0};
@@ -162,6 +165,8 @@ extern TurboConfig      g_cfg;
 extern TurboStats       g_stats;
 extern WorkshopHudState g_hud;
 extern wchar_t          g_moduleDir[MAX_PATH];
+extern uint64_t         g_bootAttachTickMs;
+extern uint64_t         g_bootCreateDevTickMs;
 
 const char* TurboPresetName(TurboPreset p);
 const char* FastJoinModeName(int mode);

@@ -21,9 +21,9 @@
 namespace {
 
 static constexpr int kMenuW = 468;
-static constexpr int kMenuH = 696;
+static constexpr int kMenuH = 718;
 static constexpr int kRowH  = 23;
-static constexpr int kNumItems = 24;
+static constexpr int kNumItems = 25;
 static constexpr int kLiveCount = 19;
 
 struct MenuVertex {
@@ -248,12 +248,13 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"FastJoin Mode (Speedrun)",       false },
     { L"FastJoin: Skip Remote LoadingURL",false },
     { L"Loading Telemetry HUD",          false },
-    // 19..23: Boot-only patches (saved to INI, applied on restart)
+    // 19..24: Boot-only patches (saved to INI, applied on restart)
     { L"DXVK 3.2 Vulkan Backend",        true  },
     { L"Borderless Fullscreen (No Flicker)", true },
     { L"Tier0 256MB Slab Allocator",     true  },
     { L"ThreadPool 3 -> 8 Unlock",       true  },
     { L"FastBoot NVMe Page Prewarm",     true  },
+    { L"FastBoot: Skip Startup Addons",  true  },
 };
 
 static std::atomic<bool> g_menuOpen{false};
@@ -312,6 +313,7 @@ struct TurboMenuRenderer {
             case 21: return g_cfg.enable_slab_allocator;
             case 22: return g_cfg.enable_threadpool_unlock;
             case 23: return g_cfg.enable_fast_boot;
+            case 24: return g_cfg.enable_skip_startup_workshop;
             default: return true;
         }
     }
@@ -354,6 +356,7 @@ struct TurboMenuRenderer {
             case 21: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
             case 22: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
             case 23: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
+            case 24: g_cfg.enable_skip_startup_workshop= !g_cfg.enable_skip_startup_workshop; restartPending = true; break;
             default: return;
         }
         TurboSaveConfig();
@@ -440,7 +443,7 @@ struct TurboMenuRenderer {
         // Header (y = 8..40)
         canvas.FillCircle(20.0f, 23.0f, 4.0f, 74, 222, 128, 255);
         canvas.DrawTextMask(canvas.fTitle, L"GMODTURBO", 32, 14, 105, 18, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fItem,  L"v4.1 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fItem,  L"v4.2 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         wchar_t fpsBuf[64];
         double fps  = g_stats.last_avg_fps.load(std::memory_order_relaxed);
@@ -521,6 +524,9 @@ struct TurboMenuRenderer {
             } else if (i == 21) {
                 uint64_t a = g_stats.slab_alloc_hits.load(std::memory_order_relaxed);
                 if (a > 0) { wchar_t n[16]; FormatShortCount(n, 16, a); _snwprintf(meta, 40, L"%ls allocs", n); }
+            } else if (i == 24) {
+                uint32_t sk = g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed);
+                if (sk > 0) _snwprintf(meta, 40, L"%u skipped", sk);
             }
 
             if (meta[0]) {
@@ -561,8 +567,8 @@ struct TurboMenuRenderer {
             }
         }
 
-        // Footer telemetry + status bar (y = 640..692)
-        canvas.FillRect(12, 640, kMenuW - 24, 1, 148, 163, 184, 42);
+        // Footer telemetry + status bar (y = 661..714)
+        canvas.FillRect(12, 661, kMenuW - 24, 1, 148, 163, 184, 42);
 
         wchar_t bCnt[16], spCnt[16], fsCnt[16], vgCnt[16], tele[128];
         FormatShortCount(bCnt, 16, g_stats.bones_cached_hits.load(std::memory_order_relaxed));
@@ -575,22 +581,22 @@ struct TurboMenuRenderer {
                    g_stats.last_avg_draws.load(std::memory_order_relaxed),
                    bCnt, spCnt, fsCnt, vgCnt,
                    g_stats.threadpool_threads.load(std::memory_order_relaxed));
-        canvas.DrawTextMask(canvas.fSmall, tele, 16, 646, kMenuW - 32, 16, DT_LEFT | DT_VCENTER, 148, 163, 184);
+        canvas.DrawTextMask(canvas.fSmall, tele, 16, 667, kMenuW - 32, 16, DT_LEFT | DT_VCENTER, 148, 163, 184);
 
         if (restartPending) {
-            canvas.FillRect(14, 666, kMenuW - 28, 22, 55, 36, 12, 235);
-            canvas.StrokeRect(14, 666, kMenuW - 28, 22, 245, 158, 11, 160);
+            canvas.FillRect(14, 687, kMenuW - 28, 22, 55, 36, 12, 235);
+            canvas.StrokeRect(14, 687, kMenuW - 28, 22, 245, 158, 11, 160);
             canvas.DrawTextMask(canvas.fBadge, L"BOOT PATCH CHANGED — RESTART GARRY'S MOD TO APPLY",
-                                14, 666, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 253, 224, 71);
+                                14, 687, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 253, 224, 71);
         } else if (lastSavedMs > 0 && nowMs - lastSavedMs < 2200) {
-            canvas.FillRect(14, 666, kMenuW - 28, 22, 14, 46, 36, 235);
-            canvas.StrokeRect(14, 666, kMenuW - 28, 22, 52, 211, 153, 150);
+            canvas.FillRect(14, 687, kMenuW - 28, 22, 14, 46, 36, 235);
+            canvas.StrokeRect(14, 687, kMenuW - 28, 22, 52, 211, 153, 150);
             canvas.DrawTextMask(canvas.fBadge, L"SAVED TO gmod_turbo.ini  (LIVE APPLIED)",
-                                14, 666, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 110, 231, 183);
+                                14, 687, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 110, 231, 183);
         } else {
             canvas.DrawTextMask(canvas.fSmall,
                                 L"ENTER/CLICK Toggle  |  Alt+F11: 10s C++ & Lua Profiler  |  F11/ESC",
-                                16, 668, kMenuW - 32, 18, DT_CENTER | DT_VCENTER, 100, 116, 139);
+                                16, 689, kMenuW - 32, 18, DT_CENTER | DT_VCENTER, 100, 116, 139);
         }
 
         canvas.RoundCorners(6);
@@ -642,7 +648,7 @@ struct TurboMenuRenderer {
 
         D3DSURFACE_DESC bb{};
         bool okDesc = SUCCEEDED(backBuf->GetDesc(&bb));
-        if (!okDesc || bb.Width < 500 || bb.Height < 704) {
+        if (!okDesc || bb.Width < 500 || bb.Height < 720) {
             backBuf->Release();
             return;
         }

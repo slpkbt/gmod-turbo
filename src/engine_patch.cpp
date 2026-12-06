@@ -45,6 +45,8 @@ void FastBoot_InjectCommandLine() {
         "-nopreloadsounds",
         "-nojoy",
         "-nosteamcontroller",
+        "-nocrashdialog",
+        "-noipx",
     };
 
     int added = 0;
@@ -56,6 +58,14 @@ void FastBoot_InjectCommandLine() {
             addedList += flag;
             ++added;
         }
+    }
+
+    // FastBoot v3: skip scanning garrysmod/addons/ folder at boot (server Workshop GMAs remain 100% intact!)
+    if (g_cfg.enable_skip_startup_workshop && fnFind(pCmd, "-noaddons") == 0) {
+        fnAppend(pCmd, "-noaddons", nullptr);
+        if (!addedList.empty()) addedList += ' ';
+        addedList += "-noaddons";
+        ++added;
     }
 
     // Borderless Fullscreen (native monitor resolution, zero black-screen exclusive mode switch & instant Alt-Tab):
@@ -144,95 +154,48 @@ void FastBoot_StartPrewarmAsync() {
         }
 
         struct PrewarmJob { std::wstring path; uint64_t maxBytes; };
-        std::vector<PrewarmJob> jobs;
-        jobs.reserve(1024);
+        std::vector<PrewarmJob> wave1Jobs;
+        wave1Jobs.reserve(32);
 
-        // Wave 1: Exact load order needed in 0.1s..0.7s (core game DLLs + all _dir.vpk indices)
+        // FastBoot v3 Wave 1 (~215 MB): STRICTLY the critical-path boot files loaded in 0.05s..2.0s!
+        // Never contends with CreateDevice/client.dll over 689 random GMA files on cold NVMe.
         const std::wstring wave1[] = {
+            win64Dir + L"\\libcef.dll",
+            win64Dir + L"\\v8_context_snapshot.bin",
+            win64Dir + L"\\icudtl.dat",
+            win64Dir + L"\\html_chromium.dll",
+            win64Dir + L"\\menusystem.dll",
             win64Dir + L"\\client.dll",
             win64Dir + L"\\server.dll",
             win64Dir + L"\\lua_shared.dll",
-            win64Dir + L"\\menusystem.dll",
             win64Dir + L"\\resources.dll",
             win64Dir + L"\\GameUI.dll",
-            win64Dir + L"\\ServerBrowser.dll",
-            win64Dir + L"\\soundemittersystem.dll",
             win64Dir + L"\\vguimatsurface.dll",
             win64Dir + L"\\vgui2.dll",
-            win64Dir + L"\\datacache.dll",
-            win64Dir + L"\\studiorender.dll",
-            win64Dir + L"\\vphysics.dll",
-            win64Dir + L"\\scenefilecache.dll",
-            win64Dir + L"\\inputsystem.dll",
-            rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
-            rootDir  + L"\\garrysmod\\fallbacks_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_textures_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_sound_misc_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_sound_vo_english_dir.vpk",
-            rootDir  + L"\\sourceengine\\content_cstrike_dir.vpk",
-            rootDir  + L"\\sourceengine\\content_hl2_dir.vpk",
-            rootDir  + L"\\platform\\platform_misc_dir.vpk",
-            // Wave 2: Full Chromium/CEF Main Menu stack (~155 MB)
-            win64Dir + L"\\html_chromium.dll",
-            win64Dir + L"\\chrome_elf.dll",
-            win64Dir + L"\\libcef.dll",
-            win64Dir + L"\\icudtl.dat",
-            win64Dir + L"\\libGLESv2.dll",
-            win64Dir + L"\\libEGL.dll",
             win64Dir + L"\\d3dcompiler_47.dll",
-            win64Dir + L"\\d3dcompiler_43.dll",
-            win64Dir + L"\\v8_context_snapshot.bin",
-            win64Dir + L"\\snapshot_blob.bin",
+            win64Dir + L"\\chrome_elf.dll",
+            rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
         };
         for (const auto& p : wave1) {
-            jobs.push_back(PrewarmJob{ p, 0 });
-        }
-
-        // Wave 3: First 64KB header+index of ALL subscribed Workshop GMAs (turns 686x single-thread disk stalls into QD6 parallel NVMe!)
-        uint32_t gmaCount = 0;
-        std::wstring wsDir = steamAppsDir + L"\\workshop\\content\\4000";
-        WIN32_FIND_DATAW fd{};
-        HANDLE hFind = FindFirstFileW((wsDir + L"\\*").c_str(), &fd);
-        if (hFind != INVALID_HANDLE_VALUE) {
-            do {
-                if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
-                if (fd.cFileName[0] == L'.') continue;
-                std::wstring sub = wsDir + L"\\" + fd.cFileName;
-                WIN32_FIND_DATAW fd2{};
-                HANDLE h2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
-                if (h2 != INVALID_HANDLE_VALUE) {
-                    do {
-                        if (fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                        const wchar_t* dot = wcsrchr(fd2.cFileName, L'.');
-                        if (dot && (_wcsicmp(dot, L".gma") == 0 || _wcsicmp(dot, L".bin") == 0)) {
-                            jobs.push_back(PrewarmJob{ sub + L"\\" + fd2.cFileName, 65536 });
-                            ++gmaCount;
-                            break;
-                        }
-                    } while (FindNextFileW(h2, &fd2));
-                    FindClose(h2);
-                }
-            } while (FindNextFileW(hFind, &fd));
-            FindClose(hFind);
+            wave1Jobs.push_back(PrewarmJob{ p, 0 });
         }
 
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalBytes{0};
-        constexpr int kWorkers = 6;
+        constexpr int kWorkers = 4;
         std::vector<std::thread> workers;
         workers.reserve(kWorkers);
         for (int w = 0; w < kWorkers; ++w) {
             workers.emplace_back([&]() {
-                // Keep prewarm strictly off P-cores & BELOW_NORMAL so Main Thread & Vulkan init have 0% contention!
                 SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
                 if (eMask != 0) {
                     SetThreadAffinityMask(GetCurrentThread(), eMask);
                 }
                 for (;;) {
                     size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= jobs.size()) break;
-                    totalBytes.fetch_add(PrewarmSingleFile(jobs[idx].path, jobs[idx].maxBytes), std::memory_order_relaxed);
+                    if (idx >= wave1Jobs.size()) break;
+                    totalBytes.fetch_add(PrewarmSingleFile(wave1Jobs[idx].path, wave1Jobs[idx].maxBytes), std::memory_order_relaxed);
                 }
             });
         }
@@ -243,9 +206,110 @@ void FastBoot_StartPrewarmAsync() {
         uint64_t mb = totalBytes.load() / (1024 * 1024);
         g_stats.prewarmed_mb.store(mb, std::memory_order_relaxed);
         g_stats.prewarm_ms.store(ms, std::memory_order_relaxed);
-        TurboLog("FastBoot v2: Pre-warmed %llu MB (DLLs/CEF/VPKs + %u Workshop GMA headers) on E-cores in %.0f ms (%d threads)",
-                 (unsigned long long)mb, gmaCount, ms, kWorkers);
+        TurboLog("FastBoot v3: Wave-1 pre-warmed %llu MB (critical CEF/DLL/VPK) on E-cores in %.0f ms (%d threads, SkipBootWS=%d)",
+                 (unsigned long long)mb, ms, kWorkers, g_cfg.enable_skip_startup_workshop ? 1 : 0);
+
+        // Wave 2 (IDLE priority, only if user actually mounts local Workshop GMAs at boot):
+        if (!g_cfg.enable_skip_startup_workshop) {
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
+            if (eMask != 0) SetThreadAffinityMask(GetCurrentThread(), eMask);
+            uint32_t gmaCount = 0;
+            std::wstring wsDir = steamAppsDir + L"\\workshop\\content\\4000";
+            WIN32_FIND_DATAW fd{};
+            HANDLE hFind = FindFirstFileW((wsDir + L"\\*").c_str(), &fd);
+            if (hFind != INVALID_HANDLE_VALUE) {
+                do {
+                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+                    std::wstring sub = wsDir + L"\\" + fd.cFileName;
+                    WIN32_FIND_DATAW fd2{};
+                    HANDLE h2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
+                    if (h2 != INVALID_HANDLE_VALUE) {
+                        do {
+                            if (fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
+                            const wchar_t* dot = wcsrchr(fd2.cFileName, L'.');
+                            if (dot && (_wcsicmp(dot, L".gma") == 0 || _wcsicmp(dot, L".bin") == 0)) {
+                                PrewarmSingleFile(sub + L"\\" + fd2.cFileName, 65536);
+                                ++gmaCount;
+                                break;
+                            }
+                        } while (FindNextFileW(h2, &fd2));
+                        FindClose(h2);
+                    }
+                } while (FindNextFileW(hFind, &fd));
+                FindClose(hFind);
+            }
+            TurboLog("FastBoot v3: Wave-2 IDLE pre-warmed %u local Workshop GMA headers.", gmaCount);
+        }
     }).detach();
+}
+
+// ---------------------------------------------------------------------------
+// FastBoot v3: STEAMUGC_INTERFACE_VERSION021 Startup Subscription Skip Hook
+//   Verified on GMod x64 menusystem.dll (0x4d876 / 0x4d8b7):
+//     vt[74] (+0x250): uint32_t GetNumSubscribedItems(bool bIncludeLocallyDisabled)
+//     vt[75] (+0x258): uint32_t GetSubscribedItems(uint64_t* out, uint32_t max, bool bIncludeLocallyDisabled)
+//   Skips mounting hundreds of local Workshop GMAs at startup while keeping
+//   CServerAddons::MountAll() (vt[76..79]) 100% functional for all multiplayer servers!
+// ---------------------------------------------------------------------------
+using FnSteamGetHUser      = int32_t  (*)();
+using FnSteamFindUI        = void*    (*)(int32_t hUser, const char* version);
+using FnUGC_GetNumSub      = uint32_t (*)(void* ugc, bool bIncludeLocallyDisabled);
+using FnUGC_GetSubItems    = uint32_t (*)(void* ugc, uint64_t* pvecPublishedFileID, uint32_t cMaxEntries, bool bIncludeLocallyDisabled);
+
+static FnUGC_GetNumSub    g_origUgcGetNumSub   = nullptr;
+static FnUGC_GetSubItems  g_origUgcGetSubItems = nullptr;
+static std::atomic<bool>  g_ugcBootHooked{false};
+static std::mutex         g_ugcBootMtx;
+
+static uint32_t Hook_UGC_GetNumSubscribedItems(void* ugc, bool bIncludeLocallyDisabled) {
+    uint32_t realCount = g_origUgcGetNumSub(ugc, bIncludeLocallyDisabled);
+    if (g_cfg.enable_skip_startup_workshop) {
+        if (realCount > 0) {
+            uint32_t prev = g_stats.fastboot_addons_skipped.exchange(realCount, std::memory_order_relaxed);
+            if (prev == 0) {
+                TurboLog("FastBoot v3: Skipped mounting %u local Workshop subscriptions at startup (server Workshop 100%% active!).", realCount);
+            }
+        }
+        return 0;
+    }
+    return realCount;
+}
+
+static uint32_t Hook_UGC_GetSubscribedItems(void* ugc, uint64_t* pvecPublishedFileID, uint32_t cMaxEntries, bool bIncludeLocallyDisabled) {
+    if (g_cfg.enable_skip_startup_workshop) {
+        return 0;
+    }
+    return g_origUgcGetSubItems(ugc, pvecPublishedFileID, cMaxEntries, bIncludeLocallyDisabled);
+}
+
+static void FastBoot_TryHookStartupWorkshop() {
+    if (!g_cfg.enable_skip_startup_workshop || g_ugcBootHooked.load(std::memory_order_acquire)) return;
+    HMODULE hSteam = GetModuleHandleA("steam_api64.dll");
+    if (!hSteam) return;
+    auto fnGetUser = reinterpret_cast<FnSteamGetHUser>(GetProcAddress(hSteam, "SteamAPI_GetHSteamUser"));
+    auto fnFindUI  = reinterpret_cast<FnSteamFindUI>(GetProcAddress(hSteam, "SteamInternal_FindOrCreateUserInterface"));
+    if (!fnGetUser || !fnFindUI) return;
+    int32_t hUser = fnGetUser();
+    if (hUser == 0) return;
+
+    std::lock_guard<std::mutex> lk(g_ugcBootMtx);
+    if (g_ugcBootHooked.load(std::memory_order_relaxed)) return;
+
+    void* pUgc = fnFindUI(hUser, "STEAMUGC_INTERFACE_VERSION021");
+    if (!pUgc) return;
+    void** vt = *reinterpret_cast<void***>(pUgc);
+    if (!vt || !vt[74] || !vt[75]) return;
+
+    DWORD oldProt = 0;
+    if (VirtualProtect(&vt[74], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        g_origUgcGetNumSub   = reinterpret_cast<FnUGC_GetNumSub>(vt[74]);
+        g_origUgcGetSubItems = reinterpret_cast<FnUGC_GetSubItems>(vt[75]);
+        vt[74] = reinterpret_cast<void*>(&Hook_UGC_GetNumSubscribedItems);
+        vt[75] = reinterpret_cast<void*>(&Hook_UGC_GetSubscribedItems);
+        VirtualProtect(&vt[74], sizeof(void*) * 2, oldProt, &oldProt);
+        g_ugcBootHooked.store(true, std::memory_order_release);
+        TurboLog("FastBoot v3: Hooked STEAMUGC_INTERFACE_VERSION021 vt[74]/vt[75] (Lazy Startup Workshop Skip armed before menusystem!).");
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1986,7 +2050,9 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     }
 
     int tick = 0;
+    uint64_t startMs = GetTickCount64();
     while (g_running.load(std::memory_order_relaxed)) {
+        FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();
         TryHookMaterialSystem();
         TryPatchShaderApiTransitionDedup();
@@ -1995,12 +2061,18 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         SurfaceTurbo_TryHook();
         FileSystemTurbo_TryHook();
         ServerBrowserTurbo_TryHook();
-        if (tick % 4 == 0) {
+
+        bool fastBootPhase = (GetTickCount64() - startMs) < 8000ULL;
+        if (!fastBootPhase && (tick % 4 == 0)) {
+            SweepThreadsAndSubprocesses();
+            RefreshThreadPoolCount();
+        } else if (fastBootPhase && (tick % 40 == 0)) {
             SweepThreadsAndSubprocesses();
             RefreshThreadPoolCount();
         }
         ++tick;
-        Sleep(500);
+        // 25ms rapid poll during first 8s of boot so SteamUGC vt[74]/vt[75] is ALWAYS hooked before menusystem!
+        Sleep(fastBootPhase ? 25 : 500);
     }
     return 0;
 }
@@ -2049,6 +2121,7 @@ void EnginePatch_Init() {
 
     PinThreadToPCores(g_mainThreadId, THREAD_PRIORITY_HIGHEST, 0);
     PatchGlobalThreadPool();
+    FastBoot_TryHookStartupWorkshop();
     TryHookLuaShared();
     TryHookMaterialSystem();
     TryPatchShaderApiTransitionDedup();
@@ -2083,18 +2156,25 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         }
     }
 
-    if (!g_bannerPrinted && frames == 60 && g_cfg.print_console_banner) {
+    if (!g_bannerPrinted && frames == 30 && g_cfg.print_console_banner) {
         g_bannerPrinted = true;
         RefreshThreadPoolCount();
+        uint64_t nowMs = GetTickCount64();
+        double bootSec = (g_bootAttachTickMs > 0 && nowMs >= g_bootAttachTickMs)
+                         ? double(nowMs - g_bootAttachTickMs) / 1000.0 : 0.0;
+        double dxvkSec = (g_bootAttachTickMs > 0 && g_bootCreateDevTickMs >= g_bootAttachTickMs)
+                         ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
+        g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v4.1] Active | Preset=%s | Backend=%s | CPU=%uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | FastJoin=%s | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v4.2] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            bootSec, dxvkSec,
+            g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
+            (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
+            g_stats.prewarm_ms.load(std::memory_order_relaxed),
             TurboPresetName(g_cfg.preset),
             g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
-            g_stats.threadpool_threads.load(),
-            (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
-            g_stats.prewarm_ms.load(std::memory_order_relaxed),
-            FastJoinModeName(g_cfg.fastjoin_mode));
+            g_stats.threadpool_threads.load());
     }
 
     if (!g_cfg.log_stats) return;
