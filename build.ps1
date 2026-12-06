@@ -70,9 +70,10 @@ Copy-Item (Join-Path $Root "scripts\uninstall.ps1")    (Join-Path $DistDir "unin
 Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "README.md") -Force
 Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
 New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
-Copy-Item (Join-Path $Root "assets\benchmark.svg")     (Join-Path $DistDir "assets\benchmark.svg") -Force
-Copy-Item (Join-Path $Root "assets\fastjoin.svg")      (Join-Path $DistDir "assets\fastjoin.svg") -Force
-Copy-Item (Join-Path $Root "assets\architecture.svg")  (Join-Path $DistDir "assets\architecture.svg") -Force
+Copy-Item (Join-Path $Root "assets\hero_v4.png")       (Join-Path $DistDir "assets\hero_v4.png") -Force
+Copy-Item (Join-Path $Root "assets\benchmark.png")     (Join-Path $DistDir "assets\benchmark.png") -Force
+Copy-Item (Join-Path $Root "assets\fastjoin.png")      (Join-Path $DistDir "assets\fastjoin.png") -Force
+Copy-Item (Join-Path $Root "assets\architecture.png")  (Join-Path $DistDir "assets\architecture.png") -Force
 
 Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $BinDir "d3d9_proxy.lib") -ErrorAction SilentlyContinue

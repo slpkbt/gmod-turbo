@@ -1,3 +1,5 @@
+![GModTurbo x64 v4.0 — Source, rebuilt.](assets/hero_v4.png)
+
 # GModTurbo x64 v4.0
 
 [![Author](https://img.shields.io/badge/author-%40slpkbt-111114?style=flat-square&logo=github)](https://github.com/slpkbt)
@@ -18,7 +20,7 @@ Zero original game DLLs are modified on disk. Open the **in-game Control Menu** 
 
 ## Performance & Benchmarks
 
-![GModTurbo x64 v4.0 Performance Benchmarks](assets/benchmark.svg)
+![GModTurbo x64 v4.0 Performance Benchmarks](assets/benchmark.png)
 
 | Scenario (Windows 11 x64 · i5-13600KF 6P+8E · RTX 5060) | Stock GMod x64 | v4.0 `Quality` *(0% Visual Loss)* | v4.0 `MaxFPS` / `Extreme` |
 | :--- | :---: | :---: | :---: |
@@ -36,7 +38,7 @@ Zero original game DLLs are modified on disk. Open the **in-game Control Menu** 
 
 ## FastBoot v2 & FastJoin v3 — What Facepunch Never Fixed
 
-![GModTurbo x64 v4.0 FastBoot and FastJoin Benchmarks](assets/fastjoin.svg)
+![GModTurbo x64 v4.0 FastBoot and FastJoin Benchmarks](assets/fastjoin.png)
 
 While profiling real cold launches, local world loads, and 120-player DarkRP joins at 100–200 Hz, we uncovered **six absurd native bottlenecks** sitting untouched inside `materialsystem.dll`, `client.dll`, `server.dll`, `shaderapidx9.dll`, `engine.dll`, and `menu.lua` — and eliminated every single one at runtime in **v4.0**:
 
@@ -66,7 +68,7 @@ While profiling real cold launches, local world loads, and 120-player DarkRP joi
 
 ## Architecture
 
-![GModTurbo x64 v4.0 Architecture](assets/architecture.svg)
+![GModTurbo x64 v4.0 Architecture](assets/architecture.png)
 
 ### Complete v4.0 Native Feature Matrix
 
