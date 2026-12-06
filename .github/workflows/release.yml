@@ -61,28 +61,20 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — Hyperspeed Boot, Zero-Flicker Borderless & Deep DarkRP Engine Overhaul
+            ## GModTurbo x64 ${{ github.ref_name }} — FastDisconnect (Instant Server Leave) & FastJoin 0-ERRORs Fix
 
-            **`1.17s` live launch (`3 ms` DLL init)**, **Zero-Flicker Borderless Fullscreen**, **`VFileSystem022` Lock-Free Negative-Lookup Cache**, **`CNewParticleEffect` Frustum + Hi-Z Culler**, **Behind-Camera/Far `Interpolate` Throttle**, **`VGUI_Surface030` Zero-Alpha & `GetCharacterWidth` Accelerator**, **1-Frame `ents.GetAll()` Cache**, **Hybrid CPU Priority Inversion Fix**, and an upgraded **`Alt+F11` Wait-Stack + Client Lua Hook Profiler** — all in one standalone drop-in `d3d9.dll`.
+            Eliminates **10+ second DarkRP disconnect freezes** via non-blocking `ILuaThreadedCall::Cancel()` + instant Chromium/BASS restore, guarantees **0-ERRORs server Workshop loading** by removing the legacy `mapsonly` mode, and bundles the full **v4.2 Hyperspeed Boot (`1.17s`), Zero-Flicker Borderless Fullscreen, and DarkRP Engine Overhaul** in one standalone `d3d9.dll`.
 
-            ### What's New in v4.2
-            - **FastBoot v3 — Hyperspeed Launch (`1.17s` to live Main Menu, `3 ms` DLL init):**
-              - **Lazy Startup Workshop Skip (`STEAMUGC_INTERFACE_VERSION021` `vt[74]`/`vt[75]` + `-noaddons`):** skips mounting hundreds of local Workshop `.gma` subscriptions at boot while keeping `CServerAddons::MountAll()` (`vt[76..79]`) **100% active** on every multiplayer server (1-click toggle in `F11` for Singleplayer local addons)
-              - **0.1 ms RAM INI Parser + Buffered Logging:** replaces 46× Win32 `GetPrivateProfile*` disk opens and 50× synchronous log flushes during boot (`366 ms` → **`3 ms`**)
-              - **Zero-Contention Wave-1 Prewarmer:** warms strictly the critical ~180 MB CEF/DLL/VPK boot set on 4 E-core threads (**`52 ms`** warm) with zero disk contention against Vulkan `CreateDevice`
-              - **MenuBoot Turbo v2:** defers all 6 synchronous frame-1 `mainmenu.lua` stalls (`ChangeBackground`, `UpdateLanguages`, `UpdateGames`, `UpdateServerSettings`, `LoadLastMap`, `UpdateSubscribedAddons`, `RefreshMaps`) until menu buttons are visible
-            - **Zero-Flicker Borderless Fullscreen (`BorderlessFullscreen=1`):**
-              - Detects true physical monitor resolution via `EnumDisplaySettingsW` (DPI-scaling proof), injects `-windowed -noborder -w W -h H`, and intercepts D3D9 `CreateDevice`/`Reset` so high-refresh 2K/4K monitors **never black-screen flicker** on launch or Alt-Tab
-            - **Deep DarkRP Main-Thread Engine Overhaul:**
-              - **`VFileSystem022` Lock-Free Negative-Lookup Cache (`filesystem_turbo.cpp`):** 16K-slot seqlock cache on `OpenEx` (`vt[73]`, `flags == 0`), `FileExists` (`vt[10]`), and `GetFileTime` (`vt[13]`) with 6 verified invalidators (`vt[11..14,18,19]`), auto-bypass during `FastJoin`, and zero audio interference
-              - **`CNewParticleEffect` Frustum + Distance + BSP Hi-Z Culler (`vt[10]`):** culls behind-camera, distant, and wall-occluded particle systems (`WorldToScreenMatrix` view-pass guarded)
-              - **Behind-Camera & Far `C_BaseEntity` / `C_BaseAnimating::Interpolate` Throttle (`vt[100]`):** phase-staggered zero-alloc cadence reduction (**1.5M+ calls saved** per DarkRP session; LocalPlayer & `< 700u` stay 100% full-rate)
-              - **`VGUI_Surface030` v4.1 Accelerator:** zero-alpha `DrawPrintText` (`vt[26]`) early-out, 4096-slot L1 `GetCharacterWidth` (`vt[79]`) cache, and `SRWLOCK` RGBA upload dedup
-              - **Client 1-Frame `ents.GetAll()` / `player.GetAll()` Cache + DarkRP LuaJIT Tuning:** mutation-safe shallow array copy invalidated on `OnEntityCreated`/`EntityRemoved`, hidden `DHTML` Think throttle, and NYI-friendly LuaJIT tuning (`hotloop=10`, `maxsnap=2000`, `maxside=600`, `tryside=24`)
-              - **Hybrid CPU Priority Inversion Fix:** elevates `vstdlib`/`materialsystem`/`studiorender`/`dxvk` worker threads to `ABOVE_NORMAL` on dedicated physical P-cores `2..P-1`
-              - **Upgraded `Alt+F11` Dual Profiler:** x64 stack unwinding (`RtlVirtualUnwind`) prints exact `[CombatProf MAIN WAIT-CALLERS]` behind `ntdll!ZwWait*`, plus a 10-second **Client Lua Hook Profiler** (`TOP-8` heaviest DarkRP hooks with file & line)
-              - **MDLCache Stability Fix:** pins safe synchronous MDL loading (`mod_load_*_async 0`, `mod_forcedata 1`) and removes mid-frame material-reloading CVars from live `F11` preset switches
-            - **Expanded `F11` Control Menu (25 Toggles):** live counters for `FS`, `Part`, `Interp`, `VGUI`, `Bones`, `HiZ`, `StaticProps`, `Slab`, and `FastBoot` skipped addons.
+            ### What's New in v4.3
+            - **FastDisconnect — Instant Server Leave:**
+              - **Non-Blocking `ILuaThreadedCall::Cancel()` (`client.dll` RTTI `voff=0x20, vt[3]`):** hooks `CLuaCurlHTTPRequest` (`http.Fetch`/`http.Post`) and `CPlaySoundThread` (`sound.PlayURL`) to signal cancellation immediately on the Main Thread and offload the blocking `Bootil::Threads::Thread::Join()` (`WaitForSingleObject(INFINITE)`) + destructor to a detached background reaper thread — fixes 10–30s disconnect freezes on servers with timed-out HTTP/radio streams
+              - **Instant Chromium & BASS Priority Restore:** un-throttles demoted Chromium child processes and `libcef`/`html_chromium`/`chrome_elf`/`bass` threads back to `NORMAL` + full CPU affinity before `CloseLuaInterface()`
+              - **`VMaterialSystem080::UncacheUnusedMaterials` (`vt[70]`) Fast Path + Clean Lua Teardown:** skips redundant `CTransitionTable` snapshot recomputation on disconnect (`bRecomputeStateSnapshots=false`), enforces `gmod_uncache_test 0` & `gmod_unload_test 0`, and pauses LuaJIT/GC before `lua_close()`
+              - **Live `F11` Toggle (`FastDisconnect`) + Millisecond Telemetry:** 26-toggle `F11` Control Menu with live `last Xms` disconnect pill and flushed timings in `gmod_turbo.log`
+            - **FastJoin 0-ERRORs Reliability Fix:**
+              - Removed legacy `Absurd` (`cl_downloadfilter mapsonly`) mode that caused `client.dll` `WorkshopDL` to skip non-map server Workshop addons
+              - Enforces `cl_downloadfilter all` (or `nosounds` if `SkipFastDLSounds=1`), auto-healing previously archived `mapsonly` in `config.cfg`, and streamlines `FastJoin Mode` to **`NORMAL` / `HYPER`**
+            - **Includes all v4.2 features:** `1.17s` FastBoot v3 (Lazy Startup Workshop Skip, 0.1 ms RAM INI parser, 180 MB Wave-1 prewarmer, MenuBoot v2), Zero-Flicker Borderless Fullscreen, `VFileSystem022` lock-free neg-cache, `CNewParticleEffect` Hi-Z culler, behind-camera `Interpolate` throttle, `VGUI_Surface030` zero-alpha skip, 1-frame `ents.GetAll()` cache, Hybrid P-core worker priority fix, and `Alt+F11` Wait-Stack + Client Lua Hook Profiler.
 
             ### One-Line Install (Windows PowerShell)
             ```powershell

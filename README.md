@@ -1,6 +1,6 @@
-![GModTurbo x64 v4.2 — Source, rebuilt.](assets/hero_v4.png)
+![GModTurbo x64 v4.3 — Source, rebuilt.](assets/hero_v4.png)
 
-# GModTurbo x64 v4.2
+# GModTurbo x64 v4.3
 
 [![Author](https://img.shields.io/badge/author-%40slpkbt-111114?style=flat-square&logo=github)](https://github.com/slpkbt)
 [![Release](https://img.shields.io/github/v/release/slpkbt/gmod-turbo?style=flat-square&color=0A84FF)](https://github.com/slpkbt/gmod-turbo/releases/latest)
@@ -14,28 +14,24 @@
 
 Developed by **[@slpkbt](https://github.com/slpkbt)** for **Garry's Mod (`x86-64` branch)** — one drop-in `d3d9.dll` that eliminates a decade of Source Engine bottlenecks directly in memory: **966.8 FPS (444.6 FPS 1% Low)** on `gm_construct` (`Extreme`), **+29–47% FPS** on 80–120 player DarkRP, **1.17s to live Main Menu** (`FastBoot v3` + zero-flicker Borderless Fullscreen), and **3.2×+ faster server & local world joins** (`FastJoin v3`) with **100% models and 0 ERRORs**.
 
-Zero original game DLLs are modified on disk. Open the **in-game Control Menu** anytime with **`F11`** (25 live & boot toggles, 4 presets including **`EXTREME`**, auto-saved to INI), run the built-in **10-second C++ Wait-Stack + Client Lua Hook Profiler** with **`Alt+F11`**, hot-reload with **`Shift+F11`**, and pin the native Loading Telemetry HUD with **`Ctrl+F11`**.
+Zero original game DLLs are modified on disk. Open the **in-game Control Menu** anytime with **`F11`** (26 live & boot toggles, 4 presets including **`EXTREME`**, auto-saved to INI), run the built-in **10-second C++ Wait-Stack + Client Lua Hook Profiler** with **`Alt+F11`**, hot-reload with **`Shift+F11`**, and pin the native Loading Telemetry HUD with **`Ctrl+F11`**.
 
 ---
 
-## What's New in v4.2
+## What's New in v4.3
 
-- **FastBoot v3 — Hyperspeed Launch (`1.17s` to live Main Menu, `3 ms` DLL init):**
-  - **Lazy Startup Workshop Skip (`STEAMUGC_INTERFACE_VERSION021` `vt[74]`/`vt[75]` + `-noaddons`):** skips mounting hundreds of local Workshop `.gma` subscriptions at startup while keeping `CServerAddons::MountAll()` (`vt[76..79]`) **100% active** for all multiplayer servers (toggleable in `F11` for local Singleplayer addons).
-  - **0.1 ms In-Memory INI Parser + Buffered Logging:** replaces 46× Win32 `GetPrivateProfile*` disk opens and 50× synchronous log flushes during boot (`366 ms` → **`3 ms`** total DLL initialization!).
-  - **Zero-Contention Wave-1 Prewarmer:** warms strictly the ~180 MB critical CEF/DLL/VPK boot set in 4 E-core threads (**`52 ms`** warm) with zero disk contention against Vulkan `CreateDevice`.
-  - **MenuBoot Turbo v2:** defers all 6 synchronous frame-1 `mainmenu.lua` stalls (`ChangeBackground`, `UpdateLanguages`, `UpdateGames`, `UpdateServerSettings`, `LoadLastMap`, `UpdateSubscribedAddons`, and `RefreshMaps`) until menu buttons are already rendered.
-- **Zero-Flicker Borderless Fullscreen (`BorderlessFullscreen=1`):**
-  - Auto-detects exact physical monitor resolution via `EnumDisplaySettingsW` (immune to Windows DPI scaling distortion), injects `-windowed -noborder -w W -h H`, and intercepts `CreateDevice`/`Reset` (`Windowed=FALSE` → `TRUE`) so high-refresh 2K/4K monitors **never black-screen flicker** on launch or Alt-Tab.
-- **Deep DarkRP Main-Thread Engine Optimizations (v4.1 → v4.2):**
-  - **`VFileSystem022` Lock-Free Negative-Lookup Cache (`filesystem_turbo.cpp`):** 16,384-slot seqlock cache on `OpenEx` (`vt[73]`, `flags == 0`), `FileExists` (`vt[10]`), and `GetFileTime` (`vt[13]`) with 6 verified path-mutation invalidators (`vt[11..14,18,19]`), auto-bypass during `FastJoin`, and audio exclusion (`sound/` untouched).
-  - **`CNewParticleEffect` Frustum + Distance + BSP Hi-Z Culler (`vt[10]`):** culls behind-camera, distant, and wall-occluded particle systems (`WorldToScreenMatrix` view-pass guarded).
-  - **Behind-Camera & Far `C_BaseEntity` / `C_BaseAnimating::Interpolate` Throttle (`vt[100]`):** phase-staggered zero-alloc cadence reduction for off-screen and distant entities (**1.5M+ calls saved** per DarkRP session; LocalPlayer and entities `< 700u` stay 100% full-rate).
-  - **`VGUI_Surface030` v4.1 Accelerator:** adds zero-alpha early-out on `DrawPrintText` (`vt[26]`, checking `[self+0x2b] == 0`), 4096-slot L1 `GetCharacterWidth` (`vt[79]`) cache, and `SRWLOCK` reader-writer locking on RGBA texture dedup.
-  - **Client 1-Frame `ents.GetAll()` / `player.GetAll()` Snapshot Cache + DarkRP LuaJIT Tuning:** mutation-safe shallow array copy invalidated instantly on `OnEntityCreated`/`EntityRemoved`, hidden `DHTML` Think throttle, and NYI-friendly LuaJIT tuning (`hotloop=10`, `hotexit=3`, `maxsnap=2000`, `maxside=600`, `tryside=24`).
-  - **Hybrid CPU Priority Inversion Fix:** elevates `vstdlib`/`materialsystem`/`studiorender`/`dxvk` worker threads to `ABOVE_NORMAL` on dedicated physical P-cores `2..P-1`, separate from Main (`slot 0`) and Render (`slot 1`).
-  - **Upgraded `Alt+F11` Profiler:** adds x64 stack unwinding (`RtlVirtualUnwind`) to expose exact `[CombatProf MAIN WAIT-CALLERS]` behind `ntdll!ZwWait*` stalls, plus a companion 10-second **Client Lua Hook Profiler** (`TOP-8` heaviest DarkRP hooks with source file & line).
-  - **MDLCache Stability Fix (v4.0.1):** locks safe synchronous MDL CVars (`mod_load_*_async 0`, `mod_forcedata 1`) and removes mid-frame material-reloading CVars from live `F11` preset switches to prevent `datacache.dll` NULL `studiohwdata_t` crashes on custom DarkRP models.
+- **FastDisconnect — Instant Server Leave (Kills 10+ Second Disconnect Freezes):**
+  - **Non-Blocking `ILuaThreadedCall::Cancel()` (`client.dll` RTTI `voff=0x20, vt[3]`):** hooks both `CLuaCurlHTTPRequest` (`http.Fetch`/`http.Post`) and `CPlaySoundThread` (`sound.PlayURL`) — sets cancellation immediately on the Main Thread and offloads the blocking `Bootil::Threads::Thread::Join()` (`WaitForSingleObject(INFINITE)`) + pure C++ cleanup to a detached background reaper thread. Eliminates the 10–30s disconnect freeze when DarkRP servers have unreachable or timed-out HTTP/radio requests!
+  - **Instant Chromium & BASS Priority Restore:** un-throttles demoted Chromium subprocesses and `libcef`/`html_chromium`/`chrome_elf`/`bass` threads back to `NORMAL` + full CPU affinity before `CloseLuaInterface()`, preventing Main Menu IPC stalls on exit.
+  - **`VMaterialSystem080::UncacheUnusedMaterials` (`vt[70]`) Fast Path + Clean Lua Teardown:** skips redundant full `CTransitionTable` state-snapshot recomputation during disconnect (`bRecomputeStateSnapshots=false`, textures still freed safely), enforces `gmod_uncache_test 0` & `gmod_unload_test 0`, and pauses LuaJIT/GC right before `lua_close()`.
+  - **Live `F11` Toggle (`FastDisconnect`) + Millisecond Telemetry:** live `last Xms` counter in `F11` and flushed `CloseLuaInterface` / `asyncCancelled` timings in `gmod_turbo.log`.
+- **FastJoin 0-ERRORs Reliability Fix:**
+  - Removed the legacy `Absurd` (`cl_downloadfilter mapsonly`) mode after binary verification in `client.dll` (`WorkshopDL`) confirmed `mapsonly` skips downloading/mounting non-map server Workshop addons.
+  - Enforces `cl_downloadfilter all` (or `nosounds` if `SkipFastDLSounds=1`), automatically healing any previously archived `mapsonly` in `config.cfg`, and streamlines `F11` `FastJoin Mode` to **`NORMAL` / `HYPER`** (100% server models, **0 ERRORs**).
+- **Previous v4.2 Highlights (Included):**
+  - **FastBoot v3 (`1.17s` to live Main Menu, `3 ms` DLL init):** Lazy Startup Workshop Skip (`STEAMUGC_INTERFACE_VERSION021` `vt[74]`/`vt[75]` + `-noaddons`), 0.1 ms RAM INI parser + buffered logging, 180 MB Wave-1 E-core prewarmer (`52 ms`), and MenuBoot Turbo v2 (defers 6 frame-1 `mainmenu.lua` stalls).
+  - **Zero-Flicker Borderless Fullscreen (`BorderlessFullscreen=1`):** physical resolution auto-detect via `EnumDisplaySettingsW` + D3D9 `CreateDevice`/`Reset` borderless conversion (zero black-screen flicker on launch or Alt-Tab).
+  - **Deep DarkRP Engine Overhaul:** `VFileSystem022` 16K lock-free negative-lookup cache (`filesystem_turbo.cpp`), `CNewParticleEffect` Frustum+Distance+BSP Hi-Z culler, behind-camera/far `Interpolate` throttle (**1.5M+ calls saved**), `VGUI_Surface030` zero-alpha & `GetCharacterWidth` L1 cache, 1-frame `ents.GetAll()`/`player.GetAll()` snapshot cache, DarkRP LuaJIT tuning, hybrid CPU P-core worker priority fix, and `Alt+F11` x64 `RtlVirtualUnwind` Wait-Stack + Client Lua Hook Profiler.
 
 ---
 
@@ -63,9 +59,10 @@ Zero original game DLLs are modified on disk. Open the **in-game Control Menu** 
 
 Profiling real launches, local world loads, and 120-player DarkRP joins at 100–200 Hz revealed **seven major native bottlenecks** inside `materialsystem.dll`, `client.dll`, `server.dll`, `shaderapidx9.dll`, `menusystem.dll`, `engine.dll`, and `mainmenu.lua` — all eliminated at runtime:
 
-| Real Measured Bottleneck | Before (Stock GMod x64) | GModTurbo v4.2 |
+| Real Measured Bottleneck | Before (Stock GMod x64) | GModTurbo v4.3 |
 | :--- | :---: | :---: |
 | **Launch → Live Main Menu (`FastBoot v3` + `MenuBoot v2`)** | ~6.8s warm / 10–12s cold | **`1.17s` live** *(DXVK `0.31s` · DLL init `3 ms` · Wave-1 `52 ms`)* |
+| **Server Disconnect (`FastDisconnect` Async Cancel)** | `10.0s+` *(blocking `Join()` on timed-out HTTP/PlayURL)* | **Instant async offload** *(non-blocking `ILuaThreadedCall::Cancel`)* |
 | **DarkRP Server Join (`rp_bangclaw_bonus`, 12 GMAs, 0 ERRORs)** | `46.2s` *(34.2s rejoin)* | **`14.5s – 17.4s`** *(3.2× faster · zero MatCache stall)* |
 | **Map Material Precache (`ForceAllTexturesIntoHardware`)** | `5,142 ms` *(3× synchronous VRAM uploads)* | **`~0 ms` stall** *(100% `Precache()` kept, 0 crashes)* |
 | **`GModDataPack` Lua Compression (`client.dll` + `server.dll`)** | `87.4 ms` / 150 `.lua` *(LZMA level 5, 64KB, 2 thr)* | **`23.8 ms` (3.7× faster)** *(standard LZMA level 0, 4KB, 1 thr)* |
@@ -88,11 +85,12 @@ Profiling real launches, local world loads, and 120-player DarkRP joins at 100�
 
 ![GModTurbo x64 Architecture](assets/architecture.png)
 
-### Complete v4.2 Native Feature Matrix
+### Complete v4.3 Native Feature Matrix
 
 | Subsystem | Native Implementation |
 | :--- | :--- |
 | **FastBoot v3 + Borderless Fullscreen** | Auto-injects verified launch flags (`-novid -nohltv -nopreload* -nojoy -nosteamcontroller -nocrashdialog -noipx -windowed -noborder -w W -h H`), converts D3D9 `CreateDevice`/`Reset` to zero-flicker `WS_POPUP` borderless at exact physical monitor resolution, skips startup local Workshop mount (`ISteamUGC` `vt[74]`/`vt[75]`), 0.1 ms RAM INI parser, 180 MB Wave-1 E-core prewarmer, and MenuBoot v2 |
+| **FastDisconnect (Instant Server Leave)** | RTTI-hooks `CLuaCurlHTTPRequest` & `CPlaySoundThread` `ILuaThreadedCall::Cancel()` (`voff=0x20, vt[3]`) to offload blocking `Join()` (`WaitForSingleObject`) to detached background threads, restores Chromium/`libcef`/`bass` priorities before `CloseLuaInterface()`, skips `VMaterialSystem080::UncacheUnusedMaterials` (`vt[70]`) snapshot rebuild on leave, and enforces `gmod_uncache_test/gmod_unload_test 0` |
 | **`VFileSystem022` Lock-Free Neg-Cache** | Hooks `filesystem_stdio.dll` `OpenEx` (`vt[73]`, `flags == 0`), `FileExists` (`vt[10]`), and `GetFileTime` (`vt[13]`) with a 16,384-slot seqlock negative-lookup cache for read-only asset paths (`materials/models/particles/scripts/resource/shaders/scenes`), 6 verified invalidators (`vt[11..14,18,19]`), 15s fail-safe TTL, auto-bypass during `FastJoin`, and zero audio interference |
 | **`StaticPropMgr` + `CNewParticleEffect` Hi-Z Culler** | Hooks `StaticPropMgrClient004::DrawStaticProps` (`vt[13]`), `C_BaseAnimating::DrawModel` (`vt[10]`), and `CNewParticleEffect::DrawModel` (`voff=16, vt[10]`): `160×90` BSP `worldspawn` Hi-Z occlusion, behind-camera frustum check, and 3-cycle zero-`sqrt` projected screen-size culling (`WorldToScreenMatrix` view-pass guarded — 0% water/mirror artifacts) |
 | **Frustum `SetupBones` & `Interpolate` Throttlers** | RTTI-hooks `IClientRenderable::SetupBones` (`vt[16]`) and `C_BaseEntity`/`C_BaseAnimating::Interpolate` (`vt[100]`) across 110+ entity vtables: 100% rate `< 700u` & LocalPlayer, phase-staggered behind-camera & distant cadence reduction |
@@ -103,7 +101,7 @@ Profiling real launches, local world loads, and 120-player DarkRP joins at 100�
 | **Dual `vstdlib.dll` ThreadPool Unlock + P/E Pinning** | Patches both the hidden 3-thread clamp (`CThreadPool::Start`) and 4-thread cap (`CGlobalThreadPool::Start`) → **8–12 worker threads**; pins Main (`slot 0`), Render (`slot 1`), and elevated `ABOVE_NORMAL` worker pools (`slots 2..P-1`) to distinct physical P-cores; moves Chromium/CEF to E-cores while in-game |
 | **LuaJIT 2.1 Turbo + `ents.GetAll` Cache + Budget GC** | Hooks `CLuaInterface::Init` & `Cycle`: `maxmcode` `512 KB` → **16 MB**, `maxtrace` → **8000**, DarkRP NYI-tuned compiler (`hotloop=10`, `maxsnap=2000`, `tryside=24`), incremental `<= 0.35 ms` frame-budget GC, mutation-safe 1-frame `ents.GetAll()`/`player.GetAll()` cache, and hidden `DHTML` Think throttle |
 | **ServerBrowserTurbo** | Valve `empty=1` populated-first filter, native non-blocking Winsock2 UDP `A2S_INFO` pinger (~1,200 pps) with persistent binary cache, and 80-server AngularJS IPC batching |
-| **`F11` Control Menu & `Alt+F11` Dual Profiler** | Native obsidian-glass D3D9 overlay with 25 live/boot toggles + built-in **10-second 100 Hz Main/Render RIP + x64 `RtlVirtualUnwind` Wait-Caller Profiler + Client Lua Hook Profiler** (`Alt+F11`) |
+| **`F11` Control Menu & `Alt+F11` Dual Profiler** | Native obsidian-glass D3D9 overlay with 26 live/boot toggles + built-in **10-second 100 Hz Main/Render RIP + x64 `RtlVirtualUnwind` Wait-Caller Profiler + Client Lua Hook Profiler** (`Alt+F11`) |
 
 ---
 
@@ -145,7 +143,7 @@ Or delete `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, and `gmod_turbo.ini` from `<
 
 ## In-Game Controls & Presets
 
-- **`F11`** — Open/close the **Interactive GModTurbo v4.2 Control Menu** (25 live & boot toggles, live counters, auto-saved to `gmod_turbo.ini`) and print full telemetry to console.
+- **`F11`** — Open/close the **Interactive GModTurbo v4.3 Control Menu** (26 live & boot toggles, live counters, auto-saved to `gmod_turbo.ini`) and print full telemetry to console.
 - **`Alt + F11`** — Start the **10-Second Dual Combat Profiler** (100 Hz Main + Render RIP sampler with x64 `RtlVirtualUnwind` `WAIT-CALLERS` + Client Lua Hook Profiler `TOP-8` -> logs to console & `gmod_turbo.log`).
 - **`Shift + F11`** — Hot-reload `gmod_turbo.ini` live without restarting Garry's Mod.
 - **`Ctrl + F11`** — Toggle/pin the native **Loading Telemetry HUD** card anytime.
