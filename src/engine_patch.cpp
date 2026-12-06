@@ -1341,6 +1341,7 @@ void FastJoin_OnFirstWorldFrame() {
     // Guard against firing on the previous map's last frame during map-to-map reconnect!
     if (g_fastJoinLuaInitTick.load(std::memory_order_acquire) == 0) return;
     if (!g_fastJoinInProgress.exchange(false, std::memory_order_acq_rel)) return;
+    FileSystemTurbo_Invalidate();
     uint64_t now = GetTickCount64();
     g_fastJoinSpawnedTick.store(now, std::memory_order_release);
 

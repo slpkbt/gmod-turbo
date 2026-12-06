@@ -124,18 +124,17 @@ static bool IsSafeCacheableAssetPath(const char* rawPath, const char* pathID,
     while (*p == '/' || *p == '\\') ++p;
     if (!p[0]) return false;
 
-    // Whitelist strictly immutable game asset roots
+    // Whitelist strictly immutable non-audio game asset roots.
+    // NEVER cache sound/ or maps/soundcache/: Source's audio engine caches failed
+    // CSfxTable lookups permanently for the entire session and uses OpenEx flags!
     bool allowedRoot =
         StartsWithCI(p, "materials/") ||
         StartsWithCI(p, "models/")    ||
-        StartsWithCI(p, "sound/")     ||
         StartsWithCI(p, "particles/") ||
         StartsWithCI(p, "scripts/")   ||
         StartsWithCI(p, "resource/")  ||
         StartsWithCI(p, "shaders/")   ||
-        StartsWithCI(p, "scenes/")    ||
-        StartsWithCI(p, "cfg/")       ||
-        StartsWithCI(p, "maps/soundcache/");
+        StartsWithCI(p, "scenes/");
     if (!allowedRoot) return false;
 
     // Dual independent 64-bit hashes (FNV-1a + Murmur-style avalanche) + wildcard/traversal reject
@@ -281,7 +280,9 @@ static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions
         return g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
     }
 
-    if (!g_cfg.enable_filesystem_cache || ppszResolvedFilename != nullptr) {
+    // Never cache when flags != 0 (e.g. FSOPEN_NEVERINPACK / async flags) or while
+    // FastJoin is actively mounting Workshop GMAs / FastDL / BSPs!
+    if (!g_cfg.enable_filesystem_cache || flags != 0 || ppszResolvedFilename != nullptr || FastJoin_IsInProgress()) {
         return g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
     }
 
@@ -305,7 +306,7 @@ static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions
 }
 
 static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPathID) {
-    if (!g_cfg.enable_filesystem_cache) {
+    if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origFileExists(baseFs, pFileName, pPathID);
     }
 
@@ -329,7 +330,7 @@ static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPa
 }
 
 static long Hook_GetFileTime(void* baseFs, const char* pFileName, const char* pPathID) {
-    if (!g_cfg.enable_filesystem_cache) {
+    if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origGetFileTime(baseFs, pFileName, pPathID);
     }
 
