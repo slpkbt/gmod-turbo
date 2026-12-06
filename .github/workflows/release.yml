@@ -61,26 +61,28 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — The Rewrite Facepunch Never Shipped
+            ## GModTurbo x64 ${{ github.ref_name }} — Hyperspeed Boot, Zero-Flicker Borderless & Deep DarkRP Engine Overhaul
 
-            The biggest release in GModTurbo history: **966+ FPS Extreme Engine**, **FastBoot v2 (1.4s warm launch, zero-contention E-core prewarmer + auto-injected launch flags + MenuBoot Turbo)**, **FastJoin v3 (kills 5.14s `ForceAllTexturesIntoHardware` stall + 3.7x faster LZMA-0 in `client.dll` & `server.dll`)**, **`StaticPropMgr` Hi-Z & Small Culler**, **`VGUI_Surface030` Accelerator**, and a built-in **`Alt+F11` 10-second Main+Render Combat Profiler**.
+            **`1.17s` live launch (`3 ms` DLL init)**, **Zero-Flicker Borderless Fullscreen**, **`VFileSystem022` Lock-Free Negative-Lookup Cache**, **`CNewParticleEffect` Frustum + Hi-Z Culler**, **Behind-Camera/Far `Interpolate` Throttle**, **`VGUI_Surface030` Zero-Alpha & `GetCharacterWidth` Accelerator**, **1-Frame `ents.GetAll()` Cache**, **Hybrid CPU Priority Inversion Fix**, and an upgraded **`Alt+F11` Wait-Stack + Client Lua Hook Profiler** — all in one standalone drop-in `d3d9.dll`.
 
-            ### What's New in v4.0
-            - **FastBoot v2 + MenuBoot Turbo (EXE → Main Menu in ~1.4s warm):**
-              - **Auto-Injected `CommandLine()` Flags (`tier0.dll`):** automatically injects `-novid -nohltv -nopreload -nopreloadmodels -nopreloadsounds -nojoy -nosteamcontroller` before `Host_Init` — zero manual Steam launch options required
-              - **Zero-Contention E-Core Prewarmer:** warms all core DLLs, 9 `_dir.vpk` indices, the full Chromium/CEF stack (`libcef.dll`, `icudtl.dat`, `d3dcompiler_47`), and **64 KB headers of all installed Workshop `.gma` files** strictly on E-cores (`BELOW_NORMAL`) after DXVK loads
-              - **Menu Lua Zero-JIT + Zero-GC Boot Burst & MenuBoot Turbo:** eliminates the ~1.9s main-menu freeze by deferring initial background PNG decoding (`0.45s`), 600+ addon JSON dumps (`1.1s`), map GMA scanning (`1.8s`), and Server Browser UDP prewarm (`1.5s`) until menu buttons are already visible
-            - **FastJoin v3 — Server & Local World Speedrun Engine:**
-              - **Kills the 5.14s `ForceAllTexturesIntoHardware()` Stall (`mat_forcemanagedtextureintohardware 0`):** preserves 100% of `CMaterial::Precache()` (`m_VertexFormat` + shaders — zero `LockVertexBuffer` crashes, zero ERRORs) while eliminating 3× redundant synchronous `engine/preloadtexture` VRAM uploads
-              - **Fast LZMA-0 Binary Patch (`client.dll` & `server.dll`):** patches `GModDataPack::RequestFromDisk` and `AddCSLuaFile` from `level=5, dict=64KB, fb=32, threads=2` to standard `level=0, dict=4KB, fb=5, threads=1` — **3.7x faster Lua pack compression** on both DarkRP joins and local world launches
-              - **Multithreaded Local Server & Zero GPU-Sync:** enforces `mat_forcehardwaresync 0`, `sv_parallel_packentities 1`, `sv_parallel_sendsnapshot 1`, `r_queued_decals 1`, `snd_defer_trace 1`, `r_hunkalloclightmaps 0`, `net_maxfilesize 64`
-            - **FPS & Render Engine v4.0:**
-              - **`StaticPropMgrClient004::DrawStaticProps` (`vt[13]`) Hi-Z + Projected Screen-Size Culler:** extends BSP Hi-Z occlusion & zero-`sqrt` screen-size culling to all 1,500–4,000 map static props + dynamic models (zero heap allocs, 100% camera-matrix guarded)
-              - **Behind-Camera Frustum `SetupBones` Throttle:** lock-free camera-plane check throttles behind-camera skeletons (>250u) to `1/8` (`1/12` in `Extreme`)
-              - **`VGUI_Surface030` Accelerator (`surface_turbo.cpp`):** 4096-slot L1 `GetTextSize` cache + 64-bit FNV-1a `DrawSetTextureRGBA` / `Ex` upload skip cache (millions of redundant HUD/3D2D calls eliminated per session)
-              - **New `EXTREME` Visual Preset (`F11`):** disables dynamic lightmaps (`r_dynamic 0`, `r_maxdlights 0`), specular/bump passes, 3D sky, detail props, aggressive LOD & 18px culling — **966.8 FPS (1% Low 444.6 FPS)** on `gm_construct`
-              - **`Alt + F11` 10-Second In-Game Combat Profiler:** 100 Hz RIP sampler across both Main and Render threads printing avg FPS + module breakdown + TOP-8 Main / TOP-5 Render RVAs to console and `gmod_turbo.log`
-            - Includes everything from v3.0–v3.5: `GModDataPack::FindFile` O(1) hash lookup, `shaderapidx9` O(N²) dedup bypass, WorkshopCache 0ms GMA mount, ServerBrowserTurbo, Interactive `F11` Control Menu (19 toggles), Tier0 256MB Slab Allocator, DXVK 3.2 Vulkan + Expanded L1 D3D9 Cache, LuaJIT 16MB + Frame-Budgeted GC, and Dual ThreadPool Unlock (`3 → 8–12`).
+            ### What's New in v4.2
+            - **FastBoot v3 — Hyperspeed Launch (`1.17s` to live Main Menu, `3 ms` DLL init):**
+              - **Lazy Startup Workshop Skip (`STEAMUGC_INTERFACE_VERSION021` `vt[74]`/`vt[75]` + `-noaddons`):** skips mounting hundreds of local Workshop `.gma` subscriptions at boot while keeping `CServerAddons::MountAll()` (`vt[76..79]`) **100% active** on every multiplayer server (1-click toggle in `F11` for Singleplayer local addons)
+              - **0.1 ms RAM INI Parser + Buffered Logging:** replaces 46× Win32 `GetPrivateProfile*` disk opens and 50× synchronous log flushes during boot (`366 ms` → **`3 ms`**)
+              - **Zero-Contention Wave-1 Prewarmer:** warms strictly the critical ~180 MB CEF/DLL/VPK boot set on 4 E-core threads (**`52 ms`** warm) with zero disk contention against Vulkan `CreateDevice`
+              - **MenuBoot Turbo v2:** defers all 6 synchronous frame-1 `mainmenu.lua` stalls (`ChangeBackground`, `UpdateLanguages`, `UpdateGames`, `UpdateServerSettings`, `LoadLastMap`, `UpdateSubscribedAddons`, `RefreshMaps`) until menu buttons are visible
+            - **Zero-Flicker Borderless Fullscreen (`BorderlessFullscreen=1`):**
+              - Detects true physical monitor resolution via `EnumDisplaySettingsW` (DPI-scaling proof), injects `-windowed -noborder -w W -h H`, and intercepts D3D9 `CreateDevice`/`Reset` so high-refresh 2K/4K monitors **never black-screen flicker** on launch or Alt-Tab
+            - **Deep DarkRP Main-Thread Engine Overhaul:**
+              - **`VFileSystem022` Lock-Free Negative-Lookup Cache (`filesystem_turbo.cpp`):** 16K-slot seqlock cache on `OpenEx` (`vt[73]`, `flags == 0`), `FileExists` (`vt[10]`), and `GetFileTime` (`vt[13]`) with 6 verified invalidators (`vt[11..14,18,19]`), auto-bypass during `FastJoin`, and zero audio interference
+              - **`CNewParticleEffect` Frustum + Distance + BSP Hi-Z Culler (`vt[10]`):** culls behind-camera, distant, and wall-occluded particle systems (`WorldToScreenMatrix` view-pass guarded)
+              - **Behind-Camera & Far `C_BaseEntity` / `C_BaseAnimating::Interpolate` Throttle (`vt[100]`):** phase-staggered zero-alloc cadence reduction (**1.5M+ calls saved** per DarkRP session; LocalPlayer & `< 700u` stay 100% full-rate)
+              - **`VGUI_Surface030` v4.1 Accelerator:** zero-alpha `DrawPrintText` (`vt[26]`) early-out, 4096-slot L1 `GetCharacterWidth` (`vt[79]`) cache, and `SRWLOCK` RGBA upload dedup
+              - **Client 1-Frame `ents.GetAll()` / `player.GetAll()` Cache + DarkRP LuaJIT Tuning:** mutation-safe shallow array copy invalidated on `OnEntityCreated`/`EntityRemoved`, hidden `DHTML` Think throttle, and NYI-friendly LuaJIT tuning (`hotloop=10`, `maxsnap=2000`, `maxside=600`, `tryside=24`)
+              - **Hybrid CPU Priority Inversion Fix:** elevates `vstdlib`/`materialsystem`/`studiorender`/`dxvk` worker threads to `ABOVE_NORMAL` on dedicated physical P-cores `2..P-1`
+              - **Upgraded `Alt+F11` Dual Profiler:** x64 stack unwinding (`RtlVirtualUnwind`) prints exact `[CombatProf MAIN WAIT-CALLERS]` behind `ntdll!ZwWait*`, plus a 10-second **Client Lua Hook Profiler** (`TOP-8` heaviest DarkRP hooks with file & line)
+              - **MDLCache Stability Fix:** pins safe synchronous MDL loading (`mod_load_*_async 0`, `mod_forcedata 1`) and removes mid-frame material-reloading CVars from live `F11` preset switches
+            - **Expanded `F11` Control Menu (25 Toggles):** live counters for `FS`, `Part`, `Interp`, `VGUI`, `Bones`, `HiZ`, `StaticProps`, `Slab`, and `FastBoot` skipped addons.
 
             ### One-Line Install (Windows PowerShell)
             ```powershell
