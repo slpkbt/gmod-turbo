@@ -80,6 +80,7 @@ struct TurboConfig {
 
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
+    bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, abort DHTML loads, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs), 2=Absurd (Hyper + mapsonly speedrun)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional in Normal/Hyper; Absurd forces mapsonly)
@@ -127,6 +128,7 @@ struct TurboStats {
     std::atomic<uint64_t> fastjoin_matcache_skipped{0};
     std::atomic<uint64_t> fastjoin_workshop_bursts{0};
     std::atomic<double>   fastjoin_last_sec{0.0};
+    std::atomic<double>   fastdisconnect_last_ms{0.0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
     std::atomic<uint32_t> fastboot_addons_skipped{0};

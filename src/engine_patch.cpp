@@ -692,6 +692,11 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt  (icvar, fnFindVar, isCvar007, "net_maxfilesize",         64,   applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "cl_resend",               2.0f, applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "net_maxcleartime",        0.0f, applied);
+        if (g_cfg.enable_fast_disconnect) {
+            // Prevent heavy synchronous MDLCache->Flush() + double UncacheAllMaterials + GMA unmount stalls on disconnect
+            SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_uncache_test",     0,    applied);
+            SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_unload_test",      0,    applied);
+        }
         if (g_cfg.fastjoin_mode >= 1) {
             // Hyper & Absurd: eliminate 60/30 FPS loading-screen sleeps & synchronous model data touches
             SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max_menu",          0,    applied);
@@ -1229,14 +1234,100 @@ static std::atomic<uint32_t> g_fastJoinSessionMatSkips{0};
 static std::atomic<uint64_t> g_fastJoinSessionBurstBase{0};
 
 // ---------------------------------------------------------------------------
-// VMaterialSystem080::CacheUsedMaterials (vt[71]) Lazy On-Demand Hook
-// Eliminates 4-8s synchronous VTF/material precache stall during map load!
-// Materials still precache lazily on first Bind() after spawn (0 ERRORs!).
+// VMaterialSystem080 Hooks:
+//   - vt[70] UncacheUnusedMaterials(bool bRecomputeStateSnapshots):
+//     FastDisconnect v4.3 forces bRecomputeStateSnapshots=false when leaving a
+//     server to Main Menu (still frees unused textures safely, skips multi-second
+//     full CTransitionTable snapshot recomputation!).
+//   - vt[71] CacheUsedMaterials(): telemetry & FastJoin coordination.
 // ---------------------------------------------------------------------------
-using FnCacheUsedMaterials = void (*)(void* self);
-static FnCacheUsedMaterials g_origCacheUsedMaterials = nullptr;
-static std::atomic<bool>    g_matSysHooked{false};
-static std::mutex           g_matSysHookMtx;
+using FnUncacheUnusedMaterials = void (*)(void* self, bool bRecomputeStateSnapshots);
+using FnCacheUsedMaterials     = void (*)(void* self);
+static FnUncacheUnusedMaterials g_origUncacheUnusedMaterials = nullptr;
+static FnCacheUsedMaterials     g_origCacheUsedMaterials     = nullptr;
+static std::atomic<bool>        g_matSysHooked{false};
+static std::mutex               g_matSysHookMtx;
+static std::atomic<uint64_t>    g_lastDisconnectTickMs{0};
+static std::atomic<bool>        g_cefDemotedActive{false};
+
+static void RestoreChromiumPriorityNow() {
+    if (!g_cefDemotedActive.exchange(false, std::memory_order_acq_rel)) return;
+    DWORD myPid = GetCurrentProcessId();
+    DWORD_PTR fullMask = g_topo.allMask;
+
+    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+    if (snap != INVALID_HANDLE_VALUE) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                if (pe.th32ParentProcessID == myPid && pe.th32ProcessID != myPid) {
+                    HANDLE hChild = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
+                    if (hChild) {
+                        SetPriorityClass(hChild, NORMAL_PRIORITY_CLASS);
+                        if (fullMask != 0) SetProcessAffinityMask(hChild, fullMask);
+                        CloseHandle(hChild);
+                    }
+                }
+            } while (Process32NextW(snap, &pe));
+        }
+        CloseHandle(snap);
+    }
+
+    static FnNtQueryInfoThread fnNtQueryThread = reinterpret_cast<FnNtQueryInfoThread>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
+    if (!fnNtQueryThread) return;
+
+    HANDLE tsnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    if (tsnap != INVALID_HANDLE_VALUE) {
+        THREADENTRY32 te{};
+        te.dwSize = sizeof(te);
+        if (Thread32First(tsnap, &te)) {
+            do {
+                if (te.th32OwnerProcessID != myPid) continue;
+                HANDLE hTh = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, te.th32ThreadID);
+                if (!hTh) continue;
+                uintptr_t startAddr = 0;
+                if (fnNtQueryThread(hTh, kThreadQuerySetWin32StartAddress, &startAddr, sizeof(startAddr), nullptr) == 0 && startAddr != 0) {
+                    if (AddressInModule(startAddr, "libcef.dll") ||
+                        AddressInModule(startAddr, "html_chromium.dll") ||
+                        AddressInModule(startAddr, "chrome_elf.dll") ||
+                        AddressInModule(startAddr, "bass.dll")) {
+                        if (fullMask != 0) SetThreadAffinityMask(hTh, fullMask);
+                        SetThreadPriority(hTh, THREAD_PRIORITY_NORMAL);
+                    }
+                }
+                CloseHandle(hTh);
+            } while (Thread32Next(tsnap, &te));
+        }
+        CloseHandle(tsnap);
+    }
+}
+
+static void Hook_UncacheUnusedMaterials(void* self, bool bRecomputeStateSnapshots) {
+    if (!g_origUncacheUnusedMaterials) return;
+    bool inDisconnect = false;
+    if (g_cfg.enable_fast_disconnect) {
+        uint64_t now = GetTickCount64();
+        uint64_t lastDisc = g_lastDisconnectTickMs.load(std::memory_order_relaxed);
+        if ((lastDisc != 0 && (now - lastDisc) < 15000ULL) ||
+            (!g_inGameClientActive.load(std::memory_order_relaxed) && g_fastJoinConnectTick.load(std::memory_order_relaxed) != 0)) {
+            inDisconnect = true;
+        }
+    }
+
+    bool useRecompute = inDisconnect ? false : bRecomputeStateSnapshots;
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    QueryPerformanceFrequency(&freq);
+    QueryPerformanceCounter(&t0);
+    g_origUncacheUnusedMaterials(self, useRecompute);
+    QueryPerformanceCounter(&t1);
+    double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+    if (inDisconnect || ms >= 80.0) {
+        TurboLog("FastDisconnect: UncacheUnusedMaterials(recompute %d->%d) completed in %.0f ms.",
+                 bRecomputeStateSnapshots ? 1 : 0, useRecompute ? 1 : 0, ms);
+    }
+}
 
 bool FastJoin_IsInProgress() {
     if (!g_fastJoinInProgress.load(std::memory_order_acquire)) return false;
@@ -1328,16 +1419,17 @@ static void TryHookMaterialSystem() {
     if (!pMat) return;
 
     void** vt = *reinterpret_cast<void***>(pMat);
-    if (!vt || !vt[71]) return;
+    if (!vt || !vt[70] || !vt[71]) return;
 
     DWORD oldProt = 0;
-    if (VirtualProtect(&vt[71], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-        g_origCacheUsedMaterials = reinterpret_cast<FnCacheUsedMaterials>(vt[71]);
+    if (VirtualProtect(&vt[70], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        g_origUncacheUnusedMaterials = reinterpret_cast<FnUncacheUnusedMaterials>(vt[70]);
+        g_origCacheUsedMaterials     = reinterpret_cast<FnCacheUsedMaterials>(vt[71]);
+        vt[70] = reinterpret_cast<void*>(Hook_UncacheUnusedMaterials);
         vt[71] = reinterpret_cast<void*>(Hook_CacheUsedMaterials);
-        VirtualProtect(&vt[71], sizeof(void*), oldProt, &oldProt);
+        VirtualProtect(&vt[70], sizeof(void*) * 2, oldProt, &oldProt);
         g_matSysHooked.store(true, std::memory_order_release);
-        TurboLog("FastJoin: Hooked VMaterialSystem080::CacheUsedMaterials (vt[71], orig=%p) for lazy on-demand map textures.",
-                 g_origCacheUsedMaterials);
+        TurboLog("FastJoin + FastDisconnect: Hooked VMaterialSystem080::UncacheUnusedMaterials (vt[70]) & CacheUsedMaterials (vt[71]).");
     }
 }
 
@@ -1878,18 +1970,93 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
     return iface;
 }
 
+static void FastDisconnect_PrepareClientLuaClose(void* L) {
+    if (!L || !g_cfg.enable_fast_disconnect) return;
+
+    // 1. Stop LuaJIT from compiling new traces during Shutdown/__gc finalizers
+    if (g_luaJIT_setmode) {
+        g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
+    }
+
+    // 2. Abort any hanging network/media loads inside server DHTML panels BEFORE lua_close()
+    //    synchronously destroys them via Chromium IPC (prevents 3-10s DarkRP disconnect freezes!).
+    if (g_lua_gettop && g_lua_settop && g_luaL_loadstring && g_lua_pcall) {
+        int savedTop = g_lua_gettop(L);
+        static const char* kStopHtmlScript =
+            "if not vgui then return end "
+            "local seen = {} "
+            "local function stopTree(p, d) "
+            "  if not p or d > 12 or seen[p] then return end "
+            "  seen[p] = true "
+            "  if p.IsValid and not p:IsValid() then return end "
+            "  if p.StopLoading then pcall(p.StopLoading, p) end "
+            "  if p.GetChildren then "
+            "    local ok, ch = pcall(p.GetChildren, p) "
+            "    if ok and type(ch) == 'table' then "
+            "      for i = 1, #ch do stopTree(ch[i], d + 1) end "
+            "    end "
+            "  end "
+            "end "
+            "if vgui.GetWorldPanel then pcall(stopTree, vgui.GetWorldPanel(), 0) end "
+            "if vgui.GetHUDPanel then pcall(stopTree, vgui.GetHUDPanel(), 0) end";
+        if (g_luaL_loadstring(L, kStopHtmlScript) == 0) {
+            g_lua_pcall(L, 0, 0, 0);
+        }
+        g_lua_settop(L, savedTop);
+    }
+
+    // 3. Pause incremental GC sweeps right before lua_close() tears down the whole state at once
+    if (g_lua_gc) {
+        g_lua_gc(L, kLUA_GCSTOP, 0);
+    }
+}
+
 static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
-    if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+    bool isClient = (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed));
+    bool isServer = (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed));
+    if (isClient) {
         g_clientLuaIface.store(nullptr, std::memory_order_release);
         g_clientEntCacheInstalledL.store(nullptr, std::memory_order_release);
         g_inGameClientActive.store(false, std::memory_order_release);
-        TurboLog("LuaJIT Turbo: Client LuaInterface closed (%p), returned to Menu fast-mode.", pLuaIface);
-    } else if (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed)) {
+        g_lastDisconnectTickMs.store(GetTickCount64(), std::memory_order_release);
+
+        if (g_cfg.enable_fast_disconnect) {
+            // Immediately un-throttle Chromium subprocesses & libcef threads BEFORE DHTML panels tear down
+            // and MainMenu Chromium repaints (fixes 5-10s disconnect IPC stall on DHTML-heavy DarkRP servers!)
+            RestoreChromiumPriorityNow();
+            void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+            FastDisconnect_PrepareClientLuaClose(L);
+        }
+        FileSystemTurbo_Invalidate();
+    } else if (isServer) {
         g_serverLuaIface.store(nullptr, std::memory_order_release);
+        if (g_cfg.enable_fast_disconnect) {
+            void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+            if (L && g_luaJIT_setmode) g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
+            if (L && g_lua_gc)         g_lua_gc(L, kLUA_GCSTOP, 0);
+        }
     } else if (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
         g_menuLuaIface.store(nullptr, std::memory_order_release);
     }
+
+    LARGE_INTEGER freq{}, t0{}, t1{};
+    if (isClient || isServer) {
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+    }
+
     g_origCloseLuaInterface(pLuaShared, pLuaIface);
+
+    if (isClient) {
+        QueryPerformanceCounter(&t1);
+        double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+        g_stats.fastdisconnect_last_ms.store(ms, std::memory_order_relaxed);
+        TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (Chromium restored, returned to Menu).", pLuaIface, ms);
+    } else if (isServer) {
+        QueryPerformanceCounter(&t1);
+        double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+        TurboLog("FastDisconnect: Server LuaInterface closed (%p) in %.0f ms.", pLuaIface, ms);
+    }
 }
 
 static void TryHookLuaShared() {
@@ -1947,11 +2114,12 @@ static void TryHookLuaShared() {
 // ---------------------------------------------------------------------------
 static void SweepThreadsAndSubprocesses() {
     DWORD myPid = GetCurrentProcessId();
-    // FastBoot Smart Scheduling: keep Chromium/CEF on full P-cores during startup so the Main Menu loads ASAP!
-    // Only demote Chromium/DHTML to E-cores + BELOW_NORMAL once the player has joined a server (CLIENT state active).
+    // FastBoot Smart Scheduling: keep Chromium/CEF on full P-cores during startup AND after disconnect!
+    // Only demote Chromium/DHTML to E-cores + BELOW_NORMAL while actively in-game (CLIENT state active).
     bool demoteCefNow = g_cfg.demote_chromium_subprocesses && g_inGameClientActive.load(std::memory_order_relaxed);
 
     if (demoteCefNow) {
+        g_cefDemotedActive.store(true, std::memory_order_release);
         HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
         if (snap != INVALID_HANDLE_VALUE) {
             PROCESSENTRY32W pe{};
@@ -1972,6 +2140,8 @@ static void SweepThreadsAndSubprocesses() {
             }
             CloseHandle(snap);
         }
+    } else if (g_cefDemotedActive.load(std::memory_order_relaxed)) {
+        RestoreChromiumPriorityNow();
     }
 
     if (!g_cfg.enable_hybrid_affinity) return;
@@ -2166,7 +2336,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v4.2] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v4.3] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
             bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),

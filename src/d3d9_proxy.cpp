@@ -187,7 +187,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v4.2 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v4.3 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -199,6 +199,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "SkipStartupWorkshop=1\n\n"
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
+        "EnableFastDisconnect=1\n"
         "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs), 2=Absurd (mapsonly speedrun)\n"
         "FastJoinMode=1\n"
         "SkipRemoteLoadingURL=1\n"
@@ -335,6 +336,7 @@ void TurboLoadConfig() {
     g_cfg.enable_skip_startup_workshop= ini.GetBool("FastBoot",  "SkipStartupWorkshop", true);
 
     g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
+    g_cfg.enable_fast_disconnect      = ini.GetBool("FastJoin",  "EnableFastDisconnect", true);
     g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 2);
     g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
@@ -344,9 +346,9 @@ void TurboLoadConfig() {
     g_cfg.enable_hotkeys              = ini.GetBool("Telemetry", "EnableHotkeys", true);
     g_cfg.stats_interval_sec          = ini.GetInt ("Telemetry", "StatsIntervalSec", 10);
 
-    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d StateCache=%d ResCache=%d Slab=%d Bone=%d HiZ=%d FS=%d Part=%d Interp=%d LuaJIT=%d)",
+    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d FastDisc=%d StateCache=%d ResCache=%d Slab=%d Bone=%d HiZ=%d FS=%d Part=%d Interp=%d LuaJIT=%d)",
              TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_borderless_fullscreen,
-             g_cfg.enable_skip_startup_workshop, g_cfg.enable_state_cache, g_cfg.enable_resource_cache,
+             g_cfg.enable_skip_startup_workshop, g_cfg.enable_fast_disconnect, g_cfg.enable_state_cache, g_cfg.enable_resource_cache,
              g_cfg.enable_slab_allocator, g_cfg.enable_bone_cache, g_cfg.enable_hiz_occlusion,
              g_cfg.enable_filesystem_cache, g_cfg.enable_particle_cull, g_cfg.enable_interp_throttle,
              g_cfg.enable_luajit_turbo);
@@ -371,6 +373,7 @@ void TurboSaveConfig() {
     wBool(L"FastBoot",  L"EnableAsyncAssetLoad",   g_cfg.enable_async_asset_load);
     wBool(L"FastBoot",  L"SkipStartupWorkshop",    g_cfg.enable_skip_startup_workshop);
     wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
+    wBool(L"FastJoin",  L"EnableFastDisconnect",   g_cfg.enable_fast_disconnect);
     {
         wchar_t mBuf[8];
         _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 2));
@@ -466,7 +469,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v4.2 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v4.3 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
