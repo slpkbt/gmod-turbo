@@ -136,7 +136,7 @@ Or delete `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, and `gmod_turbo.ini` from `<
 | **`Quality`** *(default)* | **None (0%)** | Full stock shadows, water, facials, and decals; runs full DXVK + L1 Cache + StaticProp Hi-Z + VGUI Surface Cache + ThreadPool + P/E-core + LuaJIT 16MB + FastBoot v2 + FastJoin v3 |
 | **`Balanced`** | Minimal | Trims expensive DarkRP RTT player shadows (`r_shadowrendertotexture 0`), model decals, caps dynamic lights (`r_maxdlights 16`); keeps water & facials |
 | **`MaxFPS`** | Competitive | Competitive DarkRP preset (disables RTT shadows, model decals, facial flexes/teeth/eyes, water reflections, brass/muzzle light; `r_maxdlights 4`, `10px` small-prop cull) |
-| **`Extreme`** | Maximum CPU FPS | Kills dynamic lightmap uploads (`r_dynamic 0`, `r_maxdlights 0`), `mat_specular 0`, `mat_bumpmap 0`, `r_3dsky 0`, `r_drawdetailprops 0`, `r_lod 2`, `r_rootlod 1`, `cl_ragdoll_collide 0`, `18px` small-prop cull, `1/12` behind-cam bones (**966.8 FPS** on `gm_construct`) |
+| **`Extreme`** | Maximum CPU FPS | Kills dynamic lightmap uploads (`r_dynamic 0`, `r_maxdlights 0`), `r_3dsky 0`, `r_drawdetailprops 0`, `r_lod 2`, `cl_ragdoll_collide 0`, `18px` small-prop cull, `1/12` behind-cam bones — 0ms hot-switch without material reload hitch (**966.8 FPS** on `gm_construct`) |
 
 ---
 

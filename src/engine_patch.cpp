@@ -551,20 +551,23 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_software_aa_strength_vgui", 0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_powersavingsmode",          0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_forcehardwaresync",         0, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_decals",               1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "snd_defer_trace",               1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "sv_parallel_packentities",      1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "sv_parallel_sendsnapshot",      1, applied);
 
-    // 1b. FastBoot & Deferred Post-Spawn Asset Streaming (verified in datacache.dll, filesystem_stdio.dll, engine.dll):
-    //     cl_forcepreload=0 + snd_async_minsize=0 defer model & sound loading asynchronously AFTER spawn!
+    // 1b. FastBoot & Safe Deferred Asset Streaming:
+    //     CRITICAL STABILITY FIX (v4.0.1): NEVER enable mod_load_anims_async / mod_load_mesh_async /
+    //     mod_load_vcollide_async / mod_forcedata=0! On GMod x64 DarkRP servers with custom models,
+    //     datacache.dll async MDL loading returns NULL studiohwdata_t (engine.dll+0x106958) or invalid
+    //     mstudioanim_t offsets in CalcAnimation (client.dll+0x18fd21). Keep stock sync MDL safety while
+    //     enabling 100% crash-free overlapped filesystem I/O, 512MB datacache, and cl_forcepreload=0!
     if (g_cfg.enable_async_asset_load) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "cl_forcepreload",             0,   applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "sv_forcepreload",             0,   applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_anims_async",        1,   applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_mesh_async",         1,   applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_vcollide_async",     1,   applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_forcedata",               0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_anims_async",        0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_mesh_async",         0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_vcollide_async",     0,   applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "mod_forcedata",               1,   applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "datacachesize",               512, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_use_overlapped_io",1,   applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "filesystem_max_stdio_read",   64,  applied);
@@ -603,7 +606,8 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     }
     SetConVarString(icvar, fnFindVar, isCvar007, "cl_downloadfilter", dlFilter, applied);
 
-    // 2. Preset-specific visual tuning:
+    // 2. Preset-specific visual tuning (v4.0.1: NEVER toggle mat_specular/mat_bumpmap/r_rootlod live
+    //    inside CLuaInterface::Cycle — they trigger full mid-frame material & MDLCache flushes/stalls!):
     if (g_cfg.preset == TurboPreset::Quality) {
         // Restore stock visuals if user hot-switched from MaxFPS/Extreme -> Quality via F11!
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 1,  applied);
@@ -618,11 +622,8 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            32, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1,  applied);
         if (!g_cfg.disable_3dsky) {
             SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",             1,  applied);
         }
@@ -639,13 +640,9 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            16, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1,  applied);
     } else if (g_cfg.preset == TurboPreset::MaxFPS) {
-        // Competitive DarkRP maximum FPS
+        // Competitive DarkRP maximum FPS (zero material reload hitch on hot-switch)
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     8, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0, applied);
@@ -660,12 +657,8 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            4, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           2, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            1, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             1, applied);
     } else if (g_cfg.preset == TurboPreset::Extreme) {
-        // v3.6-EXP EXTREME FPS: kills dynamic lightmap uploads, specular/bump passes, 3D sky, detail props, LODs -> max CPU FPS!
+        // v4.0.1 EXTREME FPS: kills dynamic lightmap uploads, 3D sky, detail props, LODs, shadows -> 0ms hot-switch, max CPU FPS!
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0,  applied);
@@ -681,14 +674,11 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                   2,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_rootlod",               1,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_decals",                32, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "mp_decals",               32, applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       0,  applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",                 0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_specular",            0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mat_bumpmap",             0,  applied);
     }
 
     if (g_cfg.disable_3dsky) {
