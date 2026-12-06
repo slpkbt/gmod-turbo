@@ -108,6 +108,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "SkipFastDLSounds=0\n\n"
         "[Render]\n"
         "UseDXVK=1\n"
+        "BorderlessFullscreen=1\n"
         "EnableStateCache=1\n"
         "EnableShaderConstCache=1\n"
         "EnableResourceCache=1\n\n"
@@ -185,6 +186,7 @@ void TurboLoadConfig() {
     }
 
     g_cfg.use_dxvk                    = ReadIniBool(iniPath, L"Render",    L"UseDXVK", true);
+    g_cfg.enable_borderless_fullscreen= ReadIniBool(iniPath, L"Render",    L"BorderlessFullscreen", true);
     g_cfg.enable_state_cache          = ReadIniBool(iniPath, L"Render",    L"EnableStateCache", true);
     g_cfg.enable_shader_const_cache   = ReadIniBool(iniPath, L"Render",    L"EnableShaderConstCache", true);
     g_cfg.enable_resource_cache       = ReadIniBool(iniPath, L"Render",    L"EnableResourceCache", true);
@@ -277,6 +279,7 @@ void TurboSaveConfig() {
     wBool(L"FastJoin",  L"SkipFastDLSounds",       g_cfg.skip_fastdl_sounds);
 
     wBool(L"Render",    L"UseDXVK",                g_cfg.use_dxvk);
+    wBool(L"Render",    L"BorderlessFullscreen",   g_cfg.enable_borderless_fullscreen);
     wBool(L"Render",    L"EnableStateCache",       g_cfg.enable_state_cache);
     wBool(L"Render",    L"EnableShaderConstCache", g_cfg.enable_shader_const_cache);
     wBool(L"Render",    L"EnableResourceCache",    g_cfg.enable_resource_cache);
@@ -652,11 +655,89 @@ static FnResetEx            g_origResetEx           = nullptr;
 
 static HWND g_deviceFocusHwnd = nullptr;
 
+// ---------------------------------------------------------------------------
+// Zero-Flicker Borderless Fullscreen Helper (CreateDevice / CreateDeviceEx / Reset / ResetEx)
+// Converts Exclusive Fullscreen (pp->Windowed == FALSE) into a native-resolution
+// borderless WS_POPUP window so the monitor never performs a 1-2s black-screen
+// display-mode switch on launch or Alt-Tab!
+// ---------------------------------------------------------------------------
+static bool PrepareBorderlessPresentParams(HWND focusWnd, const D3DPRESENT_PARAMETERS* ppIn,
+                                           D3DPRESENT_PARAMETERS& ppOut, D3DDISPLAYMODEEX*& modeInOut,
+                                           const char* callerTag) {
+    if (!ppIn) return false;
+    ppOut = *ppIn;
+    if (!g_cfg.enable_borderless_fullscreen) return false;
+
+    HWND hWnd = ppOut.hDeviceWindow ? ppOut.hDeviceWindow : focusWnd;
+    if (!hWnd || !IsWindow(hWnd)) return false;
+
+    int monX = 0, monY = 0;
+    DWORD monW = 0, monH = 0;
+    HMONITOR hMon = MonitorFromWindow(hWnd, MONITOR_DEFAULTTOPRIMARY);
+    MONITORINFOEXW mi{};
+    mi.cbSize = sizeof(mi);
+    if (hMon && GetMonitorInfoW(hMon, &mi)) {
+        monX = mi.rcMonitor.left;
+        monY = mi.rcMonitor.top;
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        if (EnumDisplaySettingsW(mi.szDevice, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+            monW = dm.dmPelsWidth;
+            monH = dm.dmPelsHeight;
+        } else {
+            monW = static_cast<DWORD>(mi.rcMonitor.right - mi.rcMonitor.left);
+            monH = static_cast<DWORD>(mi.rcMonitor.bottom - mi.rcMonitor.top);
+        }
+    }
+    if (monW < 640 || monH < 480) return false;
+
+    auto applyPopupStyle = [&]() {
+        LONG_PTR style   = GetWindowLongPtrW(hWnd, GWL_STYLE);
+        LONG_PTR exStyle = GetWindowLongPtrW(hWnd, GWL_EXSTYLE);
+        LONG_PTR newStyle = (style & ~(WS_CAPTION | WS_THICKFRAME | WS_MINIMIZEBOX | WS_MAXIMIZEBOX | WS_SYSMENU | WS_BORDER))
+                          | WS_POPUP | WS_VISIBLE;
+        LONG_PTR newEx = exStyle & ~(WS_EX_DLGMODALFRAME | WS_EX_CLIENTEDGE | WS_EX_STATICEDGE | WS_EX_WINDOWEDGE);
+        if (newStyle != style)   SetWindowLongPtrW(hWnd, GWL_STYLE, newStyle);
+        if (newEx    != exStyle) SetWindowLongPtrW(hWnd, GWL_EXSTYLE, newEx);
+        SetWindowPos(hWnd, HWND_TOP, monX, monY, static_cast<int>(monW), static_cast<int>(monH),
+                     SWP_NOOWNERZORDER | SWP_FRAMECHANGED | SWP_SHOWWINDOW);
+    };
+
+    if (!ppOut.Windowed) {
+        UINT reqW = ppOut.BackBufferWidth;
+        UINT reqH = ppOut.BackBufferHeight;
+        ppOut.Windowed = TRUE;
+        ppOut.FullScreen_RefreshRateInHz = 0; // Required by D3D9 spec when Windowed == TRUE
+        if (ppOut.BackBufferWidth == 0 || ppOut.BackBufferHeight == 0) {
+            ppOut.BackBufferWidth  = monW;
+            ppOut.BackBufferHeight = monH;
+        }
+        modeInOut = nullptr; // Required by D3D9Ex spec when Windowed == TRUE
+        applyPopupStyle();
+        TurboLog("BorderlessFullscreen [%s]: Converted Exclusive Fullscreen (%ux%u) -> Borderless Windowed (%lux%lu at %d,%d) — zero black-screen flicker!",
+                 callerTag, reqW, reqH, static_cast<unsigned long>(monW), static_cast<unsigned long>(monH), monX, monY);
+        return true;
+    }
+
+    // Already windowed (e.g. via injected -windowed -noborder): ensure pixel-exact borderless placement if native size
+    if (ppOut.BackBufferWidth == monW && ppOut.BackBufferHeight == monH) {
+        applyPopupStyle();
+    }
+    return false;
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     LoadingHud_OnReset();
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
     g_cache.Invalidate();
+    if (pp && g_cfg.enable_borderless_fullscreen) {
+        D3DPRESENT_PARAMETERS localPp{};
+        D3DDISPLAYMODEEX* dummyMode = nullptr;
+        PrepareBorderlessPresentParams(g_deviceFocusHwnd, pp, localPp, dummyMode, "Reset");
+        return g_origReset(dev, &localPp);
+    }
     return g_origReset(dev, pp);
 }
 
@@ -665,6 +746,12 @@ static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESEN
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
     g_cache.Invalidate();
+    if (pp && g_cfg.enable_borderless_fullscreen) {
+        D3DPRESENT_PARAMETERS localPp{};
+        D3DDISPLAYMODEEX* localMode = mode;
+        PrepareBorderlessPresentParams(g_deviceFocusHwnd, pp, localPp, localMode, "ResetEx");
+        return g_origResetEx(dev, &localPp, localMode);
+    }
     return g_origResetEx(dev, pp, mode);
 }
 
@@ -1102,9 +1189,16 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateDevice(
     IDirect3D9* d3d, UINT adapter, D3DDEVTYPE devType, HWND focusWnd,
     DWORD behaviorFlags, D3DPRESENT_PARAMETERS* pp, IDirect3DDevice9** ppDev)
 {
-    HRESULT hr = g_origCreateDevice(d3d, adapter, devType, focusWnd, behaviorFlags, pp, ppDev);
+    D3DPRESENT_PARAMETERS localPp{};
+    D3DPRESENT_PARAMETERS* usePp = pp;
+    if (pp && g_cfg.enable_borderless_fullscreen) {
+        D3DDISPLAYMODEEX* dummyMode = nullptr;
+        PrepareBorderlessPresentParams(focusWnd, pp, localPp, dummyMode, "CreateDevice");
+        usePp = &localPp;
+    }
+    HRESULT hr = g_origCreateDevice(d3d, adapter, devType, focusWnd, behaviorFlags, usePp, ppDev);
     if (SUCCEEDED(hr) && ppDev && *ppDev) {
-        g_deviceFocusHwnd = (pp && pp->hDeviceWindow) ? pp->hDeviceWindow : focusWnd;
+        g_deviceFocusHwnd = (usePp && usePp->hDeviceWindow) ? usePp->hDeviceWindow : focusWnd;
         HookDeviceVTable(*ppDev, false);
     }
     return hr;
@@ -1114,9 +1208,16 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateDeviceEx(
     IDirect3D9Ex* d3d, UINT adapter, D3DDEVTYPE devType, HWND focusWnd,
     DWORD behaviorFlags, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode, IDirect3DDevice9Ex** ppDev)
 {
-    HRESULT hr = g_origCreateDeviceEx(d3d, adapter, devType, focusWnd, behaviorFlags, pp, mode, ppDev);
+    D3DPRESENT_PARAMETERS localPp{};
+    D3DPRESENT_PARAMETERS* usePp = pp;
+    D3DDISPLAYMODEEX* useMode = mode;
+    if (pp && g_cfg.enable_borderless_fullscreen) {
+        PrepareBorderlessPresentParams(focusWnd, pp, localPp, useMode, "CreateDeviceEx");
+        usePp = &localPp;
+    }
+    HRESULT hr = g_origCreateDeviceEx(d3d, adapter, devType, focusWnd, behaviorFlags, usePp, useMode, ppDev);
     if (SUCCEEDED(hr) && ppDev && *ppDev) {
-        g_deviceFocusHwnd = (pp && pp->hDeviceWindow) ? pp->hDeviceWindow : focusWnd;
+        g_deviceFocusHwnd = (usePp && usePp->hDeviceWindow) ? usePp->hDeviceWindow : focusWnd;
         HookDeviceVTable(*ppDev, true);
     }
     return hr;

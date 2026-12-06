@@ -22,8 +22,8 @@ namespace {
 
 static constexpr int kMenuW = 468;
 static constexpr int kMenuH = 696;
-static constexpr int kRowH  = 24;
-static constexpr int kNumItems = 23;
+static constexpr int kRowH  = 23;
+static constexpr int kNumItems = 24;
 static constexpr int kLiveCount = 19;
 
 struct MenuVertex {
@@ -248,8 +248,9 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"FastJoin Mode (Speedrun)",       false },
     { L"FastJoin: Skip Remote LoadingURL",false },
     { L"Loading Telemetry HUD",          false },
-    // 19..22: Boot-only patches (saved to INI, applied on restart)
+    // 19..23: Boot-only patches (saved to INI, applied on restart)
     { L"DXVK 3.2 Vulkan Backend",        true  },
+    { L"Borderless Fullscreen (No Flicker)", true },
     { L"Tier0 256MB Slab Allocator",     true  },
     { L"ThreadPool 3 -> 8 Unlock",       true  },
     { L"FastBoot NVMe Page Prewarm",     true  },
@@ -281,9 +282,9 @@ struct TurboMenuRenderer {
     // Exact Y coordinate of each item row inside the 468x696 card
     int RowY(int idx) const {
         if (idx < kLiveCount) {
-            return 60 + idx * kRowH;                    // Live section: 60..516
+            return 58 + idx * kRowH;                    // Live section: 58..495
         }
-        return 540 + (idx - kLiveCount) * kRowH;        // Boot-only section: 540..636
+        return 519 + (idx - kLiveCount) * kRowH;        // Boot-only section: 519..634
     }
 
     bool GetItemBool(int idx) const {
@@ -307,9 +308,10 @@ struct TurboMenuRenderer {
             case 17: return g_cfg.skip_remote_loadingurl;
             case 18: return g_cfg.show_loading_hud;
             case 19: return g_cfg.use_dxvk;
-            case 20: return g_cfg.enable_slab_allocator;
-            case 21: return g_cfg.enable_threadpool_unlock;
-            case 22: return g_cfg.enable_fast_boot;
+            case 20: return g_cfg.enable_borderless_fullscreen;
+            case 21: return g_cfg.enable_slab_allocator;
+            case 22: return g_cfg.enable_threadpool_unlock;
+            case 23: return g_cfg.enable_fast_boot;
             default: return true;
         }
     }
@@ -348,9 +350,10 @@ struct TurboMenuRenderer {
             case 17: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
             case 18: g_cfg.show_loading_hud            = !g_cfg.show_loading_hud; break;
             case 19: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
-            case 20: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
-            case 21: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
-            case 22: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
+            case 20: g_cfg.enable_borderless_fullscreen= !g_cfg.enable_borderless_fullscreen; restartPending = true; break;
+            case 21: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
+            case 22: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
+            case 23: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
             default: return;
         }
         TurboSaveConfig();
@@ -453,11 +456,11 @@ struct TurboMenuRenderer {
         canvas.DrawTextMask(canvas.fSection, L"LIVE PATCHES  (INSTANT — NO RESTART)", 16, 44, 300, 14,
                             DT_LEFT | DT_VCENTER, 56, 189, 248);
 
-        // Render all 23 items
+        // Render all 24 items
         for (int i = 0; i < kNumItems; ++i) {
             if (i == kLiveCount) {
-                canvas.FillRect(12, 519, kMenuW - 24, 1, 148, 163, 184, 42);
-                canvas.DrawTextMask(canvas.fSection, L"BOOT-ONLY PATCHES  (APPLIED ON RESTART)", 16, 523, 340, 14,
+                canvas.FillRect(12, 499, kMenuW - 24, 1, 148, 163, 184, 42);
+                canvas.DrawTextMask(canvas.fSection, L"BOOT-ONLY PATCHES  (APPLIED ON RESTART)", 16, 503, 340, 14,
                                     DT_LEFT | DT_VCENTER, 251, 191, 36);
             }
 
@@ -515,7 +518,7 @@ struct TurboMenuRenderer {
             } else if (i == 16) {
                 double js = g_stats.fastjoin_last_sec.load(std::memory_order_relaxed);
                 if (js > 0.1) _snwprintf(meta, 40, L"last %.1fs", js);
-            } else if (i == 20) {
+            } else if (i == 21) {
                 uint64_t a = g_stats.slab_alloc_hits.load(std::memory_order_relaxed);
                 if (a > 0) { wchar_t n[16]; FormatShortCount(n, 16, a); _snwprintf(meta, 40, L"%ls allocs", n); }
             }

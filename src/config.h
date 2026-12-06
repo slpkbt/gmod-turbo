@@ -20,6 +20,7 @@ struct TurboConfig {
 
     // Rendering backend
     bool use_dxvk = true;
+    bool enable_borderless_fullscreen = true; // v4.1: Native-res borderless windowed (zero black-screen mode switch & instant Alt-Tab)
     bool enable_state_cache = true;
     bool enable_shader_const_cache = true;
     bool enable_resource_cache = true; // v3.2: SetTexture/VS/PS/Decl/Stream/Indices/ConstB cache

@@ -57,6 +57,45 @@ void FastBoot_InjectCommandLine() {
             ++added;
         }
     }
+
+    // Borderless Fullscreen (native monitor resolution, zero black-screen exclusive mode switch & instant Alt-Tab):
+    // Only inject if user didn't explicitly pass -fullscreen / -windowed / -sw in Steam Launch Options.
+    if (g_cfg.enable_borderless_fullscreen &&
+        fnFind(pCmd, "-fullscreen") == 0 &&
+        fnFind(pCmd, "-full") == 0) {
+        DEVMODEW dm{};
+        dm.dmSize = sizeof(dm);
+        DWORD natW = 0, natH = 0;
+        if (EnumDisplaySettingsW(nullptr, ENUM_CURRENT_SETTINGS, &dm) &&
+            dm.dmPelsWidth >= 640 && dm.dmPelsHeight >= 480) {
+            natW = dm.dmPelsWidth;
+            natH = dm.dmPelsHeight;
+        }
+        if (fnFind(pCmd, "-windowed") == 0 && fnFind(pCmd, "-sw") == 0 && fnFind(pCmd, "-startwindowed") == 0) {
+            fnAppend(pCmd, "-windowed", nullptr);
+            if (!addedList.empty()) addedList += ' ';
+            addedList += "-windowed";
+            ++added;
+        }
+        if (fnFind(pCmd, "-noborder") == 0) {
+            fnAppend(pCmd, "-noborder", nullptr);
+            if (!addedList.empty()) addedList += ' ';
+            addedList += "-noborder";
+            ++added;
+        }
+        if (natW > 0 && natH > 0 && fnFind(pCmd, "-w") == 0 && fnFind(pCmd, "-width") == 0 &&
+            fnFind(pCmd, "-h") == 0 && fnFind(pCmd, "-height") == 0) {
+            char wBuf[16], hBuf[16];
+            snprintf(wBuf, sizeof(wBuf), "%lu", static_cast<unsigned long>(natW));
+            snprintf(hBuf, sizeof(hBuf), "%lu", static_cast<unsigned long>(natH));
+            fnAppend(pCmd, "-w", wBuf);
+            fnAppend(pCmd, "-h", hBuf);
+            addedList += " -w "; addedList += wBuf;
+            addedList += " -h "; addedList += hBuf;
+            added += 2;
+        }
+    }
+
     if (added > 0) {
         TurboLog("FastBoot v2: Injected %d startup flags into tier0 CommandLine(): %s", added, addedList.c_str());
     }
