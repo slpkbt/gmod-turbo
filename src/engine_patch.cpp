@@ -1326,6 +1326,7 @@ static void Hook_UncacheUnusedMaterials(void* self, bool bRecomputeStateSnapshot
     if (inDisconnect || ms >= 80.0) {
         TurboLog("FastDisconnect: UncacheUnusedMaterials(recompute %d->%d) completed in %.0f ms.",
                  bRecomputeStateSnapshots ? 1 : 0, useRecompute ? 1 : 0, ms);
+        TurboLogFlush();
     }
 }
 
@@ -1970,6 +1971,11 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
     return iface;
 }
 
+// FastDisconnect v4.3: prepare Client lua_State before lua_close() destroys all objects.
+// NOTE: NEVER invoke vgui.* / Source C++ bindings here! During CHLClient::LevelShutdown(),
+// client.dll has ALREADY destroyed CClientVGUI / WorldPanel singletons before CloseLuaInterface(),
+// so calling vgui.GetWorldPanel() here segfaults inside client.dll.
+// Pure LuaJIT C API calls (luaJIT_setmode / lua_gc) are 100% self-contained and safe.
 static void FastDisconnect_PrepareClientLuaClose(void* L) {
     if (!L || !g_cfg.enable_fast_disconnect) return;
 
@@ -1978,34 +1984,7 @@ static void FastDisconnect_PrepareClientLuaClose(void* L) {
         g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
     }
 
-    // 2. Abort any hanging network/media loads inside server DHTML panels BEFORE lua_close()
-    //    synchronously destroys them via Chromium IPC (prevents 3-10s DarkRP disconnect freezes!).
-    if (g_lua_gettop && g_lua_settop && g_luaL_loadstring && g_lua_pcall) {
-        int savedTop = g_lua_gettop(L);
-        static const char* kStopHtmlScript =
-            "if not vgui then return end "
-            "local seen = {} "
-            "local function stopTree(p, d) "
-            "  if not p or d > 12 or seen[p] then return end "
-            "  seen[p] = true "
-            "  if p.IsValid and not p:IsValid() then return end "
-            "  if p.StopLoading then pcall(p.StopLoading, p) end "
-            "  if p.GetChildren then "
-            "    local ok, ch = pcall(p.GetChildren, p) "
-            "    if ok and type(ch) == 'table' then "
-            "      for i = 1, #ch do stopTree(ch[i], d + 1) end "
-            "    end "
-            "  end "
-            "end "
-            "if vgui.GetWorldPanel then pcall(stopTree, vgui.GetWorldPanel(), 0) end "
-            "if vgui.GetHUDPanel then pcall(stopTree, vgui.GetHUDPanel(), 0) end";
-        if (g_luaL_loadstring(L, kStopHtmlScript) == 0) {
-            g_lua_pcall(L, 0, 0, 0);
-        }
-        g_lua_settop(L, savedTop);
-    }
-
-    // 3. Pause incremental GC sweeps right before lua_close() tears down the whole state at once
+    // 2. Pause incremental GC sweeps right before lua_close() tears down the whole state at once
     if (g_lua_gc) {
         g_lua_gc(L, kLUA_GCSTOP, 0);
     }
@@ -2052,10 +2031,12 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         g_stats.fastdisconnect_last_ms.store(ms, std::memory_order_relaxed);
         TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (Chromium restored, returned to Menu).", pLuaIface, ms);
+        TurboLogFlush();
     } else if (isServer) {
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         TurboLog("FastDisconnect: Server LuaInterface closed (%p) in %.0f ms.", pLuaIface, ms);
+        TurboLogFlush();
     }
 }
 

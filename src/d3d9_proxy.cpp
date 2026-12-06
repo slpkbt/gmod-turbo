@@ -73,7 +73,7 @@ void TurboLog(const char* fmt, ...) {
     LeaveCriticalSection(&g_logCs);
 }
 
-static void TurboLogFlush() {
+void TurboLogFlush() {
     if (!g_logReady || !g_logFile) return;
     EnterCriticalSection(&g_logCs);
     fflush(g_logFile);

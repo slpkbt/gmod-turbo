@@ -80,7 +80,7 @@ struct TurboConfig {
 
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
-    bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, abort DHTML loads, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
+    bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs), 2=Absurd (Hyper + mapsonly speedrun)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional in Normal/Hyper; Absurd forces mapsonly)
@@ -174,6 +174,7 @@ const char* TurboPresetName(TurboPreset p);
 const char* FastJoinModeName(int mode);
 void TurboLogInit();
 void TurboLog(const char* fmt, ...);
+void TurboLogFlush();
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
 void TurboSaveConfig();
