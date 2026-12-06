@@ -81,9 +81,9 @@ struct TurboConfig {
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
     bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
-    int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs), 2=Absurd (Hyper + mapsonly speedrun)
+    int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
-    bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional in Normal/Hyper; Absurd forces mapsonly)
+    bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional; default keeps cl_downloadfilter all so 0 ERRORs)
 
     // Telemetry & hotkeys
     bool log_stats = true;
@@ -129,6 +129,7 @@ struct TurboStats {
     std::atomic<uint64_t> fastjoin_workshop_bursts{0};
     std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<double>   fastdisconnect_last_ms{0.0};
+    std::atomic<uint64_t> fastdisconnect_async_cancels{0};
     std::atomic<uint64_t> prewarmed_mb{0};
     std::atomic<double>   prewarm_ms{0.0};
     std::atomic<uint32_t> fastboot_addons_skipped{0};

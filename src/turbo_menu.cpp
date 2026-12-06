@@ -347,7 +347,7 @@ struct TurboMenuRenderer {
             case 14: g_cfg.enable_async_lua_cache      = !g_cfg.enable_async_lua_cache; break;
             case 15: g_cfg.enable_server_browser_turbo = !g_cfg.enable_server_browser_turbo; break;
             case 16:
-                g_cfg.fastjoin_mode = (g_cfg.fastjoin_mode + (dir >= 0 ? 1 : 2)) % 3;
+                g_cfg.fastjoin_mode = (g_cfg.fastjoin_mode == 0) ? 1 : 0;
                 g_cfg.enable_fast_join = true;
                 EnginePatch_RequestApplyCVars();
                 break;
@@ -554,11 +554,11 @@ struct TurboMenuRenderer {
                 canvas.StrokeRect(374, ry + 2, 76, 18, pr, pg, pb, 160);
                 canvas.DrawTextMask(canvas.fBadge, pname, 374, ry + 2, 76, 18, DT_CENTER | DT_VCENTER, pr, pg, pb);
             } else if (i == 16) {
-                // FastJoin speed mode selector pill (NORMAL / HYPER / ABSURD)
-                const wchar_t* mname = L"NORMAL";
-                uint8_t mr = 74, mg = 222, mb = 128;
-                if (g_cfg.fastjoin_mode == 1)      { mname = L"HYPER";  mr = 56;  mg = 189; mb = 248; }
-                else if (g_cfg.fastjoin_mode >= 2) { mname = L"ABSURD"; mr = 244; mg = 114; mb = 182; }
+                // FastJoin speed mode selector pill (NORMAL / HYPER — 0 ERRORs!)
+                const wchar_t* mname = (g_cfg.fastjoin_mode >= 1) ? L"HYPER" : L"NORMAL";
+                uint8_t mr = (g_cfg.fastjoin_mode >= 1) ? 56  : 74;
+                uint8_t mg = (g_cfg.fastjoin_mode >= 1) ? 189 : 222;
+                uint8_t mb = (g_cfg.fastjoin_mode >= 1) ? 248 : 128;
                 canvas.FillRect(374, ry + 2, 76, 18, 20, 32, 50, 240);
                 canvas.StrokeRect(374, ry + 2, 76, 18, mr, mg, mb, 180);
                 canvas.DrawTextMask(canvas.fBadge, mname, 374, ry + 2, 76, 18, DT_CENTER | DT_VCENTER, mr, mg, mb);

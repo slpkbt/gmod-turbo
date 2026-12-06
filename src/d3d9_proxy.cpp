@@ -200,7 +200,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
         "EnableFastDisconnect=1\n"
-        "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs), 2=Absurd (mapsonly speedrun)\n"
+        "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs)\n"
         "FastJoinMode=1\n"
         "SkipRemoteLoadingURL=1\n"
         "SkipFastDLSounds=0\n\n"
@@ -337,7 +337,7 @@ void TurboLoadConfig() {
 
     g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
     g_cfg.enable_fast_disconnect      = ini.GetBool("FastJoin",  "EnableFastDisconnect", true);
-    g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 2);
+    g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 1);
     g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
 
@@ -376,7 +376,7 @@ void TurboSaveConfig() {
     wBool(L"FastJoin",  L"EnableFastDisconnect",   g_cfg.enable_fast_disconnect);
     {
         wchar_t mBuf[8];
-        _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 2));
+        _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 1));
         WritePrivateProfileStringW(L"FastJoin", L"FastJoinMode", mBuf, iniPath);
     }
     wBool(L"FastJoin",  L"SkipRemoteLoadingURL",   g_cfg.skip_remote_loadingurl);

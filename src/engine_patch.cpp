@@ -706,12 +706,9 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         }
     }
     SetConVarInt(icvar, fnFindVar, isCvar007, "cl_enable_loadingurl", g_cfg.skip_remote_loadingurl ? 0 : 1, applied);
-    const char* dlFilter = "all";
-    if (g_cfg.enable_fast_join && g_cfg.fastjoin_mode >= 2) {
-        dlFilter = "mapsonly"; // Absurd mode: mount/download ONLY the map before spawn!
-    } else if (g_cfg.skip_fastdl_sounds) {
-        dlFilter = "nosounds";
-    }
+    // Always keep cl_downloadfilter=all (or nosounds if opted in) so client.dll NEVER skips server Workshop addons!
+    // (cl_downloadfilter=mapsonly causes client.dll WorkshopDL to skip every non-map addon -> red ERRORs!)
+    const char* dlFilter = g_cfg.skip_fastdl_sounds ? "nosounds" : "all";
     SetConVarString(icvar, fnFindVar, isCvar007, "cl_downloadfilter", dlFilter, applied);
 
     // 2. Preset-specific visual tuning (v4.0.1: NEVER toggle mat_specular/mat_bumpmap/r_rootlod live
@@ -1971,6 +1968,164 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
     return iface;
 }
 
+// ---------------------------------------------------------------------------
+// FastDisconnect v4.3: Non-Blocking ILuaThreadedCall::Cancel() for client.dll
+//   Root cause of 10+ second disconnect freezes on DarkRP servers:
+//   During CLuaInterface::Shutdown(), GMod calls Cancel() (vt[3] on the
+//   ILuaThreadedCall sub-vtable at offset +0x20) on every in-flight
+//   CLuaCurlHTTPRequest (http.Fetch/Post) and CPlaySoundThread (sound.PlayURL).
+//   Stock Cancel() calls Bootil::Threads::Thread::Join() -> WaitForSingleObject(INFINITE)
+//   on the Main Thread until blocked/dead curl/BASS connections hit their 10s timeout!
+//   Both destructors (~CLuaCurlHTTPRequest & ~CPlaySoundThread) are 100% pure
+//   C++/libcurl/BASS cleanup with ZERO touches to lua_State/CLuaInterface/VGUI.
+//   So we set the cancel flag immediately on Main Thread and offload Join()+delete
+//   to a detached background thread -> disconnect returns to Main Menu in < 0.1s!
+// ---------------------------------------------------------------------------
+using FnThreadedCallCancel = void (*)(void* self);
+static FnThreadedCallCancel g_origCurlHttpCancel  = nullptr;
+static FnThreadedCallCancel g_origPlaySoundCancel = nullptr;
+static std::atomic<bool>    g_fastDiscCallsHooked{false};
+static std::mutex           g_fastDiscHookMtx;
+
+static void** FindRttiVTableWithOffset(HMODULE hMod, const char* rttiName, uint32_t voff) {
+    if (!hMod || !rttiName) return nullptr;
+    auto* base = reinterpret_cast<const uint8_t*>(hMod);
+    auto* dos  = reinterpret_cast<const IMAGE_DOS_HEADER*>(base);
+    if (dos->e_magic != IMAGE_DOS_SIGNATURE) return nullptr;
+    auto* nt   = reinterpret_cast<const IMAGE_NT_HEADERS*>(base + dos->e_lfanew);
+    if (nt->Signature != IMAGE_NT_SIGNATURE) return nullptr;
+
+    size_t imgSize = nt->OptionalHeader.SizeOfImage;
+    size_t nameLen = std::strlen(rttiName);
+    const uint8_t* tdNamePtr = nullptr;
+    auto* sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && !tdNamePtr; ++i, ++sec) {
+        if (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) continue;
+        const uint8_t* sStart = base + sec->VirtualAddress;
+        size_t sLen = sec->Misc.VirtualSize;
+        if (sLen < nameLen + 1) continue;
+        for (size_t off = 0; off + nameLen < sLen; ++off) {
+            if (sStart[off] == '.' && sStart[off + 1] == '?' &&
+                std::memcmp(sStart + off, rttiName, nameLen + 1) == 0) {
+                tdNamePtr = sStart + off;
+                break;
+            }
+        }
+    }
+    if (!tdNamePtr) return nullptr;
+
+    uint32_t tdRva = static_cast<uint32_t>((tdNamePtr - base) - 16);
+    uint32_t colPat[4] = { 1u, voff, 0u, tdRva };
+    const uint8_t* colPtr = nullptr;
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections && !colPtr; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_READ) == 0 ||
+            (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+        const uint8_t* sStart = base + sec->VirtualAddress;
+        size_t sLen = sec->Misc.VirtualSize;
+        for (size_t off = 0; off + 16 <= sLen; off += 4) {
+            if (std::memcmp(sStart + off, colPat, 16) == 0) {
+                colPtr = sStart + off;
+                break;
+            }
+        }
+    }
+    if (!colPtr) return nullptr;
+
+    uintptr_t colVa = reinterpret_cast<uintptr_t>(colPtr);
+    uintptr_t bVa   = reinterpret_cast<uintptr_t>(base);
+    sec = IMAGE_FIRST_SECTION(nt);
+    for (WORD i = 0; i < nt->FileHeader.NumberOfSections; ++i, ++sec) {
+        if ((sec->Characteristics & IMAGE_SCN_MEM_READ) == 0 ||
+            (sec->Characteristics & IMAGE_SCN_MEM_EXECUTE) != 0) continue;
+        const uint8_t* sStart = base + sec->VirtualAddress;
+        size_t sLen = sec->Misc.VirtualSize;
+        for (size_t off = 0; off + 16 <= sLen; off += 8) {
+            uintptr_t v = *reinterpret_cast<const uintptr_t*>(sStart + off);
+            if (v == colVa) {
+                uintptr_t fn0 = *reinterpret_cast<const uintptr_t*>(sStart + off + 8);
+                if (fn0 >= bVa && fn0 < bVa + imgSize) {
+                    return reinterpret_cast<void**>(const_cast<uint8_t*>(sStart + off + 8));
+                }
+            }
+        }
+    }
+    return nullptr;
+}
+
+static void Hook_CurlHttp_Cancel(void* self) {
+    if (!g_origCurlHttpCancel) return;
+    if (!self || !g_cfg.enable_fast_disconnect || !g_running.load(std::memory_order_acquire)) {
+        g_origCurlHttpCancel(self);
+        return;
+    }
+    // Mirror stock `xchg byte ptr [rcx + 0xa], 1` immediately so curl starts aborting right away
+    __atomic_exchange_n(reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(self) + 0x0a), static_cast<uint8_t>(1), __ATOMIC_SEQ_CST);
+    g_stats.fastdisconnect_async_cancels.fetch_add(1, std::memory_order_relaxed);
+    FnThreadedCallCancel orig = g_origCurlHttpCancel;
+    try {
+        std::thread([orig, self]() { orig(self); }).detach();
+    } catch (...) {
+        orig(self);
+    }
+}
+
+static void Hook_PlaySound_Cancel(void* self) {
+    if (!g_origPlaySoundCancel) return;
+    if (!self || !g_cfg.enable_fast_disconnect || !g_running.load(std::memory_order_acquire)) {
+        g_origPlaySoundCancel(self);
+        return;
+    }
+    // Signal Bootil::Threads::Thread m_bWantsToClose = 1 on base object (self - 0x20)
+    uintptr_t baseObj = reinterpret_cast<uintptr_t>(self) - 0x20;
+    *reinterpret_cast<volatile uint8_t*>(baseObj + 0x19) = 1;
+    g_stats.fastdisconnect_async_cancels.fetch_add(1, std::memory_order_relaxed);
+    FnThreadedCallCancel orig = g_origPlaySoundCancel;
+    try {
+        std::thread([orig, self]() { orig(self); }).detach();
+    } catch (...) {
+        orig(self);
+    }
+}
+
+static void TryHookFastDisconnectThreadedCalls() {
+    if (g_fastDiscCallsHooked.load(std::memory_order_acquire)) return;
+    HMODULE hClient = GetModuleHandleA("client.dll");
+    if (!hClient) return;
+
+    std::lock_guard<std::mutex> lk(g_fastDiscHookMtx);
+    if (g_fastDiscCallsHooked.load(std::memory_order_relaxed)) return;
+
+    void** vtHttp  = FindRttiVTableWithOffset(hClient, ".?AVCLuaCurlHTTPRequest@@", 0x20);
+    void** vtSound = FindRttiVTableWithOffset(hClient, ".?AVCPlaySoundThread@@", 0x20);
+    int hooked = 0;
+
+    if (vtHttp && vtHttp[3]) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(&vtHttp[3], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+            g_origCurlHttpCancel = reinterpret_cast<FnThreadedCallCancel>(vtHttp[3]);
+            vtHttp[3] = reinterpret_cast<void*>(&Hook_CurlHttp_Cancel);
+            VirtualProtect(&vtHttp[3], sizeof(void*), oldProt, &oldProt);
+            ++hooked;
+        }
+    }
+    if (vtSound && vtSound[3]) {
+        DWORD oldProt = 0;
+        if (VirtualProtect(&vtSound[3], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
+            g_origPlaySoundCancel = reinterpret_cast<FnThreadedCallCancel>(vtSound[3]);
+            vtSound[3] = reinterpret_cast<void*>(&Hook_PlaySound_Cancel);
+            VirtualProtect(&vtSound[3], sizeof(void*), oldProt, &oldProt);
+            ++hooked;
+        }
+    }
+
+    g_fastDiscCallsHooked.store(true, std::memory_order_release);
+    if (hooked > 0) {
+        TurboLog("FastDisconnect v4.3: Hooked %d ILuaThreadedCall::Cancel vtables (CLuaCurlHTTPRequest=%p, CPlaySoundThread=%p) -> 0ms async disconnect!",
+                 hooked, reinterpret_cast<void*>(g_origCurlHttpCancel), reinterpret_cast<void*>(g_origPlaySoundCancel));
+    }
+}
+
 // FastDisconnect v4.3: prepare Client lua_State before lua_close() destroys all objects.
 // NOTE: NEVER invoke vgui.* / Source C++ bindings here! During CHLClient::LevelShutdown(),
 // client.dll has ALREADY destroyed CClientVGUI / WorldPanel singletons before CloseLuaInterface(),
@@ -2019,7 +2174,9 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     }
 
     LARGE_INTEGER freq{}, t0{}, t1{};
+    uint64_t asyncBase = 0;
     if (isClient || isServer) {
+        asyncBase = g_stats.fastdisconnect_async_cancels.load(std::memory_order_relaxed);
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
     }
@@ -2029,8 +2186,10 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     if (isClient) {
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+        uint64_t asyncOffloaded = g_stats.fastdisconnect_async_cancels.load(std::memory_order_relaxed) - asyncBase;
         g_stats.fastdisconnect_last_ms.store(ms, std::memory_order_relaxed);
-        TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (Chromium restored, returned to Menu).", pLuaIface, ms);
+        TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (asyncCancelled=%llu, Chromium restored, returned to Menu).",
+                 pLuaIface, ms, (unsigned long long)asyncOffloaded);
         TurboLogFlush();
     } else if (isServer) {
         QueryPerformanceCounter(&t1);
@@ -2205,6 +2364,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     while (g_running.load(std::memory_order_relaxed)) {
         FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();
+        TryHookFastDisconnectThreadedCalls();
         TryHookMaterialSystem();
         TryPatchShaderApiTransitionDedup();
         WorkshopTurbo_TryHook();
@@ -2274,6 +2434,7 @@ void EnginePatch_Init() {
     PatchGlobalThreadPool();
     FastBoot_TryHookStartupWorkshop();
     TryHookLuaShared();
+    TryHookFastDisconnectThreadedCalls();
     TryHookMaterialSystem();
     TryPatchShaderApiTransitionDedup();
     WorkshopTurbo_TryHook();

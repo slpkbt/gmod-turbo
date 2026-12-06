@@ -743,7 +743,7 @@ static bool Hook_ServerAddons_Think(void* self) {
                             std::lock_guard<std::mutex> lk(g_poolMtx);
                             if (g_downloadRequested.insert(fid).second) needReq = true;
                         }
-                        if (needReq && UGC_DownloadItem(ugc, fid, firstMissing && g_cfg.fastjoin_mode < 2)) {
+                        if (needReq && UGC_DownloadItem(ugc, fid, firstMissing)) {
                             firstMissing = false;
                             ++preQueued;
                             g_stats.workshop_queued.fetch_add(1, std::memory_order_relaxed);
@@ -754,7 +754,7 @@ static bool Hook_ServerAddons_Think(void* self) {
                 if (preQueued > 0) {
                     TurboConsoleMsg("[GModTurbo v4.0] WorkshopTurbo: Instant 0ms pre-download started for %u missing addons (before Steam WebAPI!)",
                                     preQueued);
-                } else if (g_cfg.fastjoin_mode == 1 && pendingQuery == UINT64_MAX && !rawIds.empty()) {
+                } else if (g_cfg.fastjoin_mode >= 1 && pendingQuery == UINT64_MAX && !rawIds.empty()) {
                     // Hyper Mode: if ALL server addons are already cached & up-to-date locally,
                     // mount all GMAs directly in ~50ms and skip the 4.5s Steam WebAPI query completely!
                     TryInstantMountCachedAddons(self, rawIds, ugc);
