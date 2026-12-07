@@ -405,7 +405,7 @@ void FileSystemTurbo_TryHook() {
 
     g_fsHooked.store(true, std::memory_order_release);
     if (ok) {
-        TurboLog("FileSystemTurbo v4.1: Hooked VFileSystem022 (OpenEx vt[73] + FileExists/GetFileTime + 6 verified invalidators vt[11..14,18,19]).");
+        TurboLog("FileSystemTurbo v5.0: Hooked VFileSystem022 (OpenEx vt[73] + FileExists/GetFileTime + 6 verified invalidators vt[11..14,18,19]).");
     }
 }
 

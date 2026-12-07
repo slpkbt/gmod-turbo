@@ -651,10 +651,34 @@ static void Hook_ServerAddons_MountAll(void* self) {
     }
 }
 
-// v4.4 Partial & Full Local Workshop Mount:
-// Mounts EVERY already-cached & up-to-date server GMA immediately (even if 1-N other addons
-// are missing/updated and still need Steam WebAPI), compacting rawQueue in-place so WebAPI
-// only queries the remaining missing IDs instead of stalling the entire 100-addon batch!
+static bool IsRawGmadFileW(const std::wstring& path) {
+    HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    char magic[4] = {};
+    DWORD rd = 0;
+    bool ok = ReadFile(h, magic, 4, &rd, nullptr) && rd == 4 && std::memcmp(magic, "GMAD", 4) == 0;
+    CloseHandle(h);
+    return ok;
+}
+
+static std::string WideToUtf8(const std::wstring& w) {
+    if (w.empty()) return {};
+    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr);
+    if (n <= 1) return {};
+    std::string s(n - 1, '\0');
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, s.data(), n, nullptr, nullptr);
+    return s;
+}
+
+// Forward declaration for live network Lua speculative decompression
+static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen);
+
+// v5.0 Full, Partial & First-Join Direct UGC 2.0 Workshop Hyper-Mount:
+//   1. Mounts every already-cached & up-to-date server GMA immediately (0ms WebAPI bypass).
+//   2. Even on FIRST join (not yet in gmodturbo_ws_cache.bin!), probes Steam UGC_GetItemInstallInfo:
+//      if the installed payload is a modern raw GMAD file, caches & mounts it immediately!
+//   3. Compacts rawQueue in-place so Steam WebAPI is queried ONLY for missing/legacy items.
 static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>& rawIds, void* ugc) {
     if (!g_ppGarrysMod || !*g_ppGarrysMod || !ugc || rawIds.empty()) return false;
 
@@ -662,23 +686,43 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     std::vector<uint64_t> remaining;
     toMount.reserve(rawIds.size());
     remaining.reserve(rawIds.size());
+    bool cacheUpdated = false;
     {
         std::lock_guard<std::mutex> lk(g_wsCacheMtx);
         LoadWsCacheLocked();
         for (uint64_t fid : rawIds) {
-            auto it = g_wsCache.find(fid);
-            if (it == g_wsCache.end()) {
-                remaining.push_back(fid);
-                continue;
-            }
-            // Verify instant local Steam state (0.001ms in-memory call, zero network)
             uint32_t st = UGC_GetItemState(ugc, fid);
-            if (!(st & kEItemStateInstalled) || (st & kEItemStateNeedsUpdate) || !FileExistsUtf8(it->second.gmaPath)) {
+            if (!(st & kEItemStateInstalled) || (st & kEItemStateNeedsUpdate)) {
                 remaining.push_back(fid);
                 continue;
             }
-            toMount.push_back({ fid, it->second });
+
+            auto it = g_wsCache.find(fid);
+            if (it != g_wsCache.end() && FileExistsUtf8(it->second.gmaPath)) {
+                toMount.push_back({ fid, it->second });
+                continue;
+            }
+
+            // v5.0 First-Join Direct UGC 2.0 Mount: check Steam install folder directly for raw GMAD!
+            char folder[512] = {};
+            uint64_t diskSize = 0;
+            uint32_t installTs = 0;
+            if (UGC_GetItemInstallInfo(ugc, fid, &diskSize, folder, sizeof(folder), &installTs) && folder[0] != '\0') {
+                std::wstring payloadW = FindWorkshopPayloadFile(folder);
+                if (!payloadW.empty() && IsRawGmadFileW(payloadW)) {
+                    std::string utf8Path = WideToUtf8(payloadW);
+                    if (!utf8Path.empty()) {
+                        CachedGmaEntry entry{ utf8Path, static_cast<uint64_t>(installTs) };
+                        g_wsCache[fid] = entry;
+                        cacheUpdated = true;
+                        toMount.push_back({ fid, std::move(entry) });
+                        continue;
+                    }
+                }
+            }
+            remaining.push_back(fid);
         }
+        if (cacheUpdated) SaveWsCacheLocked();
     }
 
     if (toMount.empty()) return false;
@@ -757,10 +801,10 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
     if (remaining.empty()) {
-        TurboConsoleMsg("[GModTurbo v4.4] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
+        TurboConsoleMsg("[GModTurbo v5.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
                         mountedOk, rawIds.size(), ms);
     } else {
-        TurboConsoleMsg("[GModTurbo v4.4] WorkshopCache: Partial mount %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
+        TurboConsoleMsg("[GModTurbo v5.0] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
                         mountedOk, rawIds.size(), ms, remaining.size());
     }
     return true;
@@ -815,7 +859,8 @@ static bool Hook_ServerAddons_Think(void* self) {
                 }
 
                 if (preQueued > 0) {
-                    TurboConsoleMsg("[GModTurbo v4.4] WorkshopTurbo: Instant 0ms pre-download started for %u missing addons (before Steam WebAPI!)",
+                    EnsureExtractPoolStarted();
+                    TurboConsoleMsg("[GModTurbo v5.0] WorkshopTurbo: Instant 0ms parallel download started for %u missing addons (before Steam WebAPI!)",
                                     preQueued);
                 }
                 // v4.4: Always try mounting all already-cached local GMAs immediately (full OR partial!)
@@ -1057,9 +1102,16 @@ static bool Hook_ServerAddons_Think(void* self) {
 
     if (busy) {
         g_wsWasBusy = true;
-    } else if (g_wsWasBusy) {
-        g_wsWasBusy = false;
-        FastJoin_OnWorkshopDone();
+    } else {
+        // v5.0 Fix: ALWAYS clear Workshop HUD remaining count the instant CServerAddons::Think finishes
+        // (fixes HUD getting stuck at "WORKSHOP 28 / 29" during Lua download & after spawn!)
+        g_hud.queue_remaining.store(0, std::memory_order_relaxed);
+        g_hud.dl_active.store(0, std::memory_order_relaxed);
+        g_hud.dl_pending.store(0, std::memory_order_relaxed);
+        if (g_wsWasBusy) {
+            g_wsWasBusy = false;
+            FastJoin_OnWorkshopDone();
+        }
     }
 
     return busy;
@@ -1146,7 +1198,7 @@ static void EnsureLuaCachePoolStarted() {
     g_luaCacheDir = GetLuaCacheDir();
     CreateDirectoryW(g_luaCacheDir.c_str(), nullptr);
 
-    constexpr int kWorkers = 4;
+    constexpr int kWorkers = 6;
     g_hud.lua_cache_workers_total.store(kWorkers, std::memory_order_relaxed);
     g_luaCachePoolStop.store(false);
     g_luaCacheWorkers.reserve(kWorkers);
@@ -1190,14 +1242,27 @@ static void Hook_NetSetLuaFileContents(void* self, int fileId, const uint8_t* da
         offloaded = true;
     }
 
+    // v5.0 Live Pipeline: immediately pre-decompress arriving Lua LZMA payload on background threads
+    // WHILE the remaining Lua files are still arriving over UDP -> 0ms Starting Lua unpack!
+    if (g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack && data && dataLen > 32 + 13) {
+        EnqueueSingleSpecUnpack(data + 32, dataLen - 32);
+    }
+
     // Call original SetFileContents with bWriteToCache=false when offloaded ->
     // populates client_lua_files RAM table instantly with ZERO main-thread NTFS/AV stalls!
     g_origSetFileContents(self, fileId, data, dataLen, offloaded ? false : bWriteToCache);
 
-    // Feed real-time Lua download progress into Loading HUD
-    uint64_t now = GetTickCount64();
-    g_hud.lua_last_tick.store(now, std::memory_order_relaxed);
-    g_hud.last_active_tick.store(now, std::memory_order_relaxed);
+    // Feed real-time Lua download progress into Loading HUD (and clear any stale Workshop count)
+    // Only mark connect-start & show HUD while not yet spawned in-world (ignores mid-game hot-reloads)
+    if (!g_hud.in_world.load(std::memory_order_acquire)) {
+        FastJoin_OnConnectStart();
+        uint64_t now = GetTickCount64();
+        g_hud.queue_remaining.store(0, std::memory_order_relaxed);
+        g_hud.dl_active.store(0, std::memory_order_relaxed);
+        g_hud.dl_pending.store(0, std::memory_order_relaxed);
+        g_hud.lua_last_tick.store(now, std::memory_order_relaxed);
+        g_hud.last_active_tick.store(now, std::memory_order_relaxed);
+    }
     if (g_pLuaFilesTotal && g_pLuaFilesDone) {
         uint32_t tot  = *g_pLuaFilesTotal;
         uint32_t done = *g_pLuaFilesDone;
@@ -1569,7 +1634,7 @@ static void TryPatchFastLzmaInModule(HMODULE hMod, const char* modName, std::ato
 
     doneFlag.store(true, std::memory_order_release);
     if (callSites > 0 || wrappers > 0) {
-        TurboLog("FastJoin v3: Patched %s GModDataPack LZMA level 5->0 (dict 64K->4K, fb 32->5, thr 2->1: %d call-sites, %d wrappers = 3.7x faster!).",
+        TurboLog("FastJoin v5.0: Patched %s GModDataPack LZMA level 5->0 (dict 64K->4K, fb 32->5, thr 2->1: %d call-sites, %d wrappers = 3.7x faster!).",
                  modName, callSites, wrappers);
     }
 }
@@ -1632,6 +1697,7 @@ static std::atomic<uint64_t> g_specGen{1};
 static std::mutex              g_specQueueMtx;
 static std::condition_variable g_specQueueCv;
 static std::deque<SpecUnpackTask> g_specQueue;
+static std::unordered_set<SpecUnpackKey, SpecUnpackKeyHash> g_specQueuedKeys;
 static std::vector<std::thread>   g_specWorkers;
 static std::atomic<bool>       g_specPoolStarted{false};
 static std::atomic<bool>       g_specPoolStop{false};
@@ -1675,11 +1741,15 @@ static void SpecUnpackWorkerLoop() {
         std::vector<uint8_t> decoded;
         if (DecodeLzmaMemory(task.comp.data(), task.comp.size(), decoded)) {
             if (task.gen == g_specGen.load(std::memory_order_acquire)) {
+                bool inserted = false;
                 AcquireSRWLockExclusive(&g_specCacheLock);
                 if (task.gen == g_specGen.load(std::memory_order_relaxed) && g_specCache.size() < 4096) {
-                    g_specCache.emplace(task.key, std::move(decoded));
+                    inserted = g_specCache.emplace(task.key, std::move(decoded)).second;
                 }
                 ReleaseSRWLockExclusive(&g_specCacheLock);
+                if (inserted) {
+                    g_hud.lua_spec_ready.fetch_add(1, std::memory_order_relaxed);
+                }
             }
         }
     }
@@ -1696,6 +1766,31 @@ static void EnsureSpecUnpackPool() {
     }
 }
 
+static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen) {
+    if (!compPtr || compLen <= 13 || compLen > 2 * 1024 * 1024) return;
+    SpecUnpackKey key = MakeSpecKey(compPtr, compLen);
+    {
+        AcquireSRWLockShared(&g_specCacheLock);
+        bool exists = (g_specCache.find(key) != g_specCache.end());
+        ReleaseSRWLockShared(&g_specCacheLock);
+        if (exists) return;
+    }
+    EnsureSpecUnpackPool();
+    bool pushed = false;
+    {
+        std::lock_guard<std::mutex> qlk(g_specQueueMtx);
+        if (g_specQueue.size() < 4096 && g_specQueuedKeys.size() < 8192 && g_specQueuedKeys.insert(key).second) {
+            SpecUnpackTask t{};
+            t.key = key;
+            t.gen = g_specGen.load(std::memory_order_relaxed);
+            t.comp.assign(compPtr, compPtr + compLen);
+            g_specQueue.push_back(std::move(t));
+            pushed = true;
+        }
+    }
+    if (pushed) g_specQueueCv.notify_one();
+}
+
 static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
     if (self && g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack) {
         void* tbl = *reinterpret_cast<void**>(reinterpret_cast<uint8_t*>(self) + 8);
@@ -1709,22 +1804,16 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                     g_specLastTbl = tbl;
                     g_specLastNumStrings = numStrings;
 
+                    // v5.0 Fix: NEVER wipe g_specCache on isNewTable! Scripts already arrived over UDP
+                    // were pre-decompressed during "Downloaded X of Y Lua files" into g_specCache
+                    // (cleared cleanly on disconnect). Only enqueue remaining disk-cached scripts!
                     uint64_t curGen = g_specGen.load(std::memory_order_relaxed);
-                    if (isNewTable) {
-                        curGen = g_specGen.fetch_add(1, std::memory_order_acq_rel) + 1;
-                        AcquireSRWLockExclusive(&g_specCacheLock);
-                        g_specCache.clear();
-                        g_specCache.reserve(static_cast<size_t>(std::min(numStrings, 4096)));
-                        ReleaseSRWLockExclusive(&g_specCacheLock);
-                        std::lock_guard<std::mutex> qlk(g_specQueueMtx);
-                        g_specQueue.clear();
-                    }
-
                     EnsureSpecUnpackPool();
                     auto fnGetUserData = reinterpret_cast<FnStrTbl_GetUserData>(vt[11]);
                     std::vector<SpecUnpackTask> batch;
                     batch.reserve(static_cast<size_t>(std::min(numStrings - startIdx, 4096)));
                     size_t totalCompBytes = 0;
+                    size_t alreadyReady = 0;
 
                     for (int i = startIdx; i < numStrings && batch.size() < 4096; ++i) {
                         int ulen = 0;
@@ -1733,23 +1822,42 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         uint32_t clen = static_cast<uint32_t>(ulen - 0x20);
                         if (totalCompBytes + clen > 48ULL * 1024ULL * 1024ULL) break;
                         const uint8_t* cptr = ud + 0x20;
+                        SpecUnpackKey key = MakeSpecKey(cptr, clen);
+                        bool inCache = false;
+                        {
+                            AcquireSRWLockShared(&g_specCacheLock);
+                            inCache = (g_specCache.find(key) != g_specCache.end());
+                            ReleaseSRWLockShared(&g_specCacheLock);
+                        }
+                        if (inCache) {
+                            ++alreadyReady;
+                            continue;
+                        }
                         SpecUnpackTask t{};
-                        t.key = MakeSpecKey(cptr, clen);
+                        t.key = key;
                         t.gen = curGen;
                         t.comp.assign(cptr, cptr + clen);
                         totalCompBytes += clen;
                         batch.push_back(std::move(t));
                     }
 
+                    size_t queuedNow = 0;
                     if (!batch.empty()) {
-                        size_t cnt = batch.size();
                         {
                             std::lock_guard<std::mutex> qlk(g_specQueueMtx);
-                            for (auto& t : batch) g_specQueue.push_back(std::move(t));
+                            for (auto& t : batch) {
+                                if (g_specQueue.size() >= 4096) break;
+                                if (g_specQueuedKeys.insert(t.key).second) {
+                                    g_specQueue.push_back(std::move(t));
+                                    ++queuedNow;
+                                }
+                            }
                         }
-                        g_specQueueCv.notify_all();
-                        TurboLog("FastJoin v4.4: Speculative Parallel Lua Unpack queued %zu LZMA scripts (%.1f MB) across %zu threads.",
-                                 cnt, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
+                        if (queuedNow > 0) g_specQueueCv.notify_all();
+                    }
+                    if (queuedNow > 0 || alreadyReady > 0) {
+                        TurboLog("FastJoin v5.0: Speculative Parallel Lua Unpack: %zu already pre-decoded from network + %zu queued (%.1f MB) across %zu threads.",
+                                 alreadyReady, queuedNow, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
                     }
                 }
             }
@@ -1814,7 +1922,7 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
         }
     }
     if (!callInstr) {
-        TurboLog("FastJoin v4.4: GModDataPack LZMA::Extract call-site not found (skipped safely).");
+        TurboLog("FastJoin v5.0: GModDataPack LZMA::Extract call-site not found (skipped safely).");
         g_specUnpackHooked.store(true, std::memory_order_release);
         return;
     }
@@ -1856,7 +1964,7 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
         vt[0] = reinterpret_cast<void*>(&Hook_GModDataPack_GetFile);
         VirtualProtect(&vt[0], sizeof(void*), vtProt, &vtProt);
         g_specUnpackHooked.store(true, std::memory_order_release);
-        TurboLog("FastJoin v4.4: Hooked GModDataPack::vt[0] + LZMA::Extract call-site (%p -> parallel unpack ready!).", callInstr);
+        TurboLog("FastJoin v5.0: Hooked GModDataPack::vt[0] + LZMA::Extract call-site (%p -> parallel unpack ready!).", callInstr);
     }
 }
 
@@ -1985,7 +2093,9 @@ void WorkshopTurbo_OnDisconnect() {
     {
         std::lock_guard<std::mutex> qlk(g_specQueueMtx);
         g_specQueue.clear();
+        g_specQueuedKeys.clear();
     }
+    g_hud.lua_spec_ready.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> glk(g_sessionGmaMtx);
         g_sessionMountedGmas.clear();

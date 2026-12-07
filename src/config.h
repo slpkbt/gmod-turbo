@@ -174,7 +174,10 @@ struct WorkshopHudState {
     std::atomic<uint32_t> lua_cache_workers_mask{0};
     std::atomic<uint32_t> lua_cache_queue_size{0};
     std::atomic<uint32_t> lua_cache_written{0};
+    std::atomic<uint32_t> lua_spec_ready{0};
     std::atomic<uint64_t> lua_bytes_written{0};
+    std::atomic<uint64_t> connect_start_tick{0};
+    std::atomic<bool>     in_world{false};
     std::atomic<bool>     pinned_visible{false};
 };
 
