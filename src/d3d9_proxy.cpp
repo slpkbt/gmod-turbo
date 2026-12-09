@@ -182,7 +182,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v5.1 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v6.0 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -223,7 +223,8 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSqliteWAL=1\n"
         "EnableSpawnIconThrottle=1\n"
         "EnableFontDedup=1\n"
-        "EnableConsoleDedup=1\n\n"
+        "EnableConsoleDedup=1\n"
+        "EnableHudRtCache=0\n\n"
         "[CPU]\n"
         "UnlockThreadPool=1\n"
         "ThreadPoolMaxThreads=0\n"
@@ -307,6 +308,7 @@ void TurboLoadConfig() {
     g_cfg.enable_spawnicon_throttle   = ini.GetBool("DeepTurbo", "EnableSpawnIconThrottle", true);
     g_cfg.enable_font_dedup           = ini.GetBool("DeepTurbo", "EnableFontDedup", true);
     g_cfg.enable_console_dedup        = ini.GetBool("DeepTurbo", "EnableConsoleDedup", true);
+    g_cfg.enable_hud_rt_cache         = ini.GetBool("DeepTurbo", "EnableHudRtCache", false);
 
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
@@ -416,6 +418,7 @@ void TurboSaveConfig() {
     wBool(L"DeepTurbo", L"EnableSpawnIconThrottle",g_cfg.enable_spawnicon_throttle);
     wBool(L"DeepTurbo", L"EnableFontDedup",        g_cfg.enable_font_dedup);
     wBool(L"DeepTurbo", L"EnableConsoleDedup",     g_cfg.enable_console_dedup);
+    wBool(L"DeepTurbo", L"EnableHudRtCache",       g_cfg.enable_hud_rt_cache);
 
     wBool(L"CPU",       L"UnlockThreadPool",       g_cfg.enable_threadpool_unlock);
     wBool(L"LuaJIT",    L"EnableFrameBudgetGC",    g_cfg.enable_frame_budget_gc);
@@ -487,7 +490,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v5.1 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v6.0 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 

@@ -21,10 +21,10 @@
 namespace {
 
 static constexpr int kMenuW = 468;
-static constexpr int kMenuH = 718;
+static constexpr int kMenuH = 738;
 static constexpr int kRowH  = 20;
-static constexpr int kNumItems = 28;
-static constexpr int kLiveCount = 22;
+static constexpr int kNumItems = 29;
+static constexpr int kLiveCount = 23;
 
 struct MenuVertex {
     float    x, y, z, rhw;
@@ -237,10 +237,10 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"BSP Hi-Z Occlusion Culler",      false },
     { L"StaticProp Hi-Z & Small Culler", false },
     { L"Particle Frustum+HiZ Culler",    false },
-    { L"Far/Offscreen Interp Throttle",  false },
+    { L"Anim/Interp/Think Throttle",     false },
     { L"VGUI Surface & Zero-Alpha Skip", false },
     { L"VFileSystem022 Neg-Lookup Cache",false },
-    { L"Lua ents.GetAll 1-Frame Cache",  false },
+    { L"Lua ents/LocalPlayer Cache",     false },
     { L"SQLite WAL & SpawnIcon Anti-Stutter", false },
     { L"Console Spam & Font Deduplicator", false },
     { L"Frame-Budgeted LuaJIT GC",       false },
@@ -251,11 +251,12 @@ static constexpr MenuItemDef kItems[kNumItems] = {
     { L"FastJoin: Skip Remote LoadingURL",false },
     { L"FastDisconnect (Instant Leave)", false },
     { L"Loading Telemetry HUD",          false },
-    // 22..27: Boot-only patches (saved to INI, applied on restart)
+    { L"60Hz HUD RT Compositor",         false },
+    // 23..28: Boot-only patches (saved to INI, applied on restart)
     { L"DXVK 3.2 Vulkan Backend",        true  },
     { L"Borderless Fullscreen (No Flicker)", true },
-    { L"Tier0 256MB Slab Allocator",     true  },
-    { L"ThreadPool 3 -> 8 Unlock",       true  },
+    { L"Tier0 512MB Slab (<=8KB)",       true  },
+    { L"ThreadPool Multicore Unlock",    true  },
     { L"FastBoot NVMe Page Prewarm",     true  },
     { L"FastBoot: Skip Startup Addons",  true  },
 };
@@ -283,12 +284,12 @@ struct TurboMenuRenderer {
     bool prevEsc   = false;
     bool prevLmb   = false;
 
-    // Exact Y coordinate of each item row inside the 468x718 card
+    // Exact Y coordinate of each item row inside the 468x738 card
     int RowY(int idx) const {
         if (idx < kLiveCount) {
-            return 58 + idx * kRowH;                    // Live section: 58..497
+            return 58 + idx * kRowH;                    // Live section: 58..517
         }
-        return 522 + (idx - kLiveCount) * kRowH;        // Boot-only section: 522..641
+        return 542 + (idx - kLiveCount) * kRowH;        // Boot-only section: 542..661
     }
 
     bool GetItemBool(int idx) const {
@@ -314,12 +315,13 @@ struct TurboMenuRenderer {
             case 19: return g_cfg.skip_remote_loadingurl;
             case 20: return g_cfg.enable_fast_disconnect;
             case 21: return g_cfg.show_loading_hud;
-            case 22: return g_cfg.use_dxvk;
-            case 23: return g_cfg.enable_borderless_fullscreen;
-            case 24: return g_cfg.enable_slab_allocator;
-            case 25: return g_cfg.enable_threadpool_unlock;
-            case 26: return g_cfg.enable_fast_boot;
-            case 27: return g_cfg.enable_skip_startup_workshop;
+            case 22: return g_cfg.enable_hud_rt_cache;
+            case 23: return g_cfg.use_dxvk;
+            case 24: return g_cfg.enable_borderless_fullscreen;
+            case 25: return g_cfg.enable_slab_allocator;
+            case 26: return g_cfg.enable_threadpool_unlock;
+            case 27: return g_cfg.enable_fast_boot;
+            case 28: return g_cfg.enable_skip_startup_workshop;
             default: return true;
         }
     }
@@ -371,12 +373,13 @@ struct TurboMenuRenderer {
             case 19: g_cfg.skip_remote_loadingurl      = !g_cfg.skip_remote_loadingurl; EnginePatch_RequestApplyCVars(); break;
             case 20: g_cfg.enable_fast_disconnect      = !g_cfg.enable_fast_disconnect; EnginePatch_RequestApplyCVars(); break;
             case 21: g_cfg.show_loading_hud            = !g_cfg.show_loading_hud; break;
-            case 22: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
-            case 23: g_cfg.enable_borderless_fullscreen= !g_cfg.enable_borderless_fullscreen; restartPending = true; break;
-            case 24: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
-            case 25: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
-            case 26: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
-            case 27: g_cfg.enable_skip_startup_workshop= !g_cfg.enable_skip_startup_workshop; restartPending = true; break;
+            case 22: g_cfg.enable_hud_rt_cache         = !g_cfg.enable_hud_rt_cache; break;
+            case 23: g_cfg.use_dxvk                    = !g_cfg.use_dxvk; restartPending = true; break;
+            case 24: g_cfg.enable_borderless_fullscreen= !g_cfg.enable_borderless_fullscreen; restartPending = true; break;
+            case 25: g_cfg.enable_slab_allocator       = !g_cfg.enable_slab_allocator; restartPending = true; break;
+            case 26: g_cfg.enable_threadpool_unlock    = !g_cfg.enable_threadpool_unlock; restartPending = true; break;
+            case 27: g_cfg.enable_fast_boot            = !g_cfg.enable_fast_boot; restartPending = true; break;
+            case 28: g_cfg.enable_skip_startup_workshop= !g_cfg.enable_skip_startup_workshop; restartPending = true; break;
             default: return;
         }
         TurboSaveConfig();
@@ -463,7 +466,7 @@ struct TurboMenuRenderer {
         // Header (y = 8..40)
         canvas.FillCircle(20.0f, 23.0f, 4.0f, 74, 222, 128, 255);
         canvas.DrawTextMask(canvas.fTitle, L"GMODTURBO", 32, 14, 105, 18, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fItem,  L"v5.1 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fItem,  L"v6.0 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         wchar_t fpsBuf[64];
         double fps  = g_stats.last_avg_fps.load(std::memory_order_relaxed);
@@ -479,11 +482,11 @@ struct TurboMenuRenderer {
         canvas.DrawTextMask(canvas.fSection, L"LIVE PATCHES  (INSTANT — NO RESTART)", 16, 44, 300, 14,
                             DT_LEFT | DT_VCENTER, 56, 189, 248);
 
-        // Render all 26 items
+        // Render all items
         for (int i = 0; i < kNumItems; ++i) {
             if (i == kLiveCount) {
-                canvas.FillRect(12, 502, kMenuW - 24, 1, 148, 163, 184, 42);
-                canvas.DrawTextMask(canvas.fSection, L"BOOT-ONLY PATCHES  (APPLIED ON RESTART)", 16, 506, 340, 14,
+                canvas.FillRect(12, 522, kMenuW - 24, 1, 148, 163, 184, 42);
+                canvas.DrawTextMask(canvas.fSection, L"BOOT-ONLY PATCHES  (APPLIED ON RESTART)", 16, 526, 340, 14,
                                     DT_LEFT | DT_VCENTER, 251, 191, 36);
             }
 
@@ -523,7 +526,9 @@ struct TurboMenuRenderer {
                 uint64_t pt = g_stats.particles_culled.load(std::memory_order_relaxed);
                 if (pt > 0) { wchar_t n[16]; FormatShortCount(n, 16, pt); _snwprintf(meta, 40, L"%ls culled", n); }
             } else if (i == 8) {
-                uint64_t it = g_stats.interp_throttled.load(std::memory_order_relaxed);
+                uint64_t it = g_stats.interp_throttled.load(std::memory_order_relaxed)
+                            + g_stats.anim_throttled.load(std::memory_order_relaxed)
+                            + g_stats.think_throttled.load(std::memory_order_relaxed);
                 if (it > 0) { wchar_t n[16]; FormatShortCount(n, 16, it); _snwprintf(meta, 40, L"%ls saved", n); }
             } else if (i == 9) {
                 uint64_t vg = g_stats.surface_text_hits.load(std::memory_order_relaxed)
@@ -551,10 +556,10 @@ struct TurboMenuRenderer {
             } else if (i == 20) {
                 double dm = g_stats.fastdisconnect_last_ms.load(std::memory_order_relaxed);
                 if (dm > 0.5) _snwprintf(meta, 40, L"last %.0fms", dm);
-            } else if (i == 24) {
+            } else if (i == 25) {
                 uint64_t a = g_stats.slab_alloc_hits.load(std::memory_order_relaxed);
                 if (a > 0) { wchar_t n[16]; FormatShortCount(n, 16, a); _snwprintf(meta, 40, L"%ls allocs", n); }
-            } else if (i == 27) {
+            } else if (i == 28) {
                 uint32_t sk = g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed);
                 if (sk > 0) _snwprintf(meta, 40, L"%u skipped", sk);
             }
@@ -597,8 +602,8 @@ struct TurboMenuRenderer {
             }
         }
 
-        // Footer telemetry + status bar (y = 661..714)
-        canvas.FillRect(12, 661, kMenuW - 24, 1, 148, 163, 184, 42);
+        // Footer telemetry + status bar (y = 681..734)
+        canvas.FillRect(12, 681, kMenuW - 24, 1, 148, 163, 184, 42);
 
         wchar_t bCnt[16], spCnt[16], fsCnt[16], vgCnt[16], tele[128];
         FormatShortCount(bCnt, 16, g_stats.bones_cached_hits.load(std::memory_order_relaxed));
@@ -611,22 +616,22 @@ struct TurboMenuRenderer {
                    g_stats.last_avg_draws.load(std::memory_order_relaxed),
                    bCnt, spCnt, fsCnt, vgCnt,
                    g_stats.threadpool_threads.load(std::memory_order_relaxed));
-        canvas.DrawTextMask(canvas.fSmall, tele, 16, 667, kMenuW - 32, 16, DT_LEFT | DT_VCENTER, 148, 163, 184);
+        canvas.DrawTextMask(canvas.fSmall, tele, 16, 687, kMenuW - 32, 16, DT_LEFT | DT_VCENTER, 148, 163, 184);
 
         if (restartPending) {
-            canvas.FillRect(14, 687, kMenuW - 28, 22, 55, 36, 12, 235);
-            canvas.StrokeRect(14, 687, kMenuW - 28, 22, 245, 158, 11, 160);
+            canvas.FillRect(14, 707, kMenuW - 28, 22, 55, 36, 12, 235);
+            canvas.StrokeRect(14, 707, kMenuW - 28, 22, 245, 158, 11, 160);
             canvas.DrawTextMask(canvas.fBadge, L"BOOT PATCH CHANGED — RESTART GARRY'S MOD TO APPLY",
-                                14, 687, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 253, 224, 71);
+                                14, 707, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 253, 224, 71);
         } else if (lastSavedMs > 0 && nowMs - lastSavedMs < 2200) {
-            canvas.FillRect(14, 687, kMenuW - 28, 22, 14, 46, 36, 235);
-            canvas.StrokeRect(14, 687, kMenuW - 28, 22, 52, 211, 153, 150);
+            canvas.FillRect(14, 707, kMenuW - 28, 22, 14, 46, 36, 235);
+            canvas.StrokeRect(14, 707, kMenuW - 28, 22, 52, 211, 153, 150);
             canvas.DrawTextMask(canvas.fBadge, L"SAVED TO gmod_turbo.ini  (LIVE APPLIED)",
-                                14, 687, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 110, 231, 183);
+                                14, 707, kMenuW - 28, 22, DT_CENTER | DT_VCENTER, 110, 231, 183);
         } else {
             canvas.DrawTextMask(canvas.fSmall,
                                 L"ENTER/CLICK Toggle  |  Alt+F11: 10s C++ & Lua Profiler  |  F11/ESC",
-                                16, 689, kMenuW - 32, 18, DT_CENTER | DT_VCENTER, 100, 116, 139);
+                                16, 709, kMenuW - 32, 18, DT_CENTER | DT_VCENTER, 100, 116, 139);
         }
 
         canvas.RoundCorners(6);

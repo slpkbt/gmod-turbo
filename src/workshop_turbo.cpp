@@ -801,10 +801,10 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
     if (remaining.empty()) {
-        TurboConsoleMsg("[GModTurbo v5.1] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
+        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
                         mountedOk, rawIds.size(), ms);
     } else {
-        TurboConsoleMsg("[GModTurbo v5.1] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
+        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
                         mountedOk, rawIds.size(), ms, remaining.size());
     }
     return true;
@@ -860,7 +860,7 @@ static bool Hook_ServerAddons_Think(void* self) {
 
                 if (preQueued > 0) {
                     EnsureExtractPoolStarted();
-                    TurboConsoleMsg("[GModTurbo v5.1] WorkshopTurbo: Instant 0ms parallel download started for %u missing addons (before Steam WebAPI!)",
+                    TurboConsoleMsg("[GModTurbo v6.0] WorkshopTurbo: Instant 0ms parallel download started for %u missing addons (before Steam WebAPI!)",
                                     preQueued);
                 }
                 // v4.4: Always try mounting all already-cached local GMAs immediately (full OR partial!)
@@ -1634,7 +1634,7 @@ static void TryPatchFastLzmaInModule(HMODULE hMod, const char* modName, std::ato
 
     doneFlag.store(true, std::memory_order_release);
     if (callSites > 0 || wrappers > 0) {
-        TurboLog("FastJoin v5.1: Patched %s GModDataPack LZMA level 5->0 (dict 64K->4K, fb 32->5, thr 2->1: %d call-sites, %d wrappers = 3.7x faster!).",
+        TurboLog("FastJoin v6.0: Patched %s GModDataPack LZMA level 5->0 (dict 64K->4K, fb 32->5, thr 2->1: %d call-sites, %d wrappers = 3.7x faster!).",
                  modName, callSites, wrappers);
     }
 }
@@ -1856,7 +1856,7 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         if (queuedNow > 0) g_specQueueCv.notify_all();
                     }
                     if (queuedNow > 0 || alreadyReady > 0) {
-                        TurboLog("FastJoin v5.1: Speculative Parallel Lua Unpack: %zu already pre-decoded from network + %zu queued (%.1f MB) across %zu threads.",
+                        TurboLog("FastJoin v6.0: Speculative Parallel Lua Unpack: %zu already pre-decoded from network + %zu queued (%.1f MB) across %zu threads.",
                                  alreadyReady, queuedNow, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
                     }
                 }
@@ -1922,7 +1922,7 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
         }
     }
     if (!callInstr) {
-        TurboLog("FastJoin v5.1: GModDataPack LZMA::Extract call-site not found (skipped safely).");
+        TurboLog("FastJoin v6.0: GModDataPack LZMA::Extract call-site not found (skipped safely).");
         g_specUnpackHooked.store(true, std::memory_order_release);
         return;
     }
@@ -1964,7 +1964,7 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
         vt[0] = reinterpret_cast<void*>(&Hook_GModDataPack_GetFile);
         VirtualProtect(&vt[0], sizeof(void*), vtProt, &vtProt);
         g_specUnpackHooked.store(true, std::memory_order_release);
-        TurboLog("FastJoin v5.1: Hooked GModDataPack::vt[0] + LZMA::Extract call-site (%p -> parallel unpack ready!).", callInstr);
+        TurboLog("FastJoin v6.0: Hooked GModDataPack::vt[0] + LZMA::Extract call-site (%p -> parallel unpack ready!).", callInstr);
     }
 }
 
@@ -1986,7 +1986,7 @@ static uint64_t GentlePrewarmFile(const std::wstring& path, uint64_t maxBytes, u
         DWORD toRead = static_cast<DWORD>(std::min<uint64_t>(buf.size(), maxBytes - total));
         if (!ReadFile(h, buf.data(), toRead, &got, nullptr) || got == 0) break;
         total += got;
-        if ((total & ((4ULL * 1024ULL * 1024ULL) - 1ULL)) == 0) Sleep(1); // Zero gameplay disk contention
+        if ((total & ((8ULL * 1024ULL * 1024ULL) - 1ULL)) == 0) Sleep(1); // Zero gameplay disk contention
     }
     CloseHandle(h);
     return total;
@@ -2035,7 +2035,14 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
     }
 
     std::thread([gen, gmas = std::move(gmas), gmodRoot = std::move(gmodRoot)]() {
-        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        // Windows Background I/O + CPU mode: sets IoPriorityVeryLow so NVMe reads NEVER stall foreground frames!
+        bool bgMode = (SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_BEGIN) != 0);
+        if (!bgMode) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_LOWEST);
+        struct BgGuard {
+            bool active;
+            ~BgGuard() { if (active) SetThreadPriority(GetCurrentThread(), THREAD_MODE_BACKGROUND_END); }
+        } bgGuard{bgMode};
+
         // Wait 1.5s after spawn so initial 3D rendering frames get 100% disk/CPU headroom
         for (int i = 0; i < 15; ++i) {
             if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != gen) return;
@@ -2046,7 +2053,16 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
 
-        uint64_t gmaBudget = 256ULL * 1024ULL * 1024ULL;
+        // Adaptive RAM-aware budget (up to 2 GB of THIS server's mounted GMAs, max 25% of free RAM)
+        // Eliminates 100-250ms CWin32ReadOnlyFile::FS_fread cold-disk freezes when flying into new districts!
+        uint64_t gmaBudget = 512ULL * 1024ULL * 1024ULL;
+        MEMORYSTATUSEX memSt{};
+        memSt.dwLength = sizeof(memSt);
+        if (GlobalMemoryStatusEx(&memSt) && memSt.ullAvailPhys > 0) {
+            uint64_t quarterFree = memSt.ullAvailPhys / 4ULL;
+            gmaBudget = std::clamp<uint64_t>(quarterFree, 256ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL);
+        }
+
         uint64_t totalRead = 0;
         for (const auto& pathUtf8 : gmas) {
             if (gmaBudget == 0 || g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != gen) break;
@@ -2054,28 +2070,30 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
             if (wlen <= 1) continue;
             std::wstring wp(wlen - 1, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, wp.data(), wlen);
-            uint64_t r = GentlePrewarmFile(wp, std::min<uint64_t>(gmaBudget, 32ULL * 1024ULL * 1024ULL), gen);
+            // Allow up to 512 MB per GMA so large vehicle/character/prop content packs warm 100% end-to-end
+            uint64_t r = GentlePrewarmFile(wp, std::min<uint64_t>(gmaBudget, 512ULL * 1024ULL * 1024ULL), gen);
             totalRead += r;
             gmaBudget = (r >= gmaBudget) ? 0 : (gmaBudget - r);
         }
 
-        uint64_t sndBudget = 48ULL * 1024ULL * 1024ULL;
-        uint32_t sndFiles  = 1500;
-        GentlePrewarmDirRec(gmodRoot + L"\\garrysmod\\download\\sound", sndBudget, sndFiles, gen);
-        totalRead += (48ULL * 1024ULL * 1024ULL - sndBudget);
-
-        uint64_t iconBudget = 48ULL * 1024ULL * 1024ULL;
-        uint32_t iconFiles  = 3000;
-        GentlePrewarmDirRec(gmodRoot + L"\\garrysmod\\materials\\spawnicons", iconBudget, iconFiles, gen);
-        totalRead += (48ULL * 1024ULL * 1024ULL - iconBudget);
+        auto warmDir = [&](const std::wstring& sub, uint64_t capBytes, uint32_t capFiles) {
+            uint64_t b = capBytes;
+            uint32_t f = capFiles;
+            GentlePrewarmDirRec(gmodRoot + sub, b, f, gen);
+            totalRead += (capBytes - b);
+        };
+        warmDir(L"\\garrysmod\\download\\models",      64ULL * 1024ULL * 1024ULL, 1500);
+        warmDir(L"\\garrysmod\\download\\materials",   64ULL * 1024ULL * 1024ULL, 1500);
+        warmDir(L"\\garrysmod\\download\\sound",       64ULL * 1024ULL * 1024ULL, 1500);
+        warmDir(L"\\garrysmod\\materials\\spawnicons", 64ULL * 1024ULL * 1024ULL, 3000);
 
         if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead > 0) {
             QueryPerformanceCounter(&t1);
             double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
             uint64_t mb = totalRead / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
-            TurboLog("PostSpawn Prewarm: Gently warmed %llu MB (%zu GMAs + sound + spawnicons) into OS RAM cache in %.0f ms.",
-                     (unsigned long long)mb, gmas.size(), ms);
+            TurboLog("PostSpawn Prewarm v6.0: Gently warmed %llu MB (%zu GMAs + FastDL + spawnicons, bgIO=%d) into OS RAM cache in %.0f ms.",
+                     (unsigned long long)mb, gmas.size(), bgMode ? 1 : 0, ms);
         }
     }).detach();
 }

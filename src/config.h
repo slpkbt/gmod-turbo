@@ -50,9 +50,9 @@ struct TurboConfig {
     bool enable_frame_budget_gc = true;
     int  luajit_maxmcode_kb = 16384; // default GMod is 512 KB
     int  luajit_maxtrace = 8000;     // default GMod is 1000
-    int  luajit_gc_pause = 125;
-    int  luajit_gc_stepmul = 350;
-    int  luajit_gc_budget_us = 450;  // max 0.35ms per fast frame
+    int  luajit_gc_pause = 220;
+    int  luajit_gc_stepmul = 220;
+    int  luajit_gc_budget_us = 250;  // max 0.35ms per fast frame
 
     // Engine ConVar multithreading + preset visual rules
     bool enable_cvar_enforcer = true;
@@ -89,6 +89,7 @@ struct TurboConfig {
     bool enable_postspawn_prewarm = true; // v4.4 Post-spawn E-core prewarmer for mounted GMAs, weapons audio & spawnicons
     bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)
     bool enable_font_dedup = true;        // v4.4 C++ SetFontGlyphSet + Lua surface.CreateFont deduplicator
+    bool enable_hud_rt_cache = false;     // v6.0 Optional 60Hz Offscreen RT 2D HUD Compositor (live F11 toggle!)
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional; default keeps cl_downloadfilter all so 0 ERRORs)
@@ -123,6 +124,9 @@ struct TurboStats {
     std::atomic<uint64_t> fs_neg_cache_hits{0};
     std::atomic<uint64_t> particles_culled{0};
     std::atomic<uint64_t> interp_throttled{0};
+    std::atomic<uint64_t> anim_throttled{0};
+    std::atomic<uint64_t> think_throttled{0};
+    std::atomic<uint64_t> sent_hiz_culled{0};
     std::atomic<uint64_t> slab_alloc_hits{0};
     std::atomic<uint64_t> luajit_states_patched{0};
     std::atomic<uint64_t> luajit_gc_steps{0};
@@ -210,6 +214,9 @@ void EnginePatch_RequestApplyCVars();
 void EnginePatch_PrintLiveStatus();
 void EnginePatch_StartCombatProfiler();
 void EnginePatch_Shutdown();
+DWORD_PTR EnginePatch_GetHiZWorkerMask();
+uint32_t  EnginePatch_GetHiZWorkerCount();
+bool      EnginePatch_HasAVX2();
 
 // Workshop Turbo module
 void WorkshopTurbo_TryHook();

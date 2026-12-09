@@ -72,10 +72,7 @@ Copy-Item (Join-Path $Root "scripts\uninstall.ps1")    (Join-Path $DistDir "unin
 Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "README.md") -Force
 Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
 New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
-Copy-Item (Join-Path $Root "assets\hero_v5.png")       (Join-Path $DistDir "assets\hero_v5.png") -Force
-Copy-Item (Join-Path $Root "assets\v5_showcase.png")   (Join-Path $DistDir "assets\v5_showcase.png") -Force
 Copy-Item (Join-Path $Root "assets\benchmark.png")     (Join-Path $DistDir "assets\benchmark.png") -Force
-Copy-Item (Join-Path $Root "assets\fastjoin.png")      (Join-Path $DistDir "assets\fastjoin.png") -Force
 Copy-Item (Join-Path $Root "assets\architecture.png")  (Join-Path $DistDir "assets\architecture.png") -Force
 
 Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue

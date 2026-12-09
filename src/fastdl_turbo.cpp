@@ -463,7 +463,7 @@ static void Hook_DownloadManager_Update(void* self) {
                     }
                     if (added > 0) {
                         g_dlCv.notify_all();
-                        TurboLog("FastDL Turbo v5.1: Pre-fetching %u queued FastDL files in parallel (8 WinHTTP threads).", added);
+                        TurboLog("FastDL Turbo v6.0: Pre-fetching %u queued FastDL files in parallel (8 WinHTTP threads).", added);
                     }
                 }
             }
@@ -494,7 +494,7 @@ void FastDLTurbo_TryHook() {
         vt[1] = reinterpret_cast<void*>(&Hook_DownloadManager_Update);
         VirtualProtect(&vt[1], sizeof(void*), oldProt, &oldProt);
         g_fastDlHooked.store(true, std::memory_order_release);
-        TurboLog("FastDL Turbo v5.1: Hooked engine.dll CDownloadManager::Update (vt[1]=%p -> 8-thread WinHTTP pre-fetcher ready!).",
+        TurboLog("FastDL Turbo v6.0: Hooked engine.dll CDownloadManager::Update (vt[1]=%p -> 8-thread WinHTTP pre-fetcher ready!).",
                  reinterpret_cast<void*>(g_origDownloadMgrUpdate));
     }
 }

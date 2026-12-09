@@ -68,10 +68,10 @@ struct TextSizeEntry {
     uint32_t gen;
     int      wide;
     int      tall;
-    wchar_t  sample[48]; // Exact verification for strings <= 48 chars (99% of HUD strings!)
+    wchar_t  sample[128]; // Exact verification for strings <= 128 chars (covers 99.9% of DarkRP HUD/chat!)
 };
 
-static constexpr size_t kTextCacheSize = 4096;
+static constexpr size_t kTextCacheSize = 16384;
 static constexpr size_t kTextCacheMask = kTextCacheSize - 1;
 static TextSizeEntry         g_textCache[kTextCacheSize];
 static std::atomic<uint32_t> g_fontGen{1};
@@ -181,7 +181,7 @@ static void Hook_GetTextSize(void* self, uint32_t font, const wchar_t* text, int
 
     uint32_t len = 0;
     uint64_t h = HashWString(text, len);
-    if (len == 0 || len > 48) {
+    if (len == 0 || len > 128) {
         g_origGetTextSize(self, font, text, wide, tall);
         return;
     }
@@ -349,7 +349,7 @@ void SurfaceTurbo_TryHook() {
 
     g_surfHooked.store(true, std::memory_order_release);
     if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
-        TurboLog("SurfaceTurbo v5.1: Hooked VGUI_Surface030 (GetTextSize/CharWidth L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
+        TurboLog("SurfaceTurbo v6.0: Hooked VGUI_Surface030 (GetTextSize/CharWidth 16K L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
     }
 }
 

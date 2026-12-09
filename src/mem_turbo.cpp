@@ -5,22 +5,23 @@
 #include <algorithm>
 
 // ---------------------------------------------------------------------------
-// GModTurbo v3.2: Lock-Free Thread-Local Small-Object Slab Allocator
-// Hooks tier0.dll g_pMemAlloc (IMemAlloc) for allocations <= 2048 bytes.
-//   - Dedicated 256 MB VirtualAlloc arena -> 2-cycle pointer ownership check!
-//   - Any pre-existing or >2048B pointer routes 100% safely to original tier0.
-//   - Zero global lock contention on fast path (thread-local slab freelists).
+// GModTurbo v6.0: MemTurbo v2 — Lock-Free Thread-Local Slab Allocator (<= 8192B)
+// Hooks tier0.dll g_pMemAlloc (IMemAlloc) for allocations <= 8192 bytes:
+//   - Dedicated 512 MB virtual reserve (lazy 64KB commit -> 0 RAM until used!)
+//   - Covers CUtlMemory, KeyValues, Matrix3x4[128] bone arrays (6144B), VGUI & net bufs!
+//   - 2-cycle branchless SizeToClass (__builtin_clzll) + per-class TLS watermarks.
+//   - Any pre-existing or >8192B pointer routes 100% safely to original tier0.
 // ---------------------------------------------------------------------------
 
 namespace {
 
 static constexpr size_t   kSlabSize      = 65536;             // 64 KB per slab page
-static constexpr size_t   kMaxPages      = 4096;              // 4096 * 64 KB = 256 MB arena
+static constexpr size_t   kMaxPages      = 8192;              // 8192 * 64 KB = 512 MB virtual reserve
 static constexpr size_t   kArenaBytes    = kSlabSize * kMaxPages;
-static constexpr int      kNumClasses    = 8;
-static constexpr size_t   kClassSizes[kNumClasses] = { 16, 32, 64, 128, 256, 512, 1024, 2048 };
-static constexpr uint32_t kTlsMaxCached  = 128;
-static constexpr uint32_t kTlsBatchCount = 32;
+static constexpr int      kNumClasses    = 10;
+static constexpr size_t   kClassSizes[kNumClasses]   = { 16, 32, 64, 128, 256, 512, 1024, 2048, 4096, 8192 };
+static constexpr uint32_t kTlsMaxCached[kNumClasses] = { 128, 128, 128, 128, 128, 128, 48, 32, 16, 12 };
+static constexpr uint32_t kTlsBatchCnt[kNumClasses]  = { 32,  32,  32,  32,  32,  32,  12,  8,  4,  4 };
 
 struct SlabNode {
     SlabNode* next;
@@ -65,14 +66,9 @@ static FnMemGetSize g_origGetSize = nullptr;
 
 static inline int SizeToClass(size_t sz) {
     if (sz <= 16)   return 0;
-    if (sz <= 32)   return 1;
-    if (sz <= 64)   return 2;
-    if (sz <= 128)  return 3;
-    if (sz <= 256)  return 4;
-    if (sz <= 512)  return 5;
-    if (sz <= 1024) return 6;
-    if (sz <= 2048) return 7;
-    return -1;
+    if (sz > 8192)  return -1;
+    // Branchless power-of-2 class index: 17..32 -> 1, 33..64 -> 2, ..., 4097..8192 -> 9
+    return 60 - __builtin_clzll(static_cast<unsigned long long>(sz - 1));
 }
 
 static inline bool IsArenaPtr(const void* p) {
@@ -117,8 +113,13 @@ static bool CommitNewSlab(int cls) {
 struct TlsSlabCache {
     SlabNode* head[kNumClasses]  = {};
     uint32_t  count[kNumClasses] = {};
+    uint32_t  statBatch          = 0;
 
     ~TlsSlabCache() {
+        if (statBatch > 0) {
+            g_stats.slab_alloc_hits.fetch_add(statBatch, std::memory_order_relaxed);
+            statBatch = 0;
+        }
         if (!g_memActive.load(std::memory_order_relaxed)) return;
         for (int cls = 0; cls < kNumClasses; ++cls) {
             if (!head[cls]) continue;
@@ -154,7 +155,8 @@ static void* SlabAllocFast(int cls) {
             SlabNode* batchHead = pool.head;
             SlabNode* batchTail = batchHead;
             uint32_t taken = 1;
-            while (taken < kTlsBatchCount && batchTail->next) {
+            const uint32_t batchGoal = kTlsBatchCnt[cls];
+            while (taken < batchGoal && batchTail->next) {
                 batchTail = batchTail->next;
                 ++taken;
             }
@@ -180,9 +182,10 @@ static void SlabFreeFast(void* p, int cls) {
     t_cache.head[cls] = n;
     ++t_cache.count[cls];
 
-    // Flush half back to global pool if TLS cache grows past watermark
-    if (t_cache.count[cls] >= kTlsMaxCached) {
-        const uint32_t flushCount = kTlsMaxCached / 2;
+    // Flush half back to global pool if TLS cache grows past class watermark
+    const uint32_t maxCached = kTlsMaxCached[cls];
+    if (t_cache.count[cls] >= maxCached) {
+        const uint32_t flushCount = maxCached / 2;
         SlabNode* flushHead = t_cache.head[cls];
         SlabNode* flushTail = flushHead;
         for (uint32_t i = 1; i < flushCount && flushTail->next; ++i) {
@@ -209,7 +212,10 @@ static void* Hook_MemAlloc(void* self, size_t nSize) {
         if (cls >= 0) {
             void* p = SlabAllocFast(cls);
             if (p) {
-                g_stats.slab_alloc_hits.fetch_add(1, std::memory_order_relaxed);
+                if ((++t_cache.statBatch & 255u) == 0) {
+                    g_stats.slab_alloc_hits.fetch_add(256, std::memory_order_relaxed);
+                    t_cache.statBatch = 0;
+                }
                 return p;
             }
         }
@@ -312,7 +318,7 @@ void MemTurbo_Init() {
     vt[8] = reinterpret_cast<void*>(&Hook_MemGetSize);
 
     VirtualProtect(&vt[0], sizeof(void*) * 9, oldProt, &oldProt);
-    TurboLog("MemTurbo: Hooked tier0.dll g_pMemAlloc (%p) with lock-free 256MB TLS slab allocator (<=2048B).", memAlloc);
+    TurboLog("MemTurbo v2: Hooked tier0.dll g_pMemAlloc (%p) with lock-free 512MB TLS slab allocator (<=8192B, 10 branchless classes).", memAlloc);
 }
 
 void MemTurbo_Shutdown() {

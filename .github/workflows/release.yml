@@ -61,27 +61,28 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — Frametime & Stutter Elimination + Hyper-Join v5
+            ## GModTurbo x64 ${{ github.ref_name }}
 
-            Eliminates **100–750 ms mid-game DarkRP frametime spikes** identified in live session telemetry — plus the full **v5 Hyper-Join (4 MB/s live-unpacked Lua + First-Join UGC 2.0 Hyper-Mount + 8-Thread FastDL), 9 Native Zero-Stutter Subsystems, FastDisconnect, and Obsidian Glass Loading HUD**.
+            Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for Garry's Mod (`x86-64`).
 
-            ### What's New in v5.1
-            - **Zero DXVK Shader-Compiler P-Core Starvation:** removed `d3d9_dxvk.dll` from forced `ABOVE_NORMAL` P-core pinning so background Vulkan shader compilers never preempt the Render Thread; tuned `dxvk.conf` (`dxvk.numCompilerThreads = 4`, `dxvk.enableMemoryDefrag = False`, `d3d9.maxFrameLatency = 2`, `d3d9.deviceLocalConstantBuffers = False`)
-            - **One-Shot Thread Scheduler (Kills 2s Kernel Snapshot Spikes):** caches tuned TIDs so each thread is pinned **once** (no repeated `SetThreadIdealProcessor` core migration or 2-second global `CreateToolhelp32Snapshot` stalls); Render Thread pin no longer resets on Main Thread `Present()`
-            - **Anti-`GCSatomic` LuaJIT GC Tuning:** tightened `GCPause` (`220 → 125`), `GCStepMul` (`250 → 350`), and `GCBudgetUs` (`350 → 450`), upgraded `FrameBudgetGC` to `step=8` (up to 12 steps on `<14ms` frames) + 1 light step on heavy combat frames to prevent 200–750 ms stop-the-world LuaJIT GC pauses
-            - **Zero Disk `fflush()` in `Present()`:** moved buffered `gmod_turbo.log` disk flushes off the Render Thread onto the `LOWEST`-priority E-core watcher thread
-            - **Server-Safe Netcode & Deeper Post-Spawn Prewarm:** restored `net_compresspackets_minsize 1024`, stopped overriding server-negotiated `cl_updaterate`/`cl_cmdrate` after join, and raised background E-core GMA prewarming to **256 MB**
+            ### Highlights in v6.0
+            - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** Upgraded BSP Hi-Z to `256x144` + `64x36` 4x4 Min-Z mip pyramid (`4,096` triangles on 4+ cores, `160x92` / `1,536` on `<=3` cores) with runtime CPUID+XGETBV AVX2 dispatch (portable SSE2 fallback, zero global `-mavx2`), Dekker `seq_cst` worker wakeup guard, and RTTI coverage for `C_SENT_anim`, `C_SENT_AI`, `C_LuaNextBot`, and `C_GMOD_Player`
+            - **Offscreen & Behind-Wall Entity Throttling:** Hooked `UpdateClientSideAnimation` (`vt[236]`, 108+ vtables) and `ClientThink` (`voff=24, vt[1]` with `CLIENT_THINK_ALWAYS` pass detector), plus `2048`-slot `SetupBones` cache with SSE2 `CopyAndTranslateBones()` translation up to `64u`
+            - **Pre-Addon Lua & VGUI Accelerators:** Hooked `CLuaInterface::FindAndRunScript` (`vt[97]`) to install event-driven `ents.GetAll`/`player.GetAll`/`ents.FindByClass`/`FindByModel`/`FindByName` caches, `LocalPlayer()` cache, LuaJIT L1 `surface.GetTextSize` + `16384x128` C++ `SurfaceTurbo` cache, and static `Material()` cache before gamemode addons load
+            - **Optional 60 Hz 2D HUD RT Compositor (`EnableHudRtCache`):** Opt-in `F11` live toggle that caches heavy `HUDPaint` hooks into an offscreen RT at 60 Hz (full rate while cursor is visible, `pcall`-safe RT pop)
+            - **Universal 3-Tier CPU Scheduler + MMCSS + Anti-EcoQoS:** Adapts automatically to Hybrid Intel P+E, homogeneous AMD Ryzen / Intel, and `<=3`-core CPUs; registers Main/Render under Windows MMCSS `"Games"` (`avrt.dll`), disables Win11 EcoQoS throttling, restores `vstdlib` `Pool=8` at `ABOVE_NORMAL` off Core 0/1, and enables `r_queued_decals 1`
+            - **`MemTurbo v2` Slab Allocator:** Expanded to `512 MB` lazy virtual reserve with 10 branchless classes (`16B` to `8192B`), covering `6,144B` `Matrix3x4[128]` bone arrays
+            - **Adaptive `bgIO=1` Post-Spawn GMA Prewarm:** Uses `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) up to `2,048 MB` (max 25% free RAM) to eliminate 170-750 ms district-streaming disk hitches
+            - **Fixed `r_3dsky` Preset Override on Join:** Automatically re-applies the active visual preset at `PostBoot`, `OnFirstWorldFrame`, and `+2.5s` post-spawn so server `InitPostEntity` scripts cannot turn off `r_3dsky` or reflections in `Quality` mode; restored `r_3dsky 1` in `Balanced`
 
-            ### Includes All v5.0 Flagship Features
-            - **4 MB/s Lua Pipeline + Live UDP → 8-Thread Speculative LZMA Unpack** + 6-thread async `cache/lua/` writers + 5,000-file RAM prewarmer
-            - **First-Join Direct UGC 2.0 Workshop Hyper-Mount** (0 ms raw `GMAD` mount bypassing 4.5s WebAPI) + **8-Thread WinHTTP FastDL**
-            - **Zero-Stutter Suite:** SQLite `WAL` + 64 MB mmap (`cl.db`/`mn.db`/`sv.db`), `SpawnIcon:SetModel` frame-budget queue, C++/Lua font dedup, `CConsolePanel` spam dedup, **FastDisconnect**, and **FastQuit**
-            - **Obsidian Glass Loading HUD v5.1** with dynamic phase palettes, live join stopwatch/ETA/area-sparkline, and guaranteed post-spawn auto-hide (`EngIsInGame()`)
+            ### Measured Live DarkRP Results (`rp_bangclaw_umb_v1a`, `i5-13600KF + RTX 5060 @ 1440p`, `Preset=Quality`)
+            - City (`610-770` draw calls/f): `105-140 FPS` -> **`198-221 FPS`** (`1% Low 25-45` -> **`60-74 FPS`**)
+            - Dense Hub (`~1,400` draw calls/f): `92.2 FPS` (`1% Low 26.3`, `81.3 ms` peak) -> **`122.5 FPS`** (`1% Low 47.1`, `31.5 ms` peak)
+            - `client.dll` Main Thread share: `42.7%` -> **`27.1%`**; `ents.FindByClass`: `11.0%` -> **`0.0%`**; `GetTextSize` C++ calls reduced **`1,769x`**
+            - Mid-game streaming spikes: `173-754 ms` -> **`16-38 ms`** (`1,593 MB` across 17 GMAs prewarmed in `4.3s`)
 
-            ### One-Line Install (Windows PowerShell)
+            ### Install (Windows PowerShell)
             ```powershell
             irm https://raw.githubusercontent.com/slpkbt/gmod-turbo/main/scripts/web_install.ps1 | iex
             ```
-            *(Or download `GModTurbo-x64.zip` below, extract, and run `install.ps1`.)*
-
-            Developed by [@slpkbt](https://github.com/slpkbt).
+            Or extract `GModTurbo-x64.zip` below and run `install.ps1`.
