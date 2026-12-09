@@ -4,6 +4,7 @@
 #include <vector>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <thread>
 #include <algorithm>
 #include <mutex>
@@ -799,9 +800,12 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            1260,    applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread",   1,       applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",        1,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",512,     applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_cmdrate",                 66,      applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_updaterate",              66,      applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",1024,    applied);
+        // Only raise cl_cmdrate/cl_updaterate before joining a server; never override server-negotiated tickrate (e.g. 33-tick DarkRP)!
+        if (!g_inGameClientActive.load(std::memory_order_relaxed)) {
+            SetConVarInt(icvar, fnFindVar, isCvar007, "cl_cmdrate",             66,      applied);
+            SetConVarInt(icvar, fnFindVar, isCvar007, "cl_updaterate",          66,      applied);
+        }
     }
 
     if (applied > 0) {
@@ -2036,19 +2040,24 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
             : 16.0;
         g_lastCycleQpc = now;
 
-        if (dtMs > 0.1 && dtMs < 12.0) {
-            void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
-            if (L) {
-                int64_t budgetTicks = (g_qpcFreq.QuadPart * std::clamp(g_cfg.luajit_gc_budget_us, 100, 1500)) / 1000000LL;
+        void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        if (L && dtMs > 0.1) {
+            if (dtMs < 14.0) {
+                int64_t budgetTicks = (g_qpcFreq.QuadPart * std::clamp(g_cfg.luajit_gc_budget_us, 150, 1500)) / 1000000LL;
                 LARGE_INTEGER t0 = now;
-                for (int step = 0; step < 8; ++step) {
-                    int finished = g_lua_gc(L, kLUA_GCSTEP, 2);
+                for (int step = 0; step < 12; ++step) {
+                    int finished = g_lua_gc(L, kLUA_GCSTEP, 8);
                     g_stats.luajit_gc_steps.fetch_add(1, std::memory_order_relaxed);
                     if (finished) break;
                     LARGE_INTEGER tCur{};
                     QueryPerformanceCounter(&tCur);
                     if (tCur.QuadPart - t0.QuadPart >= budgetTicks) break;
                 }
+            } else {
+                // Keep steady incremental drain even on heavy combat frames so LuaJIT never builds up
+                // a massive multi-hundred-millisecond GCSatomic stop-the-world pause!
+                g_lua_gc(L, kLUA_GCSTEP, 4);
+                g_stats.luajit_gc_steps.fetch_add(1, std::memory_order_relaxed);
             }
         }
         } // end else if (enable_frame_budget_gc)
@@ -2610,13 +2619,24 @@ static void TryHookLuaShared() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Background Watcher: Thread Affinity Sweep + Chromium Subprocess Demotion
+// 4. Background Watcher: One-Shot Thread Affinity Sweep + Chromium Subprocess Demotion
+//    (v5.0.1 Anti-Stutter Fix: tune each TID ONCE so we never migrate cores or spam
+//     global kernel snapshots every 2s; NEVER elevate DXVK shader compilers onto P-cores!)
 // ---------------------------------------------------------------------------
+static std::unordered_set<DWORD> g_tunedWorkerTids;
+static std::unordered_set<DWORD> g_tunedCefTids;
+static uint32_t                  g_nextWorkerSlot = 2;
+static bool                      g_prevDemoteCefState = false;
+
 static void SweepThreadsAndSubprocesses() {
     DWORD myPid = GetCurrentProcessId();
     // FastBoot Smart Scheduling: keep Chromium/CEF on full P-cores during startup AND after disconnect!
     // Only demote Chromium/DHTML to E-cores + BELOW_NORMAL while actively in-game (CLIENT state active).
     bool demoteCefNow = g_cfg.demote_chromium_subprocesses && g_inGameClientActive.load(std::memory_order_relaxed);
+    if (demoteCefNow != g_prevDemoteCefState) {
+        g_tunedCefTids.clear();
+        g_prevDemoteCefState = demoteCefNow;
+    }
 
     if (demoteCefNow) {
         g_cefDemotedActive.store(true, std::memory_order_release);
@@ -2653,27 +2673,23 @@ static void SweepThreadsAndSubprocesses() {
     HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
 
+    if (g_tunedWorkerTids.size() > 512) g_tunedWorkerTids.clear();
+    if (g_tunedCefTids.size() > 512)    g_tunedCefTids.clear();
+
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
     DWORD myTid     = GetCurrentThreadId();
-    uint32_t workerSlot = 2;
 
     if (Thread32First(snap, &te)) {
         do {
             if (te.th32OwnerProcessID != myPid) continue;
-            if (te.th32ThreadID == myTid) continue;
+            DWORD tid = te.th32ThreadID;
+            if (tid == myTid || tid == g_mainThreadId || (renderTid != 0 && tid == renderTid)) continue;
+            if (g_tunedWorkerTids.find(tid) != g_tunedWorkerTids.end()) continue;
+            if (g_tunedCefTids.find(tid) != g_tunedCefTids.end()) continue;
 
-            if (te.th32ThreadID == g_mainThreadId) {
-                PinThreadToPCores(te.th32ThreadID, THREAD_PRIORITY_HIGHEST, 0);
-                continue;
-            }
-            if (renderTid != 0 && te.th32ThreadID == renderTid) {
-                PinThreadToPCores(te.th32ThreadID, THREAD_PRIORITY_ABOVE_NORMAL, 1);
-                continue;
-            }
-
-            HANDLE hTh = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, te.th32ThreadID);
+            HANDLE hTh = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, tid);
             if (!hTh) continue;
 
             uintptr_t startAddr = 0;
@@ -2687,24 +2703,25 @@ static void SweepThreadsAndSubprocesses() {
                         SetThreadAffinityMask(hTh, g_topo.eCoreMask);
                     }
                     SetThreadPriority(hTh, THREAD_PRIORITY_BELOW_NORMAL);
-                } else if (AddressInModule(startAddr, "d3d9_dxvk.dll") ||
-                           AddressInModule(startAddr, "materialsystem.dll") ||
+                    g_tunedCefTids.insert(tid);
+                } else if (AddressInModule(startAddr, "materialsystem.dll") ||
                            AddressInModule(startAddr, "vstdlib.dll") ||
                            AddressInModule(startAddr, "studiorender.dll")) {
-                    // v4.1 Priority Inversion Fix: elevate worker pool threads to ABOVE_NORMAL and steer
-                    // their ideal cores to P-cores 2..(P-1) so Main Thread (slot 0, HIGHEST) & Render
-                    // Thread (slot 1) never starve/preempt the workers they wait on in ZwWaitForAlertByThreadId!
+                    // Elevate ONLY Source Engine worker pool threads onto P-cores 2..(P-1) ONCE!
+                    // NEVER touch d3d9_dxvk.dll threads: DXVK manages its own CS vs background shader-compiler
+                    // priorities — elevating DXVK compiler threads to ABOVE_NORMAL on P-cores starves Render Thread!
                     SetThreadAffinityMask(hTh, g_topo.pCoreMask);
                     SetThreadPriority(hTh, THREAD_PRIORITY_ABOVE_NORMAL);
                     if (g_topo.pCorePhysicalCount > 2) {
                         uint32_t span = g_topo.pCorePhysicalCount - 2;
-                        uint32_t slot = 2 + (workerSlot % span);
+                        uint32_t slot = 2 + (g_nextWorkerSlot % span);
                         SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[slot]);
-                        ++workerSlot;
+                        ++g_nextWorkerSlot;
                     } else if (g_topo.pCorePhysicalCount > 0) {
-                        SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[workerSlot % g_topo.pCorePhysicalCount]);
-                        ++workerSlot;
+                        SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[g_nextWorkerSlot % g_topo.pCorePhysicalCount]);
+                        ++g_nextWorkerSlot;
                     }
+                    g_tunedWorkerTids.insert(tid);
                 }
             }
             CloseHandle(hTh);
@@ -2721,6 +2738,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
 
     int tick = 0;
     uint64_t startMs = GetTickCount64();
+    bool prevInGame = false;
     while (g_running.load(std::memory_order_relaxed)) {
         FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();
@@ -2736,12 +2754,17 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         ServerBrowserTurbo_TryHook();
 
         bool fastBootPhase = (GetTickCount64() - startMs) < 8000ULL;
-        if (!fastBootPhase && (tick % 4 == 0)) {
+        bool curInGame = g_inGameClientActive.load(std::memory_order_relaxed);
+        bool stateChanged = (curInGame != prevInGame);
+        prevInGame = curInGame;
+
+        if (stateChanged || (!fastBootPhase && (tick % 24 == 0)) || (fastBootPhase && (tick % 80 == 0))) {
             SweepThreadsAndSubprocesses();
             RefreshThreadPoolCount();
-        } else if (fastBootPhase && (tick % 40 == 0)) {
-            SweepThreadsAndSubprocesses();
-            RefreshThreadPoolCount();
+        }
+        // Flush buffered telemetry log asynchronously from this LOWEST-priority E-core thread (never from Present()!)
+        if (!fastBootPhase && (tick % 8 == 0)) {
+            TurboLogFlush();
         }
         ++tick;
         // 25ms rapid poll during first 8s of boot so SteamUGC vt[74]/vt[75] is ALWAYS hooked before menusystem!
@@ -2807,16 +2830,19 @@ void EnginePatch_Init() {
     FileSystemTurbo_TryHook();
     ServerBrowserTurbo_TryHook();
     ApplyEngineCVarsMainThread("Startup");
+    TurboLogFlush();
 
     g_running.store(true, std::memory_order_release);
     g_watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, nullptr, 0, nullptr);
 }
 
 void EnginePatch_OnPresent(DWORD renderThreadId) {
-    DWORD prevRender = g_renderThreadId.exchange(renderThreadId, std::memory_order_relaxed);
-    if (prevRender != renderThreadId && renderThreadId != g_mainThreadId) {
-        PinThreadToPCores(renderThreadId, THREAD_PRIORITY_ABOVE_NORMAL, 1);
-        TurboLog("Pinned dedicated Render Thread (TID=%lu) to P-core slot #1.", renderThreadId);
+    if (renderThreadId != g_mainThreadId) {
+        DWORD prevRender = g_renderThreadId.exchange(renderThreadId, std::memory_order_relaxed);
+        if (prevRender != renderThreadId) {
+            PinThreadToPCores(renderThreadId, THREAD_PRIORITY_ABOVE_NORMAL, 1);
+            TurboLog("Pinned dedicated Render Thread (TID=%lu) to P-core slot #1.", renderThreadId);
+        }
     }
 
     uint64_t frames = g_stats.frames.fetch_add(1, std::memory_order_relaxed) + 1;

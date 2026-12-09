@@ -63,12 +63,7 @@ void TurboLog(const char* fmt, ...) {
         vfprintf(g_logFile, fmt, ap);
         va_end(ap);
         fputc('\n', g_logFile);
-        // Periodic flush (1s) instead of synchronous disk flush on every single boot log line!
-        uint64_t now = GetTickCount64();
-        if (now - g_lastLogFlushTick >= 1000ULL) {
-            fflush(g_logFile);
-            g_lastLogFlushTick = now;
-        }
+        // Never call synchronous fflush() from Render/Main hot paths — WatcherThread flushes on E-core!
     }
     LeaveCriticalSection(&g_logCs);
 }

@@ -50,9 +50,9 @@ struct TurboConfig {
     bool enable_frame_budget_gc = true;
     int  luajit_maxmcode_kb = 16384; // default GMod is 512 KB
     int  luajit_maxtrace = 8000;     // default GMod is 1000
-    int  luajit_gc_pause = 220;
-    int  luajit_gc_stepmul = 250;
-    int  luajit_gc_budget_us = 350;  // max 0.35ms per fast frame
+    int  luajit_gc_pause = 125;
+    int  luajit_gc_stepmul = 350;
+    int  luajit_gc_budget_us = 450;  // max 0.35ms per fast frame
 
     // Engine ConVar multithreading + preset visual rules
     bool enable_cvar_enforcer = true;

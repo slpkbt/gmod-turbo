@@ -2046,7 +2046,7 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
 
-        uint64_t gmaBudget = 160ULL * 1024ULL * 1024ULL;
+        uint64_t gmaBudget = 256ULL * 1024ULL * 1024ULL;
         uint64_t totalRead = 0;
         for (const auto& pathUtf8 : gmas) {
             if (gmaBudget == 0 || g_postSpawnPrewarmGen.load(std::memory_order_relaxed) != gen) break;
@@ -2054,7 +2054,7 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
             if (wlen <= 1) continue;
             std::wstring wp(wlen - 1, L'\0');
             MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, wp.data(), wlen);
-            uint64_t r = GentlePrewarmFile(wp, std::min<uint64_t>(gmaBudget, 24ULL * 1024ULL * 1024ULL), gen);
+            uint64_t r = GentlePrewarmFile(wp, std::min<uint64_t>(gmaBudget, 32ULL * 1024ULL * 1024ULL), gen);
             totalRead += r;
             gmaBudget = (r >= gmaBudget) ? 0 : (gmaBudget - r);
         }
