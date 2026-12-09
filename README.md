@@ -1,12 +1,12 @@
 <div align="center">
 
 <a href="https://github.com/slpkbt/gmod-turbo/releases/latest">
-  <img src="assets/hero_v5.png" alt="GModTurbo x64 v5.0 — Source, unleashed." width="100%">
+  <img src="assets/hero_v5.png" alt="GModTurbo x64 v5.1 — Source, unleashed." width="100%">
 </a>
 
 <br>
 
-<h1>GModTurbo x64 &nbsp;<code>v5.0</code></h1>
+<h1>GModTurbo x64 &nbsp;<code>v5.1</code></h1>
 
 <p>
   <strong>The native C++20 engine overhaul Facepunch never shipped.</strong><br>
@@ -25,7 +25,7 @@
 
 <p>
   <a href="#quick-install"><strong>Quick Install</strong></a> &nbsp;·&nbsp;
-  <a href="#whats-new-in-v50"><strong>What's New in v5.0</strong></a> &nbsp;·&nbsp;
+  <a href="#whats-new-in-v51"><strong>What's New in v5.1</strong></a> &nbsp;·&nbsp;
   <a href="#fastboot-hyper-join--instant-disconnect"><strong>Hyper-Join &amp; Exit</strong></a> &nbsp;·&nbsp;
   <a href="#performance--benchmarks"><strong>Benchmarks</strong></a> &nbsp;·&nbsp;
   <a href="#architecture"><strong>Architecture</strong></a> &nbsp;·&nbsp;
@@ -45,7 +45,7 @@ irm https://raw.githubusercontent.com/slpkbt/gmod-turbo/main/scripts/web_install
 ```
 
 > [!TIP]
-> **Automatic & Safe:** Downloads the latest `v5.0` release, verifies `SHA256`, auto-detects your Steam `GarrysMod` path across all drives (`libraryfolders.vdf`), checks Vulkan 1.3 support (falling back cleanly to native D3D9 if absent), backs up existing files, and configures zero-flicker Borderless Fullscreen automatically. **Requires the Garry's Mod `x86-64` beta branch.**
+> **Automatic & Safe:** Downloads the latest `v5.1` release, verifies `SHA256`, auto-detects your Steam `GarrysMod` path across all drives (`libraryfolders.vdf`), checks Vulkan 1.3 support (falling back cleanly to native D3D9 if absent), backs up existing files, and configures zero-flicker Borderless Fullscreen automatically. **Requires the Garry's Mod `x86-64` beta branch.**
 
 <details>
 <summary><strong>Manual Archive Install, Preset Flags &amp; 1-Click Uninstall</strong></summary>
@@ -70,15 +70,24 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 
 ---
 
-## What's New in v5.0
+## What's New in v5.1
 
 <p align="center">
-  <img src="assets/v5_showcase.png" alt="GModTurbo v5.0 Obsidian HUD & Zero-Stutter Suite" width="100%">
+  <img src="assets/v5_showcase.png" alt="GModTurbo v5.1 Obsidian HUD & Zero-Stutter Suite" width="100%">
 </p>
 
-**GModTurbo v5.0** is a ground-up overhaul of server joining, microstutter elimination, and live telemetry — turning every slow, freezing Source Engine choke point into parallel native C++20 pipelines.
+**GModTurbo v5.1** eliminates **100–750 ms mid-game frametime spikes** discovered in live 120-player DarkRP telemetry — on top of the complete **v5.0 Hyper-Join, Obsidian Glass HUD, and Zero-Stutter Engine**.
 
-| Pillar | What Changed in v5.0 | Real Impact |
+### New in v5.1 — Frametime & Stutter Elimination
+- **Zero DXVK Shader-Compiler P-Core Starvation:** stopped elevating `d3d9_dxvk.dll` background threads onto P-cores (`ABOVE_NORMAL`), capped `dxvk.numCompilerThreads = 4`, disabled VRAM defrag pauses (`dxvk.enableMemoryDefrag = False`), switched to host-visible constant buffers (`d3d9.deviceLocalConstantBuffers = False`), and raised `d3d9.maxFrameLatency = 2` for silky 1% Low frametimes.
+- **One-Shot Thread Pinning (Kills 2s Kernel Snapshot Spikes):** caches tuned TIDs so every worker thread is configured **once** instead of hammering `CreateToolhelp32Snapshot` + `SetThreadIdealProcessor` every 2 seconds, and prevents Main Thread `Present()` calls from re-pinning the Render Thread.
+- **Anti-`GCSatomic` LuaJIT GC Tuning:** lowered default `GCPause` (`220 → 125`), raised `GCStepMul` (`250 → 350`) and `GCBudgetUs` (`350 → 450`), increased `FrameBudgetGC` step size (`2 → 8 KB`, up to 12 steps on fast frames) and added a steady 1-step drain on heavy combat frames so LuaJIT never builds up multi-hundred-millisecond stop-the-world pauses.
+- **Zero Disk I/O in `Present()`:** moved buffered `gmod_turbo.log` flushing off the Render Thread (`TurboLog`) onto the `LOWEST`-priority E-core watcher thread.
+- **Server-Respecting Netcode & Deeper GMA Prewarm:** restored `net_compresspackets_minsize 1024`, stopped overriding server-negotiated `cl_updaterate`/`cl_cmdrate` after join, and expanded post-spawn E-core GMA prewarming to **256 MB**.
+
+### Core v5.x Engine Pillars
+
+| Pillar | What Changed in v5.x | Real Impact |
 | :--- | :--- | :--- |
 | **4 MB/s Live Lua Pipeline** | Uncaps `CNetChan` (`rate 4194304`, `net_splitpacket_maxrate 2097152`, `net_splitrate 8`), pipes every arriving UDP Lua file straight into a **6–8 thread speculative LZMA decoder** while the download bar is still moving, writes `cache/lua/` across **6 async threads**, and pre-warms **5,000 recent Lua cache files** into RAM across **6 threads** | Cuts Lua download time and eliminates the `Starting Lua` single-threaded LZMA CPU stall |
 | **First-Join UGC 2.0 Hyper-Mount** | Probes Steam `UGC_GetItemInstallInfo` directly for raw `GMAD` addons even on your **very first join** (before `gmodturbo_ws_cache.bin` exists), mounts ready addons immediately bypassing the 4.5s Steam WebAPI wait, and starts downloading missing addons at **0 ms** | Near-instant Workshop mount on both first joins and rejoins — **100% models, 0 ERRORs** |
@@ -97,7 +106,7 @@ powershell -ExecutionPolicy Bypass -File uninstall.ps1
 
 Profiling real launches, local worlds, and 120-player DarkRP sessions revealed **ten native engine bottlenecks** across `materialsystem.dll`, `client.dll`, `server.dll`, `shaderapidx9.dll`, `menusystem.dll`, `engine.dll`, `GameUI.dll`, and `mainmenu.lua` — all eliminated cleanly in RAM:
 
-| Measured Bottleneck | Stock GMod x64 | GModTurbo v5.0 | Gain |
+| Measured Bottleneck | Stock GMod x64 | GModTurbo v5.1 | Gain |
 | :--- | :---: | :---: | :---: |
 | **Launch → Live Main Menu** (`FastBoot v3` + `MenuBoot v2`) | ~6.8s warm / 10–12s cold | **`1.17s` live** *(3 ms DLL init · 52 ms Wave-1)* | **5.8×** |
 | **Server Disconnect** (`FastDisconnect` Async Cancel) | `10.0s+` *(blocking HTTP/PlayURL `Join()`)* | **Instant async offload** *(+ CEF/BASS restore)* | **Kills 10s+ hang** |
@@ -166,10 +175,10 @@ Profiling real launches, local worlds, and 120-player DarkRP sessions revealed *
 
 | Hotkey | Action |
 | :---: | :--- |
-| **`F11`** | Open/close the **Interactive GModTurbo v5.0 Control Menu** (all live & boot toggles, live counters, auto-saved to `gmod_turbo.ini`) and print full telemetry to console |
+| **`F11`** | Open/close the **Interactive GModTurbo v5.1 Control Menu** (all live & boot toggles, live counters, auto-saved to `gmod_turbo.ini`) and print full telemetry to console |
 | **`Alt + F11`** | Start the **10-Second Dual Combat Profiler** (100 Hz Main/Render RIP + x64 `RtlVirtualUnwind` `WAIT-CALLERS` + Client Lua Hook Profiler `TOP-8` → console & `gmod_turbo.log`) |
 | **`Shift + F11`** | Hot-reload `gmod_turbo.ini` live without restarting Garry's Mod |
-| **`Ctrl + F11`** | Toggle/pin the native **Obsidian Glass Loading HUD v5.0** card anytime |
+| **`Ctrl + F11`** | Toggle/pin the native **Obsidian Glass Loading HUD v5.1** card anytime |
 
 ### Visual Presets *(Switchable Live in `F11`)*
 

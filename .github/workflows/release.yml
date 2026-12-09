@@ -61,26 +61,22 @@ jobs:
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
           body: |
-            ## GModTurbo x64 ${{ github.ref_name }} — Hyper-Join, Zero-Stutter & Obsidian HUD Overhaul
+            ## GModTurbo x64 ${{ github.ref_name }} — Frametime & Stutter Elimination + Hyper-Join v5
 
-            The biggest major release in **GModTurbo** history: **4 MB/s Lua UDP pipeline with live background LZMA pre-decompression**, **First-Join Direct UGC 2.0 Workshop Hyper-Mount**, **9 native anti-stutter & join subsystems** (SQLite WAL + 64 MB mmap, 8-thread WinHTTP FastDL, SpawnIcon frame-budget queue, C++/Lua font deduplicator, console spam dedup, post-spawn E-core prewarmer, FastQuit), **FastDisconnect**, and a **brand-new Obsidian Glass Loading HUD v5.0** with dynamic phase themes and guaranteed post-spawn auto-hide.
+            Eliminates **100–750 ms mid-game DarkRP frametime spikes** identified in live session telemetry — plus the full **v5 Hyper-Join (4 MB/s live-unpacked Lua + First-Join UGC 2.0 Hyper-Mount + 8-Thread FastDL), 9 Native Zero-Stutter Subsystems, FastDisconnect, and Obsidian Glass Loading HUD**.
 
-            ### Highlights in v5.0
-            - **Maximum-Speed Lua & Workshop Joins:**
-              - **4 MB/s Net Pipeline:** raises `rate 4194304`, `net_splitpacket_maxrate 2097152`, `net_splitrate 8`, `net_maxfragments 24576` for fastest possible Lua delivery
-              - **Live Network -> Parallel Speculative LZMA Pipeline:** decompresses arriving Lua files across 6–8 background threads *while remaining files are still arriving over UDP* (plus parallel unpack of disk-cached scripts on `Starting Lua`), backed by 6 async `cache/lua/` writer threads and 6-thread 5,000-file OS RAM prewarming
-              - **First-Join Direct UGC 2.0 Workshop Hyper-Mount:** detects already-installed raw `GMAD` addons directly from Steam UGC folders on *first join* (bypassing the 4.5s Steam WebAPI wait) alongside full/partial local cache mounting and 0 ms parallel pre-downloading
-              - **8-Thread WinHTTP Parallel FastDL Pre-Downloader:** accelerates `sv_downloadurl` HTTP servers 5–10× with zero extra runtime DLL dependencies
-            - **Zero-Stutter In-Game Suite (Kills Inventory, Q-Menu, Settings & First-Shot Freezes):**
-              - **SQLite WAL + 64 MB mmap** on `cl.db` / `mn.db` / `sv.db` (eliminates sync `sql.Query` NTFS/Defender microstutters)
-              - **SpawnIcon:SetModel Frame-Budget Queue** (12 sync + 16/frame deduped drain — kills 1–3s Q-Menu / Inventory / F4 freeze)
-              - **C++ `SetFontGlyphSet` + Lua `surface.CreateFont` Deduplicator** (prevents redundant GDI font rebuilds)
-              - **GameUI `CConsolePanel` Spam Deduplicator** (kills RichText console stalls during `Starting Lua` & combat)
-              - **Post-Spawn E-Core Prewarmer** (gently warms up to 256 MB of mounted GMAs, weapons audio & spawnicons into RAM after spawn)
-              - **FastDisconnect + FastQuit** (instant async `ILuaThreadedCall::Cancel()` on leave + safe 450 ms clean-exit watchdog gated on `engine.dll!Host_Shutdown`)
-            - **Redesigned Obsidian Glass Loading HUD v5.0 + Auto-Hide Fix:**
-              - `448 × 156` dynamic phase card (**Emerald/Cyan** Lua · **Cyan/Violet** Workshop · **Amber/Gold** FastDL), live join stopwatch, `files/s` / `MB/s` speed, live `~Xs left` ETA, gradient area-sparkline, and multi-thread worker LEDs with live `SPEC` counter
-              - Fixed HUD sticking at `WORKSHOP N-1 / N` during Lua download and after spawning in-world (`EngIsInGame()` + `CServerAddons::Think` zeroing)
+            ### What's New in v5.1
+            - **Zero DXVK Shader-Compiler P-Core Starvation:** removed `d3d9_dxvk.dll` from forced `ABOVE_NORMAL` P-core pinning so background Vulkan shader compilers never preempt the Render Thread; tuned `dxvk.conf` (`dxvk.numCompilerThreads = 4`, `dxvk.enableMemoryDefrag = False`, `d3d9.maxFrameLatency = 2`, `d3d9.deviceLocalConstantBuffers = False`)
+            - **One-Shot Thread Scheduler (Kills 2s Kernel Snapshot Spikes):** caches tuned TIDs so each thread is pinned **once** (no repeated `SetThreadIdealProcessor` core migration or 2-second global `CreateToolhelp32Snapshot` stalls); Render Thread pin no longer resets on Main Thread `Present()`
+            - **Anti-`GCSatomic` LuaJIT GC Tuning:** tightened `GCPause` (`220 → 125`), `GCStepMul` (`250 → 350`), and `GCBudgetUs` (`350 → 450`), upgraded `FrameBudgetGC` to `step=8` (up to 12 steps on `<14ms` frames) + 1 light step on heavy combat frames to prevent 200–750 ms stop-the-world LuaJIT GC pauses
+            - **Zero Disk `fflush()` in `Present()`:** moved buffered `gmod_turbo.log` disk flushes off the Render Thread onto the `LOWEST`-priority E-core watcher thread
+            - **Server-Safe Netcode & Deeper Post-Spawn Prewarm:** restored `net_compresspackets_minsize 1024`, stopped overriding server-negotiated `cl_updaterate`/`cl_cmdrate` after join, and raised background E-core GMA prewarming to **256 MB**
+
+            ### Includes All v5.0 Flagship Features
+            - **4 MB/s Lua Pipeline + Live UDP → 8-Thread Speculative LZMA Unpack** + 6-thread async `cache/lua/` writers + 5,000-file RAM prewarmer
+            - **First-Join Direct UGC 2.0 Workshop Hyper-Mount** (0 ms raw `GMAD` mount bypassing 4.5s WebAPI) + **8-Thread WinHTTP FastDL**
+            - **Zero-Stutter Suite:** SQLite `WAL` + 64 MB mmap (`cl.db`/`mn.db`/`sv.db`), `SpawnIcon:SetModel` frame-budget queue, C++/Lua font dedup, `CConsolePanel` spam dedup, **FastDisconnect**, and **FastQuit**
+            - **Obsidian Glass Loading HUD v5.1** with dynamic phase palettes, live join stopwatch/ETA/area-sparkline, and guaranteed post-spawn auto-hide (`EngIsInGame()`)
 
             ### One-Line Install (Windows PowerShell)
             ```powershell

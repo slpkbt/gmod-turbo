@@ -349,7 +349,7 @@ void SurfaceTurbo_TryHook() {
 
     g_surfHooked.store(true, std::memory_order_release);
     if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
-        TurboLog("SurfaceTurbo v5.0: Hooked VGUI_Surface030 (GetTextSize/CharWidth L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
+        TurboLog("SurfaceTurbo v5.1: Hooked VGUI_Surface030 (GetTextSize/CharWidth L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
     }
 }
 

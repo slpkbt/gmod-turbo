@@ -823,7 +823,7 @@ void EnginePatch_RequestApplyCVars() {
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v5.0] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
+    TurboConsoleMsg("[GModTurbo v5.1] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_resource_cache ? "ON" : "OFF",
@@ -861,7 +861,7 @@ static bool IsSystemWaitModuleName(const char* name) {
 
 void EnginePatch_StartCombatProfiler() {
     if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
-        TurboConsoleMsg("[GModTurbo v5.0] Combat Profiler already running (wait for 10s capture to finish)...");
+        TurboConsoleMsg("[GModTurbo v5.1] Combat Profiler already running (wait for 10s capture to finish)...");
         return;
     }
 
@@ -871,7 +871,7 @@ void EnginePatch_StartCombatProfiler() {
     DWORD mainTid   = g_mainThreadId;
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
 
-    TurboConsoleMsg("[GModTurbo v5.0] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
+    TurboConsoleMsg("[GModTurbo v5.1] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
                     mainTid, renderTid);
 
     std::thread([mainTid, renderTid]() {
@@ -1036,7 +1036,7 @@ void EnginePatch_StartCombatProfiler() {
             TurboConsoleMsg("[CombatProf %s TOP-%d] %s", title, topN, hotLine.c_str());
         };
 
-        TurboConsoleMsg("========== [GModTurbo v5.0 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+        TurboConsoleMsg("========== [GModTurbo v5.1 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
                         avgFps, sec, TurboPresetName(g_cfg.preset), g_stats.last_avg_draws.load(std::memory_order_relaxed));
         reportThread("MAIN", mainRips, 8);
 
@@ -1082,7 +1082,7 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v5.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "[GModTurbo v5.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
         "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | Part=%llu | Interp=%llu | FS=%llu | VGUI=%llu/%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
@@ -1529,7 +1529,7 @@ void FastJoin_OnConnectStart() {
         double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
         uint64_t cnt = warmedCount.load(std::memory_order_relaxed);
         g_stats.fastjoin_lua_prewarmed.store(cnt, std::memory_order_relaxed);
-        TurboLog("FastJoin v5.0: Pre-warmed %llu recent cache/lua files into OS RAM cache in %.0f ms (6 threads).",
+        TurboLog("FastJoin v5.1: Pre-warmed %llu recent cache/lua files into OS RAM cache in %.0f ms (6 threads).",
                  (unsigned long long)cnt, ms);
     }).detach();
 }
@@ -1570,7 +1570,7 @@ void FastJoin_OnFirstWorldFrame() {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v5.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+            "[GModTurbo v5.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
@@ -1611,7 +1611,7 @@ static void TryApplySqliteWalTurbo(void* L, std::atomic<void*>& tracker, const c
         const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
         if (ok && ok[0] == '1') {
             tracker.store(L, std::memory_order_release);
-            TurboLog("SQLite Turbo v5.0: Enabled WAL + 64MB mmap + 16MB cache on %s (%p).", stateName, L);
+            TurboLog("SQLite Turbo v5.1: Enabled WAL + 64MB mmap + 16MB cache on %s (%p).", stateName, L);
         }
     }
     g_lua_settop(L, savedTop);
@@ -1722,7 +1722,7 @@ static void TryInstallClientLuaExtras(void* L) {
             const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
             if (ok && ok[0] == '1') {
                 g_clientFontDedupInstalledL.store(L, std::memory_order_release);
-                TurboLog("LuaTurbo v5.0: Installed surface.CreateFont deduplicator on CLIENT %p.", L);
+                TurboLog("LuaTurbo v5.1: Installed surface.CreateFont deduplicator on CLIENT %p.", L);
             }
         }
         g_lua_settop(L, savedTop);
@@ -1788,7 +1788,7 @@ static void TryInstallClientLuaExtras(void* L) {
             const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
             if (ok && ok[0] == '1') {
                 g_clientSpawnIconInstalledL.store(L, std::memory_order_release);
-                TurboLog("LuaTurbo v5.0: Installed SpawnIcon:SetModel frame-budget queue (12 sync + 16/frame) on CLIENT %p.", L);
+                TurboLog("LuaTurbo v5.1: Installed SpawnIcon:SetModel frame-budget queue (12 sync + 16/frame) on CLIENT %p.", L);
             }
         }
         g_lua_settop(L, savedTop);
@@ -1856,7 +1856,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         const char* okStr = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
         if (okStr && okStr[0] == '1') {
             g_clientEntCacheInstalledL.store(L, std::memory_order_release);
-            TurboLog("LuaTurbo v5.0: Installed 1-frame ents.GetAll()/player.GetAll() snapshot cache + hidden DHTML throttle on CLIENT %p.", L);
+            TurboLog("LuaTurbo v5.1: Installed 1-frame ents.GetAll()/player.GetAll() snapshot cache + hidden DHTML throttle on CLIENT %p.", L);
         }
     }
     g_lua_settop(L, savedTop);
@@ -2089,7 +2089,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                     } else if (ctrl) {
                         bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                         g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                        TurboConsoleMsg("[GModTurbo v5.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                        TurboConsoleMsg("[GModTurbo v5.1] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                                         next ? "ON" : "OFF");
                     } else if (shift) {
                         EnginePatch_OnHotReloadMainThread();
@@ -2298,7 +2298,7 @@ static void TryHookFastDisconnectThreadedCalls() {
 
     g_fastDiscCallsHooked.store(true, std::memory_order_release);
     if (hooked > 0) {
-        TurboLog("FastDisconnect v5.0: Hooked %d ILuaThreadedCall::Cancel vtables (CLuaCurlHTTPRequest=%p, CPlaySoundThread=%p) -> 0ms async disconnect!",
+        TurboLog("FastDisconnect v5.1: Hooked %d ILuaThreadedCall::Cancel vtables (CLuaCurlHTTPRequest=%p, CPlaySoundThread=%p) -> 0ms async disconnect!",
                  hooked, reinterpret_cast<void*>(g_origCurlHttpCancel), reinterpret_cast<void*>(g_origPlaySoundCancel));
     }
 }
@@ -2431,7 +2431,7 @@ static void TryHookConsoleSpamDedup() {
         vt[0] = reinterpret_cast<void*>(&Hook_ConsoleColorPrint);
         VirtualProtect(&vt[0], sizeof(void*), oldProt, &oldProt);
         g_consoleDedupHooked.store(true, std::memory_order_release);
-        TurboLog("ConsoleTurbo v5.0: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x280, vt[0]=%p -> spam dedup active!).",
+        TurboLog("ConsoleTurbo v5.1: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x280, vt[0]=%p -> spam dedup active!).",
                  reinterpret_cast<void*>(g_origConsoleColorPrint));
     }
 }
@@ -2557,7 +2557,7 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         // Menu LuaInterface closing while engine.dll Host_Shutdown isdown==1:
         // Host_WriteConfiguration() has ALREADY saved config.cfg AND all Lua/SQLite states have cleanly closed!
         // Arm a 450ms clean-exit watchdog to skip 5-10s CefShutdown/SteamAPI_Shutdown/heap teardown hangs.
-        TurboLog("FastQuit v5.0: Host_Shutdown verified & Menu Lua/config saved, arming 450ms clean-exit watchdog.");
+        TurboLog("FastQuit v5.1: Host_Shutdown verified & Menu Lua/config saved, arming 450ms clean-exit watchdog.");
         TurboLogFlush();
         try {
             std::thread([]() {
@@ -2868,7 +2868,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v5.0] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v5.1] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
             bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
@@ -2961,5 +2961,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v5.0 shutdown complete.");
+    TurboLog("GModTurbo v5.1 shutdown complete.");
 }

@@ -1147,7 +1147,7 @@ void RenderTurbo_TryHook() {
                                                   reinterpret_cast<void*>(&Hook_ParticleDrawModel));
             if (nPart > 0) {
                 g_particleHooked.store(true, std::memory_order_release);
-                TurboLog("RenderTurbo v5.0: Hooked CNewParticleEffect::DrawModel (vt[10], orig=%p) across %d vtables (Frustum+Dist+HiZ Particle Culler).",
+                TurboLog("RenderTurbo v5.1: Hooked CNewParticleEffect::DrawModel (vt[10], orig=%p) across %d vtables (Frustum+Dist+HiZ Particle Culler).",
                          g_origParticleDrawModel, nPart);
             }
         }
@@ -1160,7 +1160,7 @@ void RenderTurbo_TryHook() {
             g_origBaseEntInterp = reinterpret_cast<FnInterpolate>(entVt[100]);
             int nEnt = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origBaseEntInterp),
                                                  reinterpret_cast<void*>(&Hook_BaseEntInterpolate));
-            TurboLog("RenderTurbo v5.0: Hooked C_BaseEntity::Interpolate (vt[100], orig=%p) across %d entity vtables.",
+            TurboLog("RenderTurbo v5.1: Hooked C_BaseEntity::Interpolate (vt[100], orig=%p) across %d entity vtables.",
                      g_origBaseEntInterp, nEnt);
         }
     }
@@ -1170,7 +1170,7 @@ void RenderTurbo_TryHook() {
             g_origBaseAnimInterp = reinterpret_cast<FnInterpolate>(animVt[100]);
             int nAnim = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origBaseAnimInterp),
                                                   reinterpret_cast<void*>(&Hook_BaseAnimInterpolate));
-            TurboLog("RenderTurbo v5.0: Hooked C_BaseAnimating::Interpolate (vt[100], orig=%p) across %d entity vtables.",
+            TurboLog("RenderTurbo v5.1: Hooked C_BaseAnimating::Interpolate (vt[100], orig=%p) across %d entity vtables.",
                      g_origBaseAnimInterp, nAnim);
         }
     }
