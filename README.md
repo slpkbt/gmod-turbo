@@ -120,7 +120,7 @@ Sandbox peak `net_graph` capture:
   - **Tier A (`>=6` fast/physical cores):** Core 0 exclusive to Main Thread, Core 1 exclusive to Render Thread, Cores `2..N-1` for `vstdlib` Pool=8 (`ABOVE_NORMAL`) + Hi-Z workers, E-cores or overflow cores for CEF, DXVK shader compilers, and background prewarm.
   - **Tier B (`4-5` cores):** Core 0 isolated for Main Thread (hard-pinned when `>=8` logical threads), Cores `1..N-1` shared by Render + `vstdlib` workers + 2 Hi-Z workers.
   - **Tier C (`<=3` cores):** No hard affinity masks (OS scheduler stays free), ideal-core hints only, single-threaded `160x92` Hi-Z, `Pool=4..6`.
-- **Windows MMCSS + Anti-EcoQoS:** Dynamically loads `avrt.dll` to register Main (`AVRT_PRIORITY_CRITICAL`) and Render (`AVRT_PRIORITY_HIGH`) under the `"Games"` MMCSS profile, disables Windows 11 EcoQoS throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), enables `r_queued_decals 1`, and throttles `GetAsyncKeyState(VK_F11)` polling.
+- **Windows MMCSS + Anti-EcoQoS:** Dynamically loads `avrt.dll` to register Main (`AVRT_PRIORITY_CRITICAL`) and Render (`AVRT_PRIORITY_HIGH`) under the `"Games"` MMCSS profile, disables Windows 11 EcoQoS throttling (`PROCESS_POWER_THROTTLING_EXECUTION_SPEED`), and throttles `GetAsyncKeyState(VK_F11)` polling.
 - **`MemTurbo v2` (`tier0.dll` `g_pMemAlloc`):** Expanded to `512 MB` lazy virtual reserve with 10 branchless size classes (`16B` to `8192B`), covering `6,144B` `Matrix3x4[128]` bone arrays, `KeyValues`, `CUtlMemory`, and VGUI allocations on lock-free thread-local slabs.
 
 ### 4. FastBoot, Hyper-Join, Zero-Stutter I/O & FastDisconnect (`workshop_turbo.cpp`, `filesystem_turbo.cpp`, `fastdl_turbo.cpp`)
@@ -154,7 +154,7 @@ Sandbox peak `net_graph` capture:
 ## Known Limitations
 
 - **Source 1 single-thread ceiling:** `client.dll` and LuaJIT 2.1 execute on a single main thread. Once native engine overhead is removed, heavy server-side Lua addons (`PostDrawTranslucentRenderables`, `HUDPaint`, `Think`) define the remaining FPS cap. On an i5-13600KF + RTX 5060 in DarkRP, the render thread and GPU remain ~75-85% idle even at 200 FPS.
-- **Missing CS:GO multicore CVars:** `r_threaded_renderables`, `cl_threaded_client_leaf_system`, and `r_threaded_client_shadow_manager` do not exist in Garry's Mod `x86-64` binaries (`r_queued_decals 1` does exist and is enabled).
+- **Missing / unsafe Source 1 multicore CVars:** `r_threaded_renderables`, `cl_threaded_client_leaf_system`, and `r_threaded_client_shadow_manager` do not exist in Garry's Mod `x86-64` binaries. `r_queued_decals` exists, but is intentionally forced to `0` (`v6.0.1`) because Source 1's `R_DrawDecalsAllImmediate_Queued` worker races with main-thread decal eviction (`NULL` `decal->material` crash at `engine.dll+0x1361A0`).
 - **Task Manager CPU %:** A 20-thread CPU running a saturated single-threaded game thread reports ~15-25% total utilization in Task Manager. Use `Alt+F11` to inspect actual Main Thread bottlenecks rather than aggregate CPU percentage.
 - **60 Hz HUD RT (`EnableHudRtCache`):** Off by default because some custom DarkRP HUDs mix 3D `cam.Start3D` calls or non-standard stencil ops inside `HUDPaint`. Toggle it live in `F11` to test on your server.
 

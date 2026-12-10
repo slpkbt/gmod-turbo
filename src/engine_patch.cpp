@@ -748,14 +748,17 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
     // 1. Pure zero-visual-loss multicore & rendering pipeline unlocks (ALL presets including Quality):
     //    NOTE: gmod_mcore_test=1 + mat_queue_mode=-1 enables full multithreaded queued rendering
-    //    automatically on multi-core CPUs while staying 100% safe across server joins & map transitions
-    //    (forcing mat_queue_mode=2 mid-LuaInit or r_queued_post_processing=1 causes engine.dll races!).
+    //    automatically on multi-core CPUs while staying 100% safe across server joins & map transitions.
+    //    CRITICAL STABILITY (v6.0.1): NEVER enable r_queued_decals=1 (or r_queued_post_processing=1)!
+    //    Source 1 R_DrawDecalsAllImmediate_Queued (CFunctor9<...decal_t**...> on vstdlib worker) races
+    //    with Main Thread decal pool eviction -> NULL decal->material deref at engine.dll+0x1361A0!
+    //    Explicitly force r_queued_decals=0 to heal configs previously touched by v6.0.0.
     SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_mcore_test",               1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode",               -1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "cl_threaded_bone_setup",        1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_threaded_particles",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_ropes",                1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_decals",               1, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_decals",               0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "studio_queue_mode",             1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "snd_async_fullyasync",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_fastzreject",                 1, applied);

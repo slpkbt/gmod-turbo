@@ -65,12 +65,15 @@ jobs:
 
             Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for Garry's Mod (`x86-64`).
 
+            ### Hotfix in v6.0.1
+            - **Fixed DarkRP `engine.dll+0x1361A0` crash (`0xC0000005`):** Removed `r_queued_decals 1` and explicitly force `r_queued_decals 0` on startup/join. Source 1's `R_DrawDecalsAllImmediate_Queued` worker (`CFunctor9<...decal_t**...>`) has an upstream data race with main-thread decal pool eviction that dereferences a `NULL` `decal->material` pointer during heavy gunfights.
+
             ### Highlights in v6.0
             - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** Upgraded BSP Hi-Z to `256x144` + `64x36` 4x4 Min-Z mip pyramid (`4,096` triangles on 4+ cores, `160x92` / `1,536` on `<=3` cores) with runtime CPUID+XGETBV AVX2 dispatch (portable SSE2 fallback, zero global `-mavx2`), Dekker `seq_cst` worker wakeup guard, and RTTI coverage for `C_SENT_anim`, `C_SENT_AI`, `C_LuaNextBot`, and `C_GMOD_Player`
             - **Offscreen & Behind-Wall Entity Throttling:** Hooked `UpdateClientSideAnimation` (`vt[236]`, 108+ vtables) and `ClientThink` (`voff=24, vt[1]` with `CLIENT_THINK_ALWAYS` pass detector), plus `2048`-slot `SetupBones` cache with SSE2 `CopyAndTranslateBones()` translation up to `64u`
             - **Pre-Addon Lua & VGUI Accelerators:** Hooked `CLuaInterface::FindAndRunScript` (`vt[97]`) to install event-driven `ents.GetAll`/`player.GetAll`/`ents.FindByClass`/`FindByModel`/`FindByName` caches, `LocalPlayer()` cache, LuaJIT L1 `surface.GetTextSize` + `16384x128` C++ `SurfaceTurbo` cache, and static `Material()` cache before gamemode addons load
             - **Optional 60 Hz 2D HUD RT Compositor (`EnableHudRtCache`):** Opt-in `F11` live toggle that caches heavy `HUDPaint` hooks into an offscreen RT at 60 Hz (full rate while cursor is visible, `pcall`-safe RT pop)
-            - **Universal 3-Tier CPU Scheduler + MMCSS + Anti-EcoQoS:** Adapts automatically to Hybrid Intel P+E, homogeneous AMD Ryzen / Intel, and `<=3`-core CPUs; registers Main/Render under Windows MMCSS `"Games"` (`avrt.dll`), disables Win11 EcoQoS throttling, restores `vstdlib` `Pool=8` at `ABOVE_NORMAL` off Core 0/1, and enables `r_queued_decals 1`
+            - **Universal 3-Tier CPU Scheduler + MMCSS + Anti-EcoQoS:** Adapts automatically to Hybrid Intel P+E, homogeneous AMD Ryzen / Intel, and `<=3`-core CPUs; registers Main/Render under Windows MMCSS `"Games"` (`avrt.dll`), disables Win11 EcoQoS throttling, and restores `vstdlib` `Pool=8` at `ABOVE_NORMAL` off Core 0/1
             - **`MemTurbo v2` Slab Allocator:** Expanded to `512 MB` lazy virtual reserve with 10 branchless classes (`16B` to `8192B`), covering `6,144B` `Matrix3x4[128]` bone arrays
             - **Adaptive `bgIO=1` Post-Spawn GMA Prewarm:** Uses `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) up to `2,048 MB` (max 25% free RAM) to eliminate 170-750 ms district-streaming disk hitches
             - **Fixed `r_3dsky` Preset Override on Join:** Automatically re-applies the active visual preset at `PostBoot`, `OnFirstWorldFrame`, and `+2.5s` post-spawn so server `InitPostEntity` scripts cannot turn off `r_3dsky` or reflections in `Quality` mode; restored `r_3dsky 1` in `Balanced`
