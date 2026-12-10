@@ -807,6 +807,8 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
         TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
                         mountedOk, rawIds.size(), ms, remaining.size());
     }
+    // v6.1: Overlap network/map/Lua loading with parallel background GMA + FastDL prewarming on E-cores!
+    WorkshopTurbo_StartPreLoadPrewarm();
     return true;
 }
 
@@ -2018,12 +2020,102 @@ static void GentlePrewarmDirRec(const std::wstring& dir, uint64_t& budgetBytes, 
     FindClose(hFind);
 }
 
-void WorkshopTurbo_StartPostSpawnPrewarm() {
-    if (!g_cfg.enable_postspawn_prewarm) return;
-    uint64_t gen = g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+static std::atomic<uint64_t> g_preLoadPrewarmGen{0};
+static std::atomic<bool>     g_preLoadGmasWarmed{false};
+
+void WorkshopTurbo_StartPreLoadPrewarm() {
+    if (!g_cfg.enable_postspawn_prewarm || !g_cfg.enable_fast_join) return;
+    if (g_preLoadGmasWarmed.exchange(true, std::memory_order_acq_rel)) return;
+    uint64_t gen = g_preLoadPrewarmGen.fetch_add(1, std::memory_order_acq_rel) + 1;
 
     std::vector<std::string> gmas;
     {
+        std::lock_guard<std::mutex> lk(g_sessionGmaMtx);
+        gmas = g_sessionMountedGmas;
+    }
+    if (gmas.empty()) {
+        g_preLoadGmasWarmed.store(false, std::memory_order_release);
+        return;
+    }
+
+    std::wstring gmodRoot(g_moduleDir);
+    for (int i = 0; i < 2; ++i) {
+        size_t pos = gmodRoot.find_last_of(L"\\/");
+        if (pos != std::wstring::npos) gmodRoot.resize(pos);
+    }
+
+    std::thread([gen, gmas = std::move(gmas), gmodRoot = std::move(gmodRoot)]() {
+        LARGE_INTEGER freq{}, t0{}, t1{};
+        QueryPerformanceFrequency(&freq);
+        QueryPerformanceCounter(&t0);
+
+        uint64_t totalBudget = 512ULL * 1024ULL * 1024ULL;
+        MEMORYSTATUSEX memSt{};
+        memSt.dwLength = sizeof(memSt);
+        if (GlobalMemoryStatusEx(&memSt) && memSt.ullAvailPhys > 0) {
+            uint64_t quarterFree = memSt.ullAvailPhys / 4ULL;
+            totalBudget = std::clamp<uint64_t>(quarterFree, 256ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL);
+        }
+
+        std::atomic<size_t> nextIdx{0};
+        std::atomic<uint64_t> totalRead{0};
+        DWORD_PTR bgMask = EnginePatch_GetBgMask();
+        constexpr int kWorkers = 4;
+        std::vector<std::thread> workers;
+        workers.reserve(kWorkers);
+        for (int w = 0; w < kWorkers; ++w) {
+            workers.emplace_back([&]() {
+                if (bgMask != 0) SetThreadAffinityMask(GetCurrentThread(), bgMask);
+                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+                std::vector<uint8_t> buf(512 * 1024);
+                for (;;) {
+                    if (g_preLoadPrewarmGen.load(std::memory_order_relaxed) != gen) break;
+                    if (totalRead.load(std::memory_order_relaxed) >= totalBudget) break;
+                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= gmas.size()) break;
+                    const auto& pathUtf8 = gmas[idx];
+                    int wlen = MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, nullptr, 0);
+                    if (wlen <= 1) continue;
+                    std::wstring wp(wlen - 1, L'\0');
+                    MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, wp.data(), wlen);
+                    HANDLE h = CreateFileW(wp.c_str(), GENERIC_READ,
+                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
+                    if (h == INVALID_HANDLE_VALUE) continue;
+                    uint64_t fileRead = 0;
+                    constexpr uint64_t kPerGmaCap = 512ULL * 1024ULL * 1024ULL;
+                    DWORD got = 0;
+                    while (fileRead < kPerGmaCap &&
+                           g_preLoadPrewarmGen.load(std::memory_order_relaxed) == gen &&
+                           totalRead.load(std::memory_order_relaxed) < totalBudget) {
+                        if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) || got == 0) break;
+                        fileRead += got;
+                        totalRead.fetch_add(got, std::memory_order_relaxed);
+                    }
+                    CloseHandle(h);
+                }
+            });
+        }
+        for (auto& t : workers) t.join();
+
+        if (g_preLoadPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead.load() > 0) {
+            QueryPerformanceCounter(&t1);
+            double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
+            uint64_t mb = totalRead.load() / (1024ULL * 1024ULL);
+            g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
+            TurboLog("PreLoad Prewarm v6.1: Warmed %llu MB (%zu server GMAs) into OS RAM cache during loading in %.0f ms (%d BG threads).",
+                     (unsigned long long)mb, gmas.size(), ms, kWorkers);
+        }
+    }).detach();
+}
+
+void WorkshopTurbo_StartPostSpawnPrewarm() {
+    if (!g_cfg.enable_postspawn_prewarm) return;
+    uint64_t gen = g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    bool skipGmas = g_preLoadGmasWarmed.load(std::memory_order_acquire);
+
+    std::vector<std::string> gmas;
+    if (!skipGmas) {
         std::lock_guard<std::mutex> lk(g_sessionGmaMtx);
         gmas = g_sessionMountedGmas;
     }
@@ -2086,19 +2178,22 @@ void WorkshopTurbo_StartPostSpawnPrewarm() {
         warmDir(L"\\garrysmod\\download\\materials",   64ULL * 1024ULL * 1024ULL, 1500);
         warmDir(L"\\garrysmod\\download\\sound",       64ULL * 1024ULL * 1024ULL, 1500);
         warmDir(L"\\garrysmod\\materials\\spawnicons", 64ULL * 1024ULL * 1024ULL, 3000);
+        warmDir(L"\\garrysmod\\settings\\spawnlist",   16ULL * 1024ULL * 1024ULL, 500);
 
         if (g_postSpawnPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead > 0) {
             QueryPerformanceCounter(&t1);
             double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
             uint64_t mb = totalRead / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
-            TurboLog("PostSpawn Prewarm v6.0: Gently warmed %llu MB (%zu GMAs + FastDL + spawnicons, bgIO=%d) into OS RAM cache in %.0f ms.",
+            TurboLog("PostSpawn Prewarm v6.1: Gently warmed %llu MB (%zu GMAs + FastDL + spawnicons/spawnlist, bgIO=%d) into OS RAM cache in %.0f ms.",
                      (unsigned long long)mb, gmas.size(), bgMode ? 1 : 0, ms);
         }
     }).detach();
 }
 
 void WorkshopTurbo_OnDisconnect() {
+    g_preLoadPrewarmGen.fetch_add(1, std::memory_order_acq_rel);
+    g_preLoadGmasWarmed.store(false, std::memory_order_release);
     g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel);
     g_specGen.fetch_add(1, std::memory_order_acq_rel);
     g_specLastTbl = nullptr;

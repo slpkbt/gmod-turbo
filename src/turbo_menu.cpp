@@ -466,7 +466,7 @@ struct TurboMenuRenderer {
         // Header (y = 8..40)
         canvas.FillCircle(20.0f, 23.0f, 4.0f, 74, 222, 128, 255);
         canvas.DrawTextMask(canvas.fTitle, L"GMODTURBO", 32, 14, 105, 18, DT_LEFT | DT_VCENTER, 248, 250, 252);
-        canvas.DrawTextMask(canvas.fItem,  L"v6.0 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fItem,  L"v6.1 CONTROL", 132, 15, 115, 17, DT_LEFT | DT_VCENTER, 56, 189, 248);
 
         wchar_t fpsBuf[64];
         double fps  = g_stats.last_avg_fps.load(std::memory_order_relaxed);

@@ -50,9 +50,9 @@ struct TurboConfig {
     bool enable_frame_budget_gc = true;
     int  luajit_maxmcode_kb = 16384; // default GMod is 512 KB
     int  luajit_maxtrace = 8000;     // default GMod is 1000
-    int  luajit_gc_pause = 220;
+    int  luajit_gc_pause = 165;
     int  luajit_gc_stepmul = 220;
-    int  luajit_gc_budget_us = 250;  // max 0.35ms per fast frame
+    int  luajit_gc_budget_us = 450;  // max 0.45ms per normal frame (prevents 25-180ms atomic GC spikes)
 
     // Engine ConVar multithreading + preset visual rules
     bool enable_cvar_enforcer = true;
@@ -90,6 +90,11 @@ struct TurboConfig {
     bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)
     bool enable_font_dedup = true;        // v4.4 C++ SetFontGlyphSet + Lua surface.CreateFont deduplicator
     bool enable_hud_rt_cache = false;     // v6.0 Optional 60Hz Offscreen RT 2D HUD Compositor (live F11 toggle!)
+    bool enable_spike_catcher = true;     // v6.1 Hitch-triggered main-thread stack sampler (logs native + Lua culprit of every frame >= SpikeThresholdMs)
+    int  spike_threshold_ms = 25;         // v6.1 Spike Catcher frame-time threshold
+    bool skip_skybox_lua_pass = true;     // v6.1 Skip Pre/PostDraw{Opaque,Translucent}Renderables Lua hooks during the 3D skybox pass
+    bool enable_model_prewarm = true;     // v6.1 Post-spawn idle util.PrecacheModel of DarkRP jobs/F4 entities/shipments (kills first F4/scoreboard open hitch)
+    int  fps_max = -1;                    // v6.1 -1=auto (lift GMod x64 stock fps_max 150 -> 0), 0=unlimited, N=cap, <-1 = never touch
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs)
     bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional; default keeps cl_downloadfilter all so 0 ERRORs)
@@ -215,12 +220,14 @@ void EnginePatch_PrintLiveStatus();
 void EnginePatch_StartCombatProfiler();
 void EnginePatch_Shutdown();
 DWORD_PTR EnginePatch_GetHiZWorkerMask();
+DWORD_PTR EnginePatch_GetBgMask();
 uint32_t  EnginePatch_GetHiZWorkerCount();
 bool      EnginePatch_HasAVX2();
 
 // Workshop Turbo module
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_OnDisconnect();
+void WorkshopTurbo_StartPreLoadPrewarm();
 void WorkshopTurbo_StartPostSpawnPrewarm();
 void WorkshopTurbo_Shutdown();
 

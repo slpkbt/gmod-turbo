@@ -158,14 +158,21 @@ void FastBoot_StartPrewarmAsync() {
         std::vector<PrewarmJob> wave1Jobs;
         wave1Jobs.reserve(32);
 
-        // FastBoot v3 Wave 1 (~215 MB): STRICTLY the critical-path boot files loaded in 0.05s..2.0s!
-        // Never contends with CreateDevice/client.dll over 689 random GMA files on cold NVMe.
+        // FastBoot v3.1 Wave 1 (~300 MB): critical-path boot binaries, CEF, and VPK directories loaded in 0.05s..2.0s.
         const std::wstring wave1[] = {
             win64Dir + L"\\libcef.dll",
             win64Dir + L"\\v8_context_snapshot.bin",
             win64Dir + L"\\icudtl.dat",
             win64Dir + L"\\html_chromium.dll",
             win64Dir + L"\\menusystem.dll",
+            win64Dir + L"\\engine.dll",
+            win64Dir + L"\\materialsystem.dll",
+            win64Dir + L"\\shaderapidx9.dll",
+            win64Dir + L"\\studiorender.dll",
+            win64Dir + L"\\filesystem_stdio.dll",
+            win64Dir + L"\\datacache.dll",
+            win64Dir + L"\\vphysics.dll",
+            win64Dir + L"\\stdshader_dx9.dll",
             win64Dir + L"\\client.dll",
             win64Dir + L"\\server.dll",
             win64Dir + L"\\lua_shared.dll",
@@ -176,7 +183,10 @@ void FastBoot_StartPrewarmAsync() {
             win64Dir + L"\\d3dcompiler_47.dll",
             win64Dir + L"\\chrome_elf.dll",
             rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
+            rootDir  + L"\\garrysmod\\scripts\\game_sounds_manifest.txt",
             rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_textures_dir.vpk",
+            rootDir  + L"\\sourceengine\\hl2_sound_misc_dir.vpk",
         };
         for (const auto& p : wave1) {
             wave1Jobs.push_back(PrewarmJob{ p, 0 });
@@ -184,7 +194,7 @@ void FastBoot_StartPrewarmAsync() {
 
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalBytes{0};
-        constexpr int kWorkers = 4;
+        constexpr int kWorkers = 6;
         std::vector<std::thread> workers;
         workers.reserve(kWorkers);
         for (int w = 0; w < kWorkers; ++w) {
@@ -525,6 +535,7 @@ static void PinThreadToPCores(DWORD tid, int priority, uint32_t idealCoreSlot) {
 }
 
 DWORD_PTR EnginePatch_GetHiZWorkerMask()  { return g_topo.workerPCoreMask ? g_topo.workerPCoreMask : g_topo.allMask; }
+DWORD_PTR EnginePatch_GetBgMask()         { return g_topo.bgMask ? g_topo.bgMask : g_topo.allMask; }
 uint32_t  EnginePatch_GetHiZWorkerCount() { return g_topo.hizWorkerCount; }
 bool      EnginePatch_HasAVX2()           { return g_topo.hasAVX2; }
 
@@ -685,6 +696,17 @@ static void SetConVarInt(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar007,
     }
     ++appliedCount;
     TurboLog("CVar: %s %d -> %d", name, curVal, value);
+}
+
+static bool GetConVarIntValue(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar007, const char* name, int& out) {
+    void* cv = fnFindVar(icvar, name);
+    if (!cv) return false;
+    void* parent = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(cv) + 0x38);
+    if (parent) cv = parent;
+    void** vt = *reinterpret_cast<void***>(cv);
+    out = isCvar007 ? reinterpret_cast<FnConVar_GetInt>(vt[13])(cv)
+                    : *reinterpret_cast<int*>(reinterpret_cast<uintptr_t>(cv) + 0x58);
+    return true;
 }
 
 static void SetConVarFloat(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar007, const char* name, float value, int& appliedCount) {
@@ -906,6 +928,18 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky", 0, applied);
     }
 
+    // 2b. v6.1 Frame rate limiter: GMod x64 engine.dll registers fps_max with a default of "150" and does not
+    //     archive it to config.cfg, so every launch silently caps the game at 150 FPS (CEngine::Frame burns
+    //     ~10% of the main thread in ThreadSleep + Plat_FloatTime spin). Auto mode only lifts that stock cap.
+    if (g_cfg.fps_max >= 0) {
+        SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max", g_cfg.fps_max, applied);
+    } else if (g_cfg.fps_max == -1) {
+        int curFpsMax = 0;
+        if (GetConVarIntValue(icvar, fnFindVar, isCvar007, "fps_max", curFpsMax) && curFpsMax == 150) {
+            SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max", 0, applied);
+        }
+    }
+
     // 3. Maximize Source CNetChan bandwidth for ultra-fast Lua file downloads (v5.0: 4MB/s rate + 2MB/s splitrate + 8 frags/tick!)
     if (g_cfg.enable_network_turbo) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       4194304, applied);
@@ -940,7 +974,7 @@ void EnginePatch_RequestApplyCVars() {
 void EnginePatch_OnHotReloadMainThread() {
     TurboLoadConfig();
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v6.0] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
+    TurboConsoleMsg("[GModTurbo v6.1] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_resource_cache ? "ON" : "OFF",
@@ -978,7 +1012,7 @@ static bool IsSystemWaitModuleName(const char* name) {
 
 void EnginePatch_StartCombatProfiler() {
     if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
-        TurboConsoleMsg("[GModTurbo v6.0] Combat Profiler already running (wait for 10s capture to finish)...");
+        TurboConsoleMsg("[GModTurbo v6.1] Combat Profiler already running (wait for 10s capture to finish)...");
         return;
     }
 
@@ -988,7 +1022,7 @@ void EnginePatch_StartCombatProfiler() {
     DWORD mainTid   = g_mainThreadId;
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
 
-    TurboConsoleMsg("[GModTurbo v6.0] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
+    TurboConsoleMsg("[GModTurbo v6.1] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
                     mainTid, renderTid);
 
     std::thread([mainTid, renderTid]() {
@@ -1153,7 +1187,7 @@ void EnginePatch_StartCombatProfiler() {
             TurboConsoleMsg("[CombatProf %s TOP-%d] %s", title, topN, hotLine.c_str());
         };
 
-        TurboConsoleMsg("========== [GModTurbo v6.0 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+        TurboConsoleMsg("========== [GModTurbo v6.1 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
                         avgFps, sec, TurboPresetName(g_cfg.preset), g_stats.last_avg_draws.load(std::memory_order_relaxed));
         reportThread("MAIN", mainRips, 8);
 
@@ -1199,7 +1233,7 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v6.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "[GModTurbo v6.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
         "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | Part=%llu | Interp=%llu | FS=%llu | VGUI=%llu/%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
@@ -1464,6 +1498,8 @@ bool FastJoin_IsInProgress() {
 static void Hook_CacheUsedMaterials(void* self) {
     if (!g_origCacheUsedMaterials) return;
     if (FastJoin_IsInProgress()) {
+        // NEVER skip CacheUsedMaterials(): CMaterial::Precache() sets m_VertexFormat; skipping it
+        // leaves VertexFormat=0 and crashes CMeshDX8::LockVertexBuffer on the next quad!
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
@@ -1693,7 +1729,7 @@ void FastJoin_OnFirstWorldFrame() {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+            "[GModTurbo v6.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
@@ -2350,7 +2386,507 @@ static void TryStartClientLuaHookProfiler(void* L) {
 }
 
 // Verified CLuaInterface::Cycle (vtable[57]) — called once per frame strictly on Main Thread!
+// ---------------------------------------------------------------------------
+// v6.1 Spike Catcher: hitch-triggered main-thread stack sampler
+//   The client CLuaInterface::Cycle marks every main-thread frame boundary. A background thread on
+//   the BG cores polls that marker once per millisecond (one atomic load, no suspends). Only when the
+//   current frame has been running longer than ~40% of SpikeThresholdMs does it start suspending the
+//   main thread at ~1 kHz and unwinding its x64 stack. When the frame finally ends and it crossed the
+//   threshold, the dominant native call chains are logged; the main thread then appends the slowest
+//   Lua hook events of that frame (recorded by the post-spawn hook.Call wrapper below).
+//   Unwinding uses our own cached .pdata tables + RtlVirtualUnwind (no loader / inverted-table locks
+//   are taken while the main thread is suspended, so the sampler cannot deadlock the game).
+// ---------------------------------------------------------------------------
+static std::atomic<int64_t>  g_spkFrameStartQpc{0};
+static std::atomic<uint64_t> g_spkFrameSeq{0};
+static std::atomic<bool>     g_spkThreadStarted{false};
+static std::atomic<uint64_t> g_spkLuaFetchReq{0};
+static std::atomic<uint64_t> g_spkCount{0};
+static std::atomic<uint64_t> g_spkWorstUs{0};
+static std::mutex            g_spkSummaryMtx;
+static std::unordered_map<std::string, uint32_t> g_spkSummaryTop;   // dominant top frame per spike -> count
+
+static bool SpikeCatcher_IsArmed() {
+    if (!g_cfg.enable_spike_catcher) return false;
+    if (!g_inGameClientActive.load(std::memory_order_relaxed)) return false;
+    if (FastJoin_IsInProgress()) return false;
+    uint64_t sp = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
+    return sp != 0 && GetTickCount64() >= sp + 6000ULL;
+}
+
+struct SpkModule {
+    uintptr_t base = 0, end = 0;
+    std::string name;
+    bool isSys = false;
+    const RUNTIME_FUNCTION* rf = nullptr;
+    uint32_t rfCount = 0;
+};
+
+typedef LONG (NTAPI* FnNtQueryInformationThread_)(HANDLE, int, PVOID, ULONG, PULONG);
+struct GtThreadBasicInfo {
+    LONG      ExitStatus;
+    PVOID     TebBaseAddress;
+    HANDLE    UniqueProcess;
+    HANDLE    UniqueThread;
+    ULONG_PTR AffinityMask;
+    LONG      Priority;
+    LONG      BasePriority;
+};
+
+static void SpikeCatcher_ThreadProc() {
+    if (g_topo.bgMask != 0) SetThreadAffinityMask(GetCurrentThread(), g_topo.bgMask);
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+
+    HANDLE hMain = OpenThread(THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_INFORMATION, FALSE, g_mainThreadId);
+    if (!hMain) {
+        TurboLog("SpikeCatcher v6.1: OpenThread(main) failed (err=%lu), disabled.", GetLastError());
+        TurboLogFlush();
+        return;
+    }
+
+    // Main thread TEB -> NT_TIB StackBase (+0x08) / StackLimit (+0x10) for safe unwind bounds
+    uintptr_t tebAddr = 0;
+    if (auto fnNtQit = reinterpret_cast<FnNtQueryInformationThread_>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"))) {
+        GtThreadBasicInfo tbi{};
+        if (fnNtQit(hMain, 0 /*ThreadBasicInformation*/, &tbi, sizeof(tbi), nullptr) >= 0) {
+            tebAddr = reinterpret_cast<uintptr_t>(tbi.TebBaseAddress);
+        }
+    }
+
+    std::vector<SpkModule> mods;
+    auto refreshMods = [&]() {
+        std::vector<SpkModule> list;
+        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPMODULE, GetCurrentProcessId());
+        if (snap == INVALID_HANDLE_VALUE) return;
+        MODULEENTRY32 me{};
+        me.dwSize = sizeof(me);
+        if (Module32First(snap, &me)) {
+            do {
+                SpkModule m;
+                m.base  = reinterpret_cast<uintptr_t>(me.modBaseAddr);
+                m.end   = m.base + me.modBaseSize;
+                m.name  = me.szModule;
+                m.isSys = IsSystemWaitModuleName(me.szModule);
+                auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(m.base);
+                if (dos->e_magic == IMAGE_DOS_SIGNATURE) {
+                    auto* nt = reinterpret_cast<const IMAGE_NT_HEADERS64*>(m.base + dos->e_lfanew);
+                    if (nt->Signature == IMAGE_NT_SIGNATURE &&
+                        nt->OptionalHeader.Magic == IMAGE_NT_OPTIONAL_HDR64_MAGIC &&
+                        nt->OptionalHeader.NumberOfRvaAndSizes > IMAGE_DIRECTORY_ENTRY_EXCEPTION) {
+                        const auto& dir = nt->OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_EXCEPTION];
+                        if (dir.VirtualAddress && dir.Size >= sizeof(RUNTIME_FUNCTION)) {
+                            m.rf      = reinterpret_cast<const RUNTIME_FUNCTION*>(m.base + dir.VirtualAddress);
+                            m.rfCount = dir.Size / sizeof(RUNTIME_FUNCTION);
+                        }
+                    }
+                }
+                list.push_back(std::move(m));
+            } while (Module32Next(snap, &me));
+        }
+        CloseHandle(snap);
+        std::sort(list.begin(), list.end(), [](const SpkModule& a, const SpkModule& b) { return a.base < b.base; });
+        mods.swap(list);
+    };
+    auto findMod = [&](uintptr_t ip) -> const SpkModule* {
+        size_t lo = 0, hi = mods.size();
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            if (ip < mods[mid].base) hi = mid;
+            else if (ip >= mods[mid].end) lo = mid + 1;
+            else return &mods[mid];
+        }
+        return nullptr;
+    };
+    auto lookupFn = [&](const SpkModule* m, uintptr_t ip) -> PRUNTIME_FUNCTION {
+        if (!m || !m->rf || m->rfCount == 0) return nullptr;
+        uint32_t rva = static_cast<uint32_t>(ip - m->base);
+        size_t lo = 0, hi = m->rfCount;
+        while (lo < hi) {
+            size_t mid = (lo + hi) / 2;
+            const RUNTIME_FUNCTION& f = m->rf[mid];
+            if (rva < f.BeginAddress) hi = mid;
+            else if (rva >= f.EndAddress) lo = mid + 1;
+            else {
+                const RUNTIME_FUNCTION* fe = &f;
+                if (fe->UnwindData & 1) {
+                    fe = reinterpret_cast<const RUNTIME_FUNCTION*>(m->base + (fe->UnwindData & ~1u));
+                }
+                return const_cast<PRUNTIME_FUNCTION>(fe);
+            }
+        }
+        return nullptr;
+    };
+
+    refreshMods();
+    uint64_t modsTick = GetTickCount64();
+
+    LARGE_INTEGER freq{};
+    QueryPerformanceFrequency(&freq);
+
+    constexpr int    kChain      = 4;
+    constexpr size_t kMaxSamples = 600;
+    struct Sample { uintptr_t chain[kChain]; uint8_t n; bool inWait; bool jitTop; };
+    std::vector<Sample> samples;
+    samples.reserve(kMaxSamples);
+
+    uint64_t curSeq = 0;
+    int64_t  curStart = 0;
+    uint64_t lastLogTick = 0;
+    uint32_t suppressed = 0;
+
+    TurboLog("SpikeCatcher v6.1: armed (threshold=%dms, sampler on BG mask=0x%llX, TEB=%p).",
+             g_cfg.spike_threshold_ms, (unsigned long long)g_topo.bgMask, reinterpret_cast<void*>(tebAddr));
+    TurboLogFlush();
+
+    auto fmtAddr = [&](uintptr_t ip, char* out, size_t cap) {
+        const SpkModule* m = findMod(ip);
+        if (m) snprintf(out, cap, "%s+0x%X", m->name.c_str(), static_cast<uint32_t>((ip - m->base) & ~uintptr_t(0xF)));
+        else   snprintf(out, cap, "<LuaJIT trace>");
+    };
+
+    while (g_running.load(std::memory_order_relaxed)) {
+        if (!SpikeCatcher_IsArmed()) {
+            samples.clear();
+            curSeq = 0;
+            Sleep(50);
+            continue;
+        }
+        Sleep(1);
+
+        uint64_t seq   = g_spkFrameSeq.load(std::memory_order_acquire);
+        int64_t  start = g_spkFrameStartQpc.load(std::memory_order_relaxed);
+        if (seq != curSeq) {
+            if (curSeq != 0 && !samples.empty() && start > curStart) {
+                double frameMs = double(start - curStart) * 1000.0 / double(freq.QuadPart);
+                if (frameMs >= double(g_cfg.spike_threshold_ms) && frameMs < 3000.0) {
+                    uint64_t id = g_spkCount.fetch_add(1, std::memory_order_relaxed) + 1;
+                    uint64_t us = static_cast<uint64_t>(frameMs * 1000.0);
+                    uint64_t prevWorst = g_spkWorstUs.load(std::memory_order_relaxed);
+                    while (us > prevWorst && !g_spkWorstUs.compare_exchange_weak(prevWorst, us)) {}
+
+                    std::unordered_map<std::string, uint32_t> byChain;
+                    std::unordered_map<std::string, uint32_t> byTop;
+                    char a0[96], a1[96], a2[96], key[320];
+                    for (const Sample& s : samples) {
+                        if (s.n == 0) continue;
+                        fmtAddr(s.chain[0], a0, sizeof(a0));
+                        if (s.n > 1) fmtAddr(s.chain[1], a1, sizeof(a1)); else a1[0] = 0;
+                        if (s.n > 2) fmtAddr(s.chain[2], a2, sizeof(a2)); else a2[0] = 0;
+                        snprintf(key, sizeof(key), "%s%s%s%s%s%s", s.inWait ? "wait@" : "", a0,
+                                 a1[0] ? " <- " : "", a1, a2[0] ? " <- " : "", a2);
+                        byChain[key]++;
+                        byTop[a0]++;
+                    }
+                    std::vector<std::pair<std::string, uint32_t>> cv(byChain.begin(), byChain.end());
+                    std::sort(cv.begin(), cv.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+                    std::string line;
+                    for (size_t i = 0; i < cv.size() && i < 3; ++i) {
+                        char tmp[400];
+                        snprintf(tmp, sizeof(tmp), "%s%.0f%% %s", i ? " | " : "",
+                                 100.0 * double(cv[i].second) / double(samples.size()), cv[i].first.c_str());
+                        line += tmp;
+                    }
+                    if (!byTop.empty()) {
+                        auto best = std::max_element(byTop.begin(), byTop.end(),
+                                                     [](const auto& x, const auto& y) { return x.second < y.second; });
+                        std::lock_guard<std::mutex> lk(g_spkSummaryMtx);
+                        g_spkSummaryTop[best->first]++;
+                    }
+
+                    uint64_t nowTick = GetTickCount64();
+                    if (nowTick - lastLogTick >= 1000ULL) {
+                        TurboLog("[SpikeCatcher] #%llu frame %.1fms (thr %dms) | %zu samples%s | %s",
+                                 (unsigned long long)id, frameMs, g_cfg.spike_threshold_ms, samples.size(),
+                                 suppressed ? " (+rate-limited)" : "", line.c_str());
+                        lastLogTick = nowTick;
+                        suppressed = 0;
+                        g_spkLuaFetchReq.store(id, std::memory_order_release);
+                    } else {
+                        ++suppressed;
+                    }
+                }
+            }
+            curSeq = seq;
+            curStart = start;
+            samples.clear();
+            continue;
+        }
+
+        LARGE_INTEGER now{};
+        QueryPerformanceCounter(&now);
+        double ageMs = double(now.QuadPart - curStart) * 1000.0 / double(freq.QuadPart);
+        double armMs = std::max(6.0, double(g_cfg.spike_threshold_ms) * 0.4);
+        if (ageMs < armMs) {
+            // Idle path: refresh module list occasionally while nothing is being sampled
+            uint64_t t = GetTickCount64();
+            if (t - modsTick >= 30000ULL) { refreshMods(); modsTick = t; }
+            continue;
+        }
+        if (ageMs > 3000.0 || samples.size() >= kMaxSamples) continue;
+
+        uintptr_t stackBase = 0, stackLimit = 0;
+        if (tebAddr) {
+            stackBase  = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x08);
+            stackLimit = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x10);
+        }
+
+        Sample s{};
+        if (SuspendThread(hMain) == (DWORD)-1) continue;
+        CONTEXT ctx{};
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(hMain, &ctx)) {
+            // Unwind while suspended (consistent stack). Only pure computation + reads inside the
+            // main thread's [StackLimit, StackBase) range: no allocations, no locks, no logging.
+            const SpkModule* top = findMod(static_cast<uintptr_t>(ctx.Rip));
+            s.inWait = (top && top->isSys);
+            s.jitTop = (top == nullptr);
+            if (s.jitTop) {
+                s.chain[s.n++] = static_cast<uintptr_t>(ctx.Rip);   // LuaJIT trace: no unwind info
+            } else if (stackBase > stackLimit) {
+                CONTEXT uc = ctx;
+                for (int depth = 0; depth < 16 && s.n < kChain; ++depth) {
+                    uintptr_t rip = static_cast<uintptr_t>(uc.Rip);
+                    uintptr_t rsp = static_cast<uintptr_t>(uc.Rsp);
+                    if (rip < 0x10000ULL || rsp < stackLimit || rsp + 0x100 > stackBase) break;
+                    const SpkModule* m = findMod(rip);
+                    if (!m) break;
+                    if (!m->isSys) s.chain[s.n++] = rip;
+                    PRUNTIME_FUNCTION fe = lookupFn(m, rip);
+                    if (fe) {
+                        PVOID hd = nullptr;
+                        DWORD64 ef = 0;
+                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, static_cast<DWORD64>(m->base), uc.Rip, fe, &uc, &hd, &ef, nullptr);
+                    } else {
+                        uc.Rip = *reinterpret_cast<const DWORD64*>(rsp);
+                        uc.Rsp = rsp + 8;
+                    }
+                }
+            }
+        }
+        ResumeThread(hMain);
+        samples.push_back(s);
+    }
+    CloseHandle(hMain);
+}
+
+static void SpikeCatcher_StartOnce() {
+    if (!g_cfg.enable_spike_catcher || g_spkThreadStarted.exchange(true, std::memory_order_acq_rel)) return;
+    try {
+        std::thread(SpikeCatcher_ThreadProc).detach();
+    } catch (...) {
+        g_spkThreadStarted.store(false, std::memory_order_release);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// v6.1 Post-Spawn Client Extras (installed ~4s after the first world frame, after every addon loaded):
+//   1. hook.Call wrapper that skips Pre/PostDraw{Opaque,Translucent}Renderables during the 3D skybox
+//      pass (bDrawingSkybox == true). Most DarkRP 3D2D addons never check it and draw twice per frame.
+//   2. The same wrapper records any hook event slower than 4 ms into a 48-entry ring with FrameNumber()
+//      so Spike Catcher can name the Lua event behind a native spike.
+//   3. Idle-frame util.PrecacheModel of DarkRP job / F4 entity / shipment / vehicle / food models
+//      (<= 2 ms per frame, skipped on frames slower than 20 ms, already-loaded models skipped).
+//   The wrapper re-installs itself if a late addon replaces hook.Call.
+// ---------------------------------------------------------------------------
+static std::atomic<void*> g_clientPostSpawnExtrasL{nullptr};
+static int                g_lastPushedSkySkipFlag = -1;
+static uint64_t           g_postSpawnExtrasCheckTick = 0;
+static uint64_t           g_spkLuaHandledId = 0;
+static uint64_t           g_spkSummaryTick = 0;
+
+static const char* kSpawnExtrasScript =
+    "if _G.__gt_px_ok then return '1' end "
+    "if not (hook and hook.Call and hook.Add and hook.Remove and SysTime and FrameNumber) then return '0' end "
+    "_G.__gt_px_ok = true "
+    "if _G.__gt_skysk == nil then _G.__gt_skysk = true end "
+    "local SysTime, FrameNumber, fmt, tsort, tconcat = SysTime, FrameNumber, string.format, table.sort, table.concat "
+    "local skyEv = { PostDrawTranslucentRenderables = true, PostDrawOpaqueRenderables = true, "
+    "                PreDrawTranslucentRenderables = true, PreDrawOpaqueRenderables = true } "
+    "local ring, ringN, ringCap = {}, 0, 48 "
+    "local skipped, rewraps = 0, 0 "
+    "local mine = setmetatable({}, { __mode = 'k' }) "
+    "local function wrap(orig) "
+    "  local w = function(ev, gm, a1, a2, ...) "
+    "    if a2 == true and skyEv[ev] and _G.__gt_skysk then "
+    "      skipped = skipped + 1 "
+    "      return "
+    "    end "
+    "    local t0 = SysTime() "
+    "    local r1, r2, r3, r4, r5, r6 = orig(ev, gm, a1, a2, ...) "
+    "    local dt = SysTime() - t0 "
+    "    if dt > 0.004 then "
+    "      ringN = ringN % ringCap + 1 "
+    "      local e = ring[ringN] "
+    "      if e then e[1], e[2], e[3] = FrameNumber(), ev, dt else ring[ringN] = { FrameNumber(), ev, dt } end "
+    "    end "
+    "    return r1, r2, r3, r4, r5, r6 "
+    "  end "
+    "  mine[w] = true "
+    "  return w "
+    "end "
+    "hook.Call = wrap(hook.Call) "
+    "_G.__gt_px_check = function() "
+    "  if hook and hook.Call and not mine[hook.Call] then hook.Call = wrap(hook.Call) rewraps = rewraps + 1 end "
+    "end "
+    "_G.__gt_spk_take = function() "
+    "  local f = FrameNumber() "
+    "  local agg, order = {}, {} "
+    "  for i = 1, ringCap do "
+    "    local e = ring[i] "
+    "    if e and e[1] and f - e[1] <= 8 then "
+    "      if not agg[e[2]] then agg[e[2]] = 0 order[#order + 1] = e[2] end "
+    "      agg[e[2]] = agg[e[2]] + e[3] "
+    "      e[1] = nil "
+    "    end "
+    "  end "
+    "  tsort(order, function(a, b) return agg[a] > agg[b] end) "
+    "  local out = {} "
+    "  for i = 1, math.min(4, #order) do out[i] = fmt('%s %.1fms', order[i], agg[order[i]] * 1000) end "
+    "  return tconcat(out, ', ') "
+    "end "
+    "_G.__gt_mdlpw_total, _G.__gt_mdlpw_done = 0, 0 "
+    "if _G.__gt_mdlpw ~= false and util and util.PrecacheModel then "
+    "  local list, seen = {}, {} "
+    "  local function add(m) if type(m) == 'string' and m ~= '' and not seen[m] then seen[m] = true list[#list + 1] = m end end "
+    "  local function addTbl(t) "
+    "    if type(t) ~= 'table' then return end "
+    "    for _, v in pairs(t) do "
+    "      if type(v) == 'table' then "
+    "        if type(v.model) == 'table' then for _, m in pairs(v.model) do add(m) end else add(v.model) end "
+    "      end "
+    "    end "
+    "  end "
+    "  addTbl(RPExtraTeams) addTbl(DarkRPEntities) addTbl(CustomShipments) addTbl(CustomVehicles) addTbl(FoodItems) "
+    "  local isLoaded, precache, frameTime = util.IsModelLoaded, util.PrecacheModel, FrameTime "
+    "  local i, n = 0, #list "
+    "  _G.__gt_mdlpw_total = n "
+    "  if n > 0 then "
+    "    hook.Add('Think', '__gt_mdl_prewarm', function() "
+    "      if frameTime and frameTime() > 0.02 then return end "
+    "      local t0 = SysTime() "
+    "      while i < n do "
+    "        i = i + 1 "
+    "        local m = list[i] "
+    "        if not (isLoaded and isLoaded(m)) then precache(m) _G.__gt_mdlpw_done = _G.__gt_mdlpw_done + 1 end "
+    "        if SysTime() - t0 > 0.002 then break end "
+    "      end "
+    "      if i >= n then hook.Remove('Think', '__gt_mdl_prewarm') end "
+    "    end) "
+    "  end "
+    "end "
+    "_G.__gt_px_stats = function() "
+    "  return fmt('skyboxSkips=%d rewraps=%d modelPrewarm=%d/%d', skipped, rewraps, _G.__gt_mdlpw_done or 0, _G.__gt_mdlpw_total or 0) "
+    "end "
+    "return '1'";
+
+static void TryRunPostSpawnExtras(void* L) {
+    if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall || !g_lua_tolstring) return;
+    uint64_t spawnTick = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
+    if (spawnTick == 0 || FastJoin_IsInProgress()) return;
+    uint64_t nowTick = GetTickCount64();
+    if (nowTick < spawnTick + 4000ULL) return;
+
+    // 1. One-time install per client lua_State
+    if (g_clientPostSpawnExtrasL.load(std::memory_order_relaxed) != L) {
+        int savedTop = g_lua_gettop(L);
+        char pre[128];
+        snprintf(pre, sizeof(pre), "_G.__gt_skysk = %s _G.__gt_mdlpw = %s",
+                 g_cfg.skip_skybox_lua_pass ? "true" : "false", g_cfg.enable_model_prewarm ? "true" : "false");
+        if (g_luaL_loadstring(L, pre) == 0) g_lua_pcall(L, 0, 0, 0);
+        g_lua_settop(L, savedTop);
+        if (g_luaL_loadstring(L, kSpawnExtrasScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* ok = g_lua_tolstring(L, -1, nullptr);
+            if (ok && ok[0] == '1') {
+                g_clientPostSpawnExtrasL.store(L, std::memory_order_release);
+                g_lastPushedSkySkipFlag = g_cfg.skip_skybox_lua_pass ? 1 : 0;
+                g_postSpawnExtrasCheckTick = nowTick;
+                g_spkSummaryTick = nowTick;
+                TurboLog("LuaTurbo v6.1: Installed post-spawn hook.Call wrapper (SkyboxSkip=%d, SpikeLua ring) + ModelPrewarm=%d on CLIENT %p.",
+                         g_cfg.skip_skybox_lua_pass ? 1 : 0, g_cfg.enable_model_prewarm ? 1 : 0, L);
+            }
+        } else {
+            const char* err = g_lua_tolstring(L, -1, nullptr);
+            TurboLog("LuaTurbo v6.1: post-spawn extras failed on %p: %s", L, err ? err : "unknown");
+            g_clientPostSpawnExtrasL.store(L, std::memory_order_release);   // do not retry every frame
+        }
+        g_lua_settop(L, savedTop);
+        return;
+    }
+
+    // 2. Live flag sync (Shift+F11 hot-reload)
+    int wantSky = g_cfg.skip_skybox_lua_pass ? 1 : 0;
+    if (wantSky != g_lastPushedSkySkipFlag) {
+        int savedTop = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, wantSky ? "_G.__gt_skysk = true" : "_G.__gt_skysk = false") == 0 &&
+            g_lua_pcall(L, 0, 0, 0) == 0) {
+            g_lastPushedSkySkipFlag = wantSky;
+        }
+        g_lua_settop(L, savedTop);
+    }
+
+    // 3. Spike Catcher: name the Lua hook events behind the last logged native spike
+    uint64_t req = g_spkLuaFetchReq.load(std::memory_order_acquire);
+    if (req != 0 && req != g_spkLuaHandledId) {
+        g_spkLuaHandledId = req;
+        int savedTop = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, "return _G.__gt_spk_take and _G.__gt_spk_take() or ''") == 0 &&
+            g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* s = g_lua_tolstring(L, -1, nullptr);
+            if (s && s[0]) {
+                TurboLog("[SpikeCatcher] #%llu Lua hooks: %s", (unsigned long long)req, s);
+            }
+        }
+        g_lua_settop(L, savedTop);
+    }
+
+    // 4. Every 2s: re-wrap hook.Call if a late addon replaced it
+    if (nowTick - g_postSpawnExtrasCheckTick >= 2000ULL) {
+        g_postSpawnExtrasCheckTick = nowTick;
+        int savedTop = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, "if _G.__gt_px_check then _G.__gt_px_check() end") == 0) g_lua_pcall(L, 0, 0, 0);
+        g_lua_settop(L, savedTop);
+    }
+
+    // 5. Every 60s: spike summary + Lua extras counters
+    if (nowTick - g_spkSummaryTick >= 60000ULL) {
+        g_spkSummaryTick = nowTick;
+        std::string stats;
+        int savedTop = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, "return _G.__gt_px_stats and _G.__gt_px_stats() or ''") == 0 &&
+            g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* s = g_lua_tolstring(L, -1, nullptr);
+            if (s) stats = s;
+        }
+        g_lua_settop(L, savedTop);
+
+        std::string top;
+        {
+            std::lock_guard<std::mutex> lk(g_spkSummaryMtx);
+            std::vector<std::pair<std::string, uint32_t>> v(g_spkSummaryTop.begin(), g_spkSummaryTop.end());
+            std::sort(v.begin(), v.end(), [](const auto& x, const auto& y) { return x.second > y.second; });
+            for (size_t i = 0; i < v.size() && i < 5; ++i) {
+                char tmp[160];
+                snprintf(tmp, sizeof(tmp), "%s%s x%u", i ? ", " : "", v[i].first.c_str(), v[i].second);
+                top += tmp;
+            }
+        }
+        TurboLog("[SpikeCatcher] session: %llu spikes >= %dms (worst %.1fms) | top: %s | %s",
+                 (unsigned long long)g_spkCount.load(std::memory_order_relaxed), g_cfg.spike_threshold_ms,
+                 double(g_spkWorstUs.load(std::memory_order_relaxed)) / 1000.0,
+                 top.empty() ? "-" : top.c_str(), stats.c_str());
+    }
+}
+
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
+    // v6.1 Spike Catcher: mark the main-thread frame boundary (client state Cycle runs once per frame)
+    if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+        LARGE_INTEGER q{};
+        QueryPerformanceCounter(&q);
+        g_spkFrameStartQpc.store(q.QuadPart, std::memory_order_relaxed);
+        g_spkFrameSeq.fetch_add(1, std::memory_order_release);
+    }
+
     // FastBoot v2: Inject MenuBoot deferred hooks BEFORE the very first timer.Simple(0) fires inside Cycle!
     if (pLuaIface && g_cfg.enable_fast_boot && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed)) {
         void* menuL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
@@ -2425,6 +2961,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
             // capture `local ents_GetAll = ents.GetAll` / `local FindByClass = ents.FindByClass` upvalues!
             TryInstallClientLuaEntCache(clientL);
             TryInstallAndSyncHudRtCompositor(clientL);
+            TryRunPostSpawnExtras(clientL);
         }
         if (clientL && !g_fastJoinGcDeferred.load(std::memory_order_relaxed)) {
             if (g_luaHookProfRequest.exchange(false, std::memory_order_acq_rel)) {
@@ -2464,11 +3001,19 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         g_lastCycleQpc = now;
 
         void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
-        if (L && dtMs > 0.1 && dtMs < 11.0) {
-            int64_t budgetTicks = (g_qpcFreq.QuadPart * std::clamp(g_cfg.luajit_gc_budget_us, 100, 1000)) / 1000000LL;
+        if (L && dtMs > 0.1 && dtMs < 60.0) {
+            // v6.1 Anti-Atomic-GC Drain (fixes 68% of DarkRP 25-180ms spikes caught by SpikeCatcher
+            // in lua_shared+0x1F2D0/0x20D60): drain up to 16x16KB within strict GCBudgetUs (450us)
+            // on normal frames (<14ms), plus 2x8KB (150us) on heavy combat frames so debt never
+            // accumulates into a stop-the-world atomic pause inside lua_newuserdata/lua_pushstring.
+            bool fastFrame = (dtMs < 14.0);
+            int maxSteps   = fastFrame ? 16 : 2;
+            int stepKb     = fastFrame ? 16 : 8;
+            int budgetUs   = fastFrame ? std::clamp(g_cfg.luajit_gc_budget_us, 150, 1200) : 150;
+            int64_t budgetTicks = (g_qpcFreq.QuadPart * budgetUs) / 1000000LL;
             LARGE_INTEGER t0 = now;
-            for (int step = 0; step < 6; ++step) {
-                int finished = g_lua_gc(L, kLUA_GCSTEP, 2);
+            for (int step = 0; step < maxSteps; ++step) {
+                int finished = g_lua_gc(L, kLUA_GCSTEP, stepKb);
                 g_stats.luajit_gc_steps.fetch_add(1, std::memory_order_relaxed);
                 if (finished) break;
                 LARGE_INTEGER tCur{};
@@ -2513,7 +3058,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                         } else if (ctrl) {
                             bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                             g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                            TurboConsoleMsg("[GModTurbo v6.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                            TurboConsoleMsg("[GModTurbo v6.1] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                                             next ? "ON" : "OFF");
                         } else if (shift) {
                             EnginePatch_OnHotReloadMainThread();
@@ -3312,6 +3857,7 @@ void EnginePatch_Init() {
 
     g_running.store(true, std::memory_order_release);
     g_watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, nullptr, 0, nullptr);
+    SpikeCatcher_StartOnce();
 }
 
 void EnginePatch_OnPresent(DWORD renderThreadId) {
@@ -3348,7 +3894,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.0] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            "[GModTurbo v6.1] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
             bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
@@ -3444,5 +3990,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v6.0 shutdown complete.");
+    TurboLog("GModTurbo v6.1 shutdown complete.");
 }

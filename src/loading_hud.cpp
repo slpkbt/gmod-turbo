@@ -459,7 +459,7 @@ struct LoadingHudRenderer {
         // Crisp v5.0 pill badge
         canvas.FillRect(122, 10, 38, 16, 18, 34, 56, 240);
         canvas.StrokeRect(122, 10, 38, 16, bdrR, bdrG, bdrB, 145);
-        canvas.DrawTextMask(canvas.fontTag, L"v6.0", 122, 10, 38, 16, DT_CENTER | DT_VCENTER, bdrR, bdrG, bdrB);
+        canvas.DrawTextMask(canvas.fontTag, L"v6.1", 122, 10, 38, 16, DT_CENTER | DT_VCENTER, bdrR, bdrG, bdrB);
 
         // Elapsed join stopwatch (e.g. "4.2s")
         uint64_t connTick = g_hud.connect_start_tick.load(std::memory_order_relaxed);

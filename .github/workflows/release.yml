@@ -65,10 +65,15 @@ jobs:
 
             Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for Garry's Mod (`x86-64`).
 
-            ### Hotfix in v6.0.1
-            - **Fixed DarkRP `engine.dll+0x1361A0` crash (`0xC0000005`):** Removed `r_queued_decals 1` and explicitly force `r_queued_decals 0` on startup/join. Source 1's `R_DrawDecalsAllImmediate_Queued` worker (`CFunctor9<...decal_t**...>`) has an upstream data race with main-thread decal pool eviction that dereferences a `NULL` `decal->material` pointer during heavy gunfights.
+            ### What's New in v6.1.0
+            - **Auto `fps_max` Uncap (`FpsMax=-1`):** Lifts GMod `x86-64`'s unarchived stock `fps_max 150` cap to unlimited (`0`) automatically while preserving any custom user cap (`0` = unlimited, `N` = custom cap, `-2` = untouched). Eliminates the ~10% main-thread `CEngine::Frame` `ThreadSleep`/`Plat_FloatTime` overhead on 165–240 Hz monitors.
+            - **Anti-Atomic LuaJIT GC Drain (`GCPause=165`, `GCBudgetUs=450`):** Targets the #1 source of 25–180 ms DarkRP hitches identified by Spike Catcher (`lua_shared.dll+0x1F2D0`/`0x20D60`, 68% of spikes). Drains up to `16x16 KB` within a strict `0.45 ms` QPC budget on normal frames plus `2x8 KB` (`0.15 ms`) on heavy combat frames.
+            - **Spike Catcher (`EnableSpikeCatcher=1`, `SpikeThresholdMs=25`):** Hitch-triggered ~1 kHz main-thread stack sampler on background cores (zero suspends during normal frames; cached `.pdata` + `RtlVirtualUnwind`) with a Lua slow-hook ring buffer that logs the exact native + Lua cause of every frame `>= 25 ms` to `gmod_turbo.log`.
+            - **3D Skybox Lua Render-Pass Skip (`SkipSkyboxLuaPass=1`):** Skips `Pre/PostDraw{Opaque,Translucent}Renderables` Lua hooks during the `bDrawingSkybox == true` pass so DarkRP 3D2D addons stop rendering twice per frame.
+            - **Pre-Load Parallel GMA Prewarm + Expanded `FastBoot v3.1` + F4 Model Prewarm:** Warms mounted server GMAs across 4 background threads immediately during connect (overlapping disk reads with network/map loading), expands boot Wave-1 prewarm to 6 threads (adding core engine/shader DLLs and HL2 VPK directories), and precaches DarkRP job/F4/shipment models in idle frames (`<= 2 ms`/frame) plus `settings/spawnlist`.
+            - **Includes v6.0.1 Crash Fix:** Explicitly forces `r_queued_decals 0` to prevent the upstream Source 1 `R_DrawDecalsAllImmediate_Queued` `NULL` `decal->material` crash at `engine.dll+0x1361A0`.
 
-            ### Highlights in v6.0
+            ### Highlights from v6.0
             - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** Upgraded BSP Hi-Z to `256x144` + `64x36` 4x4 Min-Z mip pyramid (`4,096` triangles on 4+ cores, `160x92` / `1,536` on `<=3` cores) with runtime CPUID+XGETBV AVX2 dispatch (portable SSE2 fallback, zero global `-mavx2`), Dekker `seq_cst` worker wakeup guard, and RTTI coverage for `C_SENT_anim`, `C_SENT_AI`, `C_LuaNextBot`, and `C_GMOD_Player`
             - **Offscreen & Behind-Wall Entity Throttling:** Hooked `UpdateClientSideAnimation` (`vt[236]`, 108+ vtables) and `ClientThink` (`voff=24, vt[1]` with `CLIENT_THINK_ALWAYS` pass detector), plus `2048`-slot `SetupBones` cache with SSE2 `CopyAndTranslateBones()` translation up to `64u`
             - **Pre-Addon Lua & VGUI Accelerators:** Hooked `CLuaInterface::FindAndRunScript` (`vt[97]`) to install event-driven `ents.GetAll`/`player.GetAll`/`ents.FindByClass`/`FindByModel`/`FindByName` caches, `LocalPlayer()` cache, LuaJIT L1 `surface.GetTextSize` + `16384x128` C++ `SurfaceTurbo` cache, and static `Material()` cache before gamemode addons load

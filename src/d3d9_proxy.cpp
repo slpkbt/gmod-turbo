@@ -182,7 +182,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v6.0 Configuration (auto-generated)\n"
+        "; GModTurbo x64 v6.1 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -224,7 +224,11 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSpawnIconThrottle=1\n"
         "EnableFontDedup=1\n"
         "EnableConsoleDedup=1\n"
-        "EnableHudRtCache=0\n\n"
+        "EnableHudRtCache=0\n"
+        "EnableSpikeCatcher=1\n"
+        "SpikeThresholdMs=25\n"
+        "SkipSkyboxLuaPass=1\n"
+        "EnableModelPrewarm=1\n\n"
         "[CPU]\n"
         "UnlockThreadPool=1\n"
         "ThreadPoolMaxThreads=0\n"
@@ -237,12 +241,13 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableFrameBudgetGC=1\n"
         "MaxMCodeKB=16384\n"
         "MaxTrace=8000\n"
-        "GCPause=220\n"
-        "GCStepMul=250\n"
-        "GCBudgetUs=350\n\n"
+        "GCPause=165\n"
+        "GCStepMul=220\n"
+        "GCBudgetUs=450\n\n"
         "[Engine]\n"
         "EnableMulticoreCVars=1\n"
-        "Disable3DSky=0\n\n"
+        "Disable3DSky=0\n"
+        "FpsMax=-1\n\n"
         "[Workshop]\n"
         "EnableParallelDownload=1\n"
         "ExtractThreads=0\n"
@@ -309,6 +314,10 @@ void TurboLoadConfig() {
     g_cfg.enable_font_dedup           = ini.GetBool("DeepTurbo", "EnableFontDedup", true);
     g_cfg.enable_console_dedup        = ini.GetBool("DeepTurbo", "EnableConsoleDedup", true);
     g_cfg.enable_hud_rt_cache         = ini.GetBool("DeepTurbo", "EnableHudRtCache", false);
+    g_cfg.enable_spike_catcher        = ini.GetBool("DeepTurbo", "EnableSpikeCatcher", true);
+    g_cfg.spike_threshold_ms          = std::clamp(ini.GetInt("DeepTurbo", "SpikeThresholdMs", 25), 12, 500);
+    g_cfg.skip_skybox_lua_pass        = ini.GetBool("DeepTurbo", "SkipSkyboxLuaPass", true);
+    g_cfg.enable_model_prewarm        = ini.GetBool("DeepTurbo", "EnableModelPrewarm", true);
 
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
@@ -321,12 +330,13 @@ void TurboLoadConfig() {
     g_cfg.enable_frame_budget_gc      = ini.GetBool("LuaJIT",    "EnableFrameBudgetGC", true);
     g_cfg.luajit_maxmcode_kb          = ini.GetInt ("LuaJIT",    "MaxMCodeKB", 16384);
     g_cfg.luajit_maxtrace             = ini.GetInt ("LuaJIT",    "MaxTrace", 8000);
-    g_cfg.luajit_gc_pause             = ini.GetInt ("LuaJIT",    "GCPause", 220);
-    g_cfg.luajit_gc_stepmul           = ini.GetInt ("LuaJIT",    "GCStepMul", 250);
-    g_cfg.luajit_gc_budget_us         = ini.GetInt ("LuaJIT",    "GCBudgetUs", 350);
+    g_cfg.luajit_gc_pause             = ini.GetInt ("LuaJIT",    "GCPause", 165);
+    g_cfg.luajit_gc_stepmul           = ini.GetInt ("LuaJIT",    "GCStepMul", 220);
+    g_cfg.luajit_gc_budget_us         = ini.GetInt ("LuaJIT",    "GCBudgetUs", 450);
 
     g_cfg.enable_cvar_enforcer        = ini.GetBool("Engine",    "EnableMulticoreCVars", true);
     g_cfg.disable_3dsky               = ini.GetBool("Engine",    "Disable3DSky", false);
+    g_cfg.fps_max                     = std::clamp(ini.GetInt("Engine", "FpsMax", -1), -2, 1000);
 
     g_cfg.enable_workshop_turbo       = ini.GetBool("Workshop",  "EnableParallelDownload", true);
     g_cfg.workshop_extract_threads    = ini.GetInt ("Workshop",  "ExtractThreads", 0);
@@ -490,7 +500,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v6.0 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 v6.1 Native Optimizer initializing...");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 

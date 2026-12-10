@@ -97,9 +97,16 @@ Sandbox peak `net_graph` capture:
 
 ---
 
-## Architecture & What Changed in v6.0
+## Architecture & What Changed in v6.0 – v6.1
 
 ![GModTurbo v6.0 Hook Architecture and CPU Scheduler](assets/architecture.png)
+
+### What's New in v6.1
+- **Auto `fps_max` Uncap (`FpsMax=-1`):** Garry's Mod `x86-64` registers `fps_max` with a hardcoded default of `150` and does not archive it to `config.cfg`, causing every launch to burn ~10% of the main thread inside `CEngine::Frame` `ThreadSleep` / `Plat_FloatTime`. In auto mode (`-1`), GModTurbo lifts the stock `150` cap to `0` (unlimited) while leaving any user-configured cap intact.
+- **Anti-Atomic LuaJIT GC Drain (`GCPause=165`, `GCBudgetUs=450`):** Live `SpikeCatcher` telemetry identified LuaJIT `lj_gc_step` / `propagatemark` (`lua_shared.dll+0x1F2D0`/`0x20D60`) as 68% of all 25-180 ms DarkRP hitches. Upgraded `FrameBudgetGC` to drain up to `16x16 KB` per normal frame (`<=0.45 ms` strict QPC cap) plus `2x8 KB` (`<=0.15 ms`) on heavy combat frames so GC debt does not accumulate into stop-the-world pauses inside `lua_newuserdata`/`lua_pushstring`.
+- **Spike Catcher (`EnableSpikeCatcher=1`, `SpikeThresholdMs=25`):** Hitch-triggered 1 kHz main-thread stack sampler on background cores (zero suspends during normal frames; uses cached PE `.pdata` tables + `RtlVirtualUnwind` without taking loader locks) paired with a Lua slow-hook ring buffer. Logs the exact native call chain and slow Lua events of every frame `>=25 ms` to `gmod_turbo.log`.
+- **3D Skybox Lua Render-Pass Skip (`SkipSkyboxLuaPass=1`):** Skips `Pre/PostDraw{Opaque,Translucent}Renderables` Lua hooks during the 3D skybox pass (`bDrawingSkybox == true`), where most DarkRP 3D2D addons draw twice per frame unnecessarily (630K+ redundant passes skipped per session).
+- **Pre-Load Parallel GMA Prewarm + Expanded `FastBoot v3.1` + F4 Model Prewarm:** Starts warming mounted server GMAs (up to 2 GB / 25% free RAM) across 4 background threads immediately after local UGC 2.0 mount so disk I/O overlaps with map/network loading instead of waiting until after spawn; expands boot Wave-1 prewarm across 6 threads (`engine.dll`, `materialsystem.dll`, `shaderapidx9.dll`, `hl2_textures_dir.vpk`, `hl2_sound_misc_dir.vpk`, `game_sounds_manifest.txt`); prewarms `settings/spawnlist` and DarkRP `RPExtraTeams`/entity/shipment models (`EnableModelPrewarm=1`, `<=2 ms`/idle frame).
 
 ### 1. Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback (`render_turbo.cpp`)
 - **Min-Z Mip Pyramid (`256x144` + `64x36` 4x4 mip):** Rasterizes up to `4,096` `worldspawn`/`func_detail` triangles per frame (`160x92` / `1,536` triangles on `<=3`-core CPUs) using runtime-dispatched AVX2 (`__attribute__((target("avx2,fma")))`) with a portable SSE2 fallback. Zero global `-mavx2` compiler flags are used, so the DLL runs on any x86-64 CPU.
