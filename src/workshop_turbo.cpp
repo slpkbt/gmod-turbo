@@ -1254,25 +1254,57 @@ static void Hook_NetSetLuaFileContents(void* self, int fileId, const uint8_t* da
     // populates client_lua_files RAM table instantly with ZERO main-thread NTFS/AV stalls!
     g_origSetFileContents(self, fileId, data, dataLen, offloaded ? false : bWriteToCache);
 
-    // Feed real-time Lua download progress into Loading HUD (and clear any stale Workshop count)
-    // Only mark connect-start & show HUD while not yet spawned in-world (ignores mid-game hot-reloads)
+    // Feed real-time Lua download progress into Loading HUD (without restarting FastJoin session!)
     if (!g_hud.in_world.load(std::memory_order_acquire)) {
-        FastJoin_OnConnectStart();
-        uint64_t now = GetTickCount64();
+        if (!FastJoin_IsInProgress()) {
+            FastJoin_OnConnectStart();
+        } else {
+            FastJoin_TouchLuaActivity();
+        }
         g_hud.queue_remaining.store(0, std::memory_order_relaxed);
         g_hud.dl_active.store(0, std::memory_order_relaxed);
         g_hud.dl_pending.store(0, std::memory_order_relaxed);
-        g_hud.lua_last_tick.store(now, std::memory_order_relaxed);
-        g_hud.last_active_tick.store(now, std::memory_order_relaxed);
     }
     if (g_pLuaFilesTotal && g_pLuaFilesDone) {
+        static uint64_t s_luaDlStartTick   = 0;
+        static uint64_t s_luaDlPrevTick    = 0;
+        static uint64_t s_luaDlBytes       = 0;
+        static uint32_t s_luaDlLastLogged  = 0;
+        static uint64_t s_luaDlMaxGapMs    = 0;
+
         uint32_t tot  = *g_pLuaFilesTotal;
         uint32_t done = *g_pLuaFilesDone;
+        uint64_t now  = GetTickCount64();
+        if (done <= 1 || s_luaDlStartTick == 0 || (now - s_luaDlPrevTick) > 90000ULL) {
+            s_luaDlStartTick  = now;
+            s_luaDlPrevTick   = now;
+            s_luaDlBytes      = 0;
+            s_luaDlLastLogged = 0;
+            s_luaDlMaxGapMs   = 0;
+        }
+        uint64_t gapMs = (s_luaDlPrevTick > 0 && now >= s_luaDlPrevTick) ? (now - s_luaDlPrevTick) : 0;
+        s_luaDlPrevTick = now;
+        s_luaDlBytes += dataLen;
+        if (gapMs > s_luaDlMaxGapMs) s_luaDlMaxGapMs = gapMs;
+
+        if (gapMs >= 2500ULL) {
+            double elSec = std::max(0.001, double(now - s_luaDlStartTick) / 1000.0);
+            TurboLog("LuaDL: Stall %.1fs before file %u/%u (total=%.1f KB, avg=%.1f KB/s)",
+                     double(gapMs) / 1000.0, done, tot, double(s_luaDlBytes) / 1024.0,
+                     (double(s_luaDlBytes) / 1024.0) / elSec);
+        }
+
         g_hud.lua_total.store(tot, std::memory_order_relaxed);
         g_hud.lua_done.store(done, std::memory_order_relaxed);
-        if (tot > 0 && done >= tot) {
-            TurboLog("LuaCacheTurbo: Finished receiving %u/%u Lua files (async disk queue=%u, cached=%llu).",
-                     done, tot,
+
+        if ((tot > 0 && done >= tot) || (done >= s_luaDlLastLogged + 250)) {
+            s_luaDlLastLogged = done;
+            double elSec = std::max(0.001, double(now - s_luaDlStartTick) / 1000.0);
+            TurboLog("LuaDL: %s %u/%u (%.1f KB in %.1fs = %.1f KB/s, maxGap=%.1fs, asyncQueue=%u, cached=%llu).",
+                     (tot > 0 && done >= tot) ? "Finished" : "Progress",
+                     done, tot, double(s_luaDlBytes) / 1024.0, elSec,
+                     (double(s_luaDlBytes) / 1024.0) / elSec,
+                     double(s_luaDlMaxGapMs) / 1000.0,
                      g_hud.lua_cache_queue_size.load(std::memory_order_relaxed),
                      (unsigned long long)g_stats.lua_files_cached_async.load(std::memory_order_relaxed));
         }

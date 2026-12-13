@@ -67,11 +67,16 @@ struct TurboConfig {
     // Network & Lua file download throughput (CNetChan + Async Lua Cache)
     bool enable_network_turbo = true;
     bool enable_async_lua_cache = true;
+    int  net_rate = 1048576;
+    int  net_splitpacket_maxrate = 524288;
+    int  net_splitrate = 3;
+    int  net_maxroutable = 1180;
 
-    // v3.3 Server Browser Turbo (Priority populated query + Parallel UDP A2S_INFO + Menu JS Batching)
+    // v6.2 Multi-Threaded Server Browser Turbo (All Categories + Parallel UDP A2S_INFO + Menu JS Batcher)
     bool enable_server_browser_turbo = true;
     bool server_browser_populated_first = true;
     bool server_browser_prewarm = true;
+    int  server_browser_threads = 0; // 0 = auto (8..16 parallel UDP sockets/workers)
 
     // FastBoot (EXE -> Main Menu acceleration)
     bool enable_fast_boot = true;
@@ -141,6 +146,8 @@ struct TurboStats {
     std::atomic<uint64_t> lua_files_cached_async{0};
     std::atomic<uint64_t> servers_fast_loaded{0};
     std::atomic<uint64_t> servers_cached_count{0};
+    std::atomic<uint32_t> server_browser_workers{0};
+    std::atomic<double>   server_browser_last_ms{0.0};
     std::atomic<uint64_t> fastjoin_lua_prewarmed{0};
     std::atomic<uint64_t> fastjoin_matcache_skipped{0};
     std::atomic<uint64_t> fastjoin_workshop_bursts{0};
@@ -209,6 +216,7 @@ void FastBoot_InjectCommandLine();
 void FastBoot_StartPrewarmAsync();
 void MenuBootTurbo_OnPreCycle(void* pMenuLuaState);
 void FastJoin_OnConnectStart();
+void FastJoin_TouchLuaActivity();
 void FastJoin_OnWorkshopDone();
 void FastJoin_OnFirstWorldFrame();
 bool FastJoin_IsInProgress();

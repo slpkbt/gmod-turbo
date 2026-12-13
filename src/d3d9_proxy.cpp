@@ -255,11 +255,16 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "NetSpeedMbps=0\n\n"
         "[Network]\n"
         "EnableFastLuaDownload=1\n"
-        "EnableAsyncLuaCache=1\n\n"
+        "EnableAsyncLuaCache=1\n"
+        "NetRate=1048576\n"
+        "NetSplitPacketMaxRate=524288\n"
+        "NetSplitRate=3\n"
+        "NetMaxRoutable=1180\n\n"
         "[ServerBrowser]\n"
         "EnableServerBrowserTurbo=1\n"
         "PopulatedFirst=1\n"
-        "PrewarmOnBoot=1\n\n"
+        "PrewarmOnBoot=1\n"
+        "QueryThreads=0\n\n"
         "[Telemetry]\n"
         "LogStats=1\n"
         "PrintConsoleBanner=1\n"
@@ -345,10 +350,15 @@ void TurboLoadConfig() {
 
     g_cfg.enable_network_turbo        = ini.GetBool("Network",   "EnableFastLuaDownload", true);
     g_cfg.enable_async_lua_cache      = ini.GetBool("Network",   "EnableAsyncLuaCache", true);
+    g_cfg.net_rate                    = std::clamp(ini.GetInt("Network", "NetRate", 1048576), 65536, 4194304);
+    g_cfg.net_splitpacket_maxrate     = std::clamp(ini.GetInt("Network", "NetSplitPacketMaxRate", 524288), 65536, 2097152);
+    g_cfg.net_splitrate               = std::clamp(ini.GetInt("Network", "NetSplitRate", 3), 1, 8);
+    g_cfg.net_maxroutable             = std::clamp(ini.GetInt("Network", "NetMaxRoutable", 1180), 576, 1260);
 
     g_cfg.enable_server_browser_turbo = ini.GetBool("ServerBrowser", "EnableServerBrowserTurbo", true);
     g_cfg.server_browser_populated_first = ini.GetBool("ServerBrowser", "PopulatedFirst", true);
     g_cfg.server_browser_prewarm      = ini.GetBool("ServerBrowser", "PrewarmOnBoot", true);
+    g_cfg.server_browser_threads      = std::clamp(ini.GetInt("ServerBrowser", "QueryThreads", 0), 0, 16);
 
     g_cfg.enable_fast_boot            = ini.GetBool("FastBoot",  "EnablePageCachePrewarm", true);
     g_cfg.enable_async_asset_load     = ini.GetBool("FastBoot",  "EnableAsyncAssetLoad", true);
@@ -436,6 +446,8 @@ void TurboSaveConfig() {
     wBool(L"Workshop",  L"ShowLoadingHUD",         g_cfg.show_loading_hud);
     wBool(L"Network",   L"EnableAsyncLuaCache",    g_cfg.enable_async_lua_cache);
     wBool(L"ServerBrowser", L"EnableServerBrowserTurbo", g_cfg.enable_server_browser_turbo);
+    wBool(L"ServerBrowser", L"PopulatedFirst",           g_cfg.server_browser_populated_first);
+    wBool(L"ServerBrowser", L"PrewarmOnBoot",            g_cfg.server_browser_prewarm);
 
     TurboLog("Saved config changes to %ls [Preset=%s]", iniPath, TurboPresetName(g_cfg.preset));
 }

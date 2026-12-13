@@ -576,7 +576,11 @@ struct LoadingHudRenderer {
         if (scaleMbps >= 1000.0) _snwprintf(scaleTag, 16, L"%.0fG", scaleMbps / 1000.0);
         else                     _snwprintf(scaleTag, 16, L"%.0fM", scaleMbps);
         if (phase == HudPhase::Lua) {
-            _snwprintf(netMeta, 96, L"CNetChan 4MB/s  |  Split 2MB/s  |  8x Frags");
+            _snwprintf(netMeta, 96, L"CNetChan %.1fM | Split %dK | %dx MTU %d",
+                       double(g_cfg.net_rate) / (1024.0 * 1024.0),
+                       g_cfg.net_splitpacket_maxrate / 1024,
+                       g_cfg.net_splitrate,
+                       g_cfg.net_maxroutable);
         } else {
             _snwprintf(netMeta, 96, L"DL: %u  |  FIFO: %u  |  FastDL: %llu  |  %ls",
                        dlAct, dlPend, (unsigned long long)fastDlCnt, scaleTag);

@@ -940,18 +940,20 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         }
     }
 
-    // 3. Maximize Source CNetChan bandwidth for ultra-fast Lua file downloads (v5.0: 4MB/s rate + 2MB/s splitrate + 8 frags/tick!)
+    // 3. Optimize Source CNetChan bandwidth for fast, stall-free Lua file downloads
+    //    (anti-fragmentation MTU=1180 + paced splitrate avoids VPN/anti-DDoS retransmit stalls)
     if (g_cfg.enable_network_turbo) {
-        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       4194304, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxfragments",           24576,   applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",    2097152, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",              8,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            1260,    applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread",   1,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",        1,       applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",1024,    applied);
-        // Only raise cl_cmdrate/cl_updaterate before joining a server; never override server-negotiated tickrate (e.g. 33-tick DarkRP)!
-        if (!g_inGameClientActive.load(std::memory_order_relaxed)) {
+        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       g_cfg.net_rate,                applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxfragments",           24576,                         applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",    g_cfg.net_splitpacket_maxrate, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",              g_cfg.net_splitrate,           applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            g_cfg.net_maxroutable,         applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread",   1,                             applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",        1,                             applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",1024,                          applied);
+        // Only raise cl_cmdrate/cl_updaterate while idle in menu; never fight server-negotiated tickrate during connect/Lua DL!
+        if (!g_inGameClientActive.load(std::memory_order_relaxed) &&
+            !FastJoin_IsInProgress()) {
             SetConVarInt(icvar, fnFindVar, isCvar007, "cl_cmdrate",             66,      applied);
             SetConVarInt(icvar, fnFindVar, isCvar007, "cl_updaterate",          66,      applied);
         }
@@ -1486,9 +1488,12 @@ static void Hook_UncacheUnusedMaterials(void* self, bool bRecomputeStateSnapshot
 
 bool FastJoin_IsInProgress() {
     if (!g_fastJoinInProgress.load(std::memory_order_acquire)) return false;
+    uint64_t now = GetTickCount64();
     uint64_t t0 = g_fastJoinConnectTick.load(std::memory_order_relaxed);
-    // Fail-safe auto-expire after 45s so post-connect mat_reloadallmaterials always works normally
-    if (t0 > 0 && (GetTickCount64() - t0) > 45000ULL) {
+    uint64_t tAct = g_hud.last_active_tick.load(std::memory_order_relaxed);
+    uint64_t latest = std::max(t0, tAct);
+    // Keep session alive while downloads are active; expire only after 90s of total inactivity
+    if (latest > 0 && (now - latest) > 90000ULL) {
         g_fastJoinInProgress.store(false, std::memory_order_release);
         return false;
     }
@@ -1590,8 +1595,18 @@ static void TryHookMaterialSystem() {
     }
 }
 
+void FastJoin_TouchLuaActivity() {
+    uint64_t now = GetTickCount64();
+    g_hud.lua_last_tick.store(now, std::memory_order_relaxed);
+    g_hud.last_active_tick.store(now, std::memory_order_relaxed);
+}
+
 void FastJoin_OnConnectStart() {
     if (!g_cfg.enable_fast_join) return;
+    if (FastJoin_IsInProgress()) {
+        g_hud.last_active_tick.store(GetTickCount64(), std::memory_order_relaxed);
+        return;
+    }
 
     uint64_t now = GetTickCount64();
     uint64_t prev = g_fastJoinLastPrewarmTick.load(std::memory_order_relaxed);

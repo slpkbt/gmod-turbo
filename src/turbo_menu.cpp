@@ -548,8 +548,10 @@ struct TurboMenuRenderer {
             } else if (i == 17) {
                 uint64_t f = g_stats.servers_fast_loaded.load(std::memory_order_relaxed);
                 uint64_t c = g_stats.servers_cached_count.load(std::memory_order_relaxed);
-                if (f > 0)      { wchar_t n[16]; FormatShortCount(n, 16, f); _snwprintf(meta, 40, L"%ls fast", n); }
-                else if (c > 0) { wchar_t n[16]; FormatShortCount(n, 16, c); _snwprintf(meta, 40, L"%ls cached", n); }
+                uint32_t w = g_stats.server_browser_workers.load(std::memory_order_relaxed);
+                if (f > 0 && w > 0) { wchar_t n[16]; FormatShortCount(n, 16, f); _snwprintf(meta, 40, L"%ls (%uT)", n, w); }
+                else if (f > 0)     { wchar_t n[16]; FormatShortCount(n, 16, f); _snwprintf(meta, 40, L"%ls fast", n); }
+                else if (c > 0)     { wchar_t n[16]; FormatShortCount(n, 16, c); _snwprintf(meta, 40, L"%ls cached", n); }
             } else if (i == 18) {
                 double js = g_stats.fastjoin_last_sec.load(std::memory_order_relaxed);
                 if (js > 0.1) _snwprintf(meta, 40, L"last %.1fs", js);
