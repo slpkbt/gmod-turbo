@@ -64,6 +64,21 @@ if ($LASTEXITCODE -ne 0) {
     throw "Compilation failed with exit code $LASTEXITCODE"
 }
 
+$ProbeSrc = Join-Path $Root "src\probe_helper.cpp"
+$OutProbe = Join-Path $BinDir "gmodturbo_probe.exe"
+Write-Host "[build] Compiling VPN split-tunnel probe helper gmodturbo_probe.exe..."
+& $ZigExe c++ `
+    -target x86_64-windows-gnu `
+    -O3 -std=c++20 -DNDEBUG `
+    "-Wl,--subsystem,windows" `
+    $ProbeSrc `
+    -lws2_32 -lkernel32 `
+    -o $OutProbe
+
+if ($LASTEXITCODE -ne 0) {
+    throw "gmodturbo_probe.exe compilation failed with exit code $LASTEXITCODE"
+}
+
 Copy-Item $DxvkSrc                                     (Join-Path $BinDir "d3d9_dxvk.dll") -Force
 Copy-Item (Join-Path $Root "config\dxvk.conf")         (Join-Path $BinDir "dxvk.conf") -Force
 Copy-Item (Join-Path $Root "config\gmod_turbo.ini")    (Join-Path $BinDir "gmod_turbo.ini") -Force
@@ -75,8 +90,9 @@ New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
 Copy-Item (Join-Path $Root "assets\benchmark.png")     (Join-Path $DistDir "assets\benchmark.png") -Force
 Copy-Item (Join-Path $Root "assets\architecture.png")  (Join-Path $DistDir "assets\architecture.png") -Force
 
-Remove-Item (Join-Path $BinDir "d3d9.pdb")       -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $BinDir "d3d9_proxy.lib") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $BinDir "d3d9.pdb")            -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $BinDir "gmodturbo_probe.pdb") -ErrorAction SilentlyContinue
+Remove-Item (Join-Path $BinDir "d3d9_proxy.lib")      -ErrorAction SilentlyContinue
 Remove-Item (Join-Path $BinDir "gmod_turbo.log") -ErrorAction SilentlyContinue
 
 Push-Location (Join-Path $Root "dist")

@@ -42,7 +42,7 @@ if (-not $GModPath) {
 
 $TargetWin64 = Join-Path $GModPath "bin\win64"
 $backupDir   = Join-Path $TargetWin64 "_gmod_turbo_backup"
-$files       = @("d3d9.dll", "d3d9_dxvk.dll", "dxvk.conf", "gmod_turbo.ini", "gmod_turbo.log")
+$files       = @("d3d9.dll", "d3d9_dxvk.dll", "dxvk.conf", "gmod_turbo.ini", "gmod_turbo.log", "gmodturbo_probe.exe")
 
 foreach ($f in $files) {
     $dst = Join-Path $TargetWin64 $f

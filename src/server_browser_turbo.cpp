@@ -4,9 +4,12 @@
 #include <iphlpapi.h>
 
 #include "config.h"
+#include "server_browser_common.h"
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <cstring>
 #include <deque>
@@ -16,6 +19,8 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <vector>
+
+using namespace sbt;
 
 // ---------------------------------------------------------------------------
 // GModTurbo v6.2: Multi-Threaded Server Browser Mega-Search (All Categories)
@@ -36,74 +41,6 @@
 
 namespace {
 
-static constexpr uint32_t kCacheMagic       = 0x56535447u; // "GTSV"
-static constexpr uint32_t kCacheVersionV1   = 1;
-static constexpr uint32_t kCacheVersionV2   = 2;
-static constexpr size_t   kMaxCachedServers = 16384;
-
-enum CategoryBit : uint16_t {
-    CAT_NONE     = 0,
-    CAT_INTERNET = 1u << 0,
-    CAT_FAVORITE = 1u << 1,
-    CAT_HISTORY  = 1u << 2,
-    CAT_LAN      = 1u << 3,
-    CAT_FRIENDS  = 1u << 4,
-    CAT_ALL      = CAT_INTERNET | CAT_FAVORITE | CAT_HISTORY | CAT_LAN | CAT_FRIENDS
-};
-
-#pragma pack(push, 1)
-struct CachedServerEntryV1 {
-    uint32_t ipNet;
-    uint16_t portHost;
-    uint16_t lastPlayers;
-};
-
-struct CachedServerEntry {
-    uint32_t ipNet;       // IPv4 in network byte order
-    uint16_t portHost;    // Query port (A2S_INFO) in host byte order
-    uint16_t lastPlayers; // Populated-first sorting priority
-    uint16_t catMask;     // CategoryBit bitmask
-    uint16_t gamePort;    // Connection port in host byte order
-};
-#pragma pack(pop)
-
-struct KnownServerInfo {
-    uint16_t lastPlayers = 0;
-    uint16_t catMask     = CAT_NONE;
-    uint16_t gamePort    = 0;
-};
-
-struct ParsedServer {
-    int         ping       = 0;
-    std::string name;
-    std::string desc;
-    std::string map;
-    int         players    = 0;
-    int         maxplayers = 0;
-    int         botplayers = 0;
-    bool        pass       = false;
-    uint32_t    lastplayed = 0;
-    std::string address;
-    std::string gm;
-    std::string workshopid;
-    bool        isAnon     = true;
-    std::string netVersion;
-    std::string loc;
-    std::string gmcat;
-    uint16_t    catMask    = CAT_NONE;
-    uint64_t    queryKey   = 0;
-};
-
-static uint16_t CategoryFromName(const char* cat) {
-    if (!cat || !cat[0]) return CAT_INTERNET;
-    if (_stricmp(cat, "internet") == 0)  return CAT_INTERNET;
-    if (_stricmp(cat, "favorite") == 0 || _stricmp(cat, "favorites") == 0) return CAT_FAVORITE;
-    if (_stricmp(cat, "history")  == 0)  return CAT_HISTORY;
-    if (_stricmp(cat, "lan")      == 0)  return CAT_LAN;
-    if (_stricmp(cat, "friends")  == 0)  return CAT_FRIENDS;
-    return CAT_INTERNET;
-}
-
 static std::wstring GetServerCachePath() {
     std::wstring path(g_moduleDir);
     for (int i = 0; i < 2; ++i) {
@@ -114,29 +51,11 @@ static std::wstring GetServerCachePath() {
     return path;
 }
 
-static inline uint64_t MakeAddrKey(uint32_t ipNet, uint16_t portHost) {
-    return (uint64_t(ipNet) << 16) | uint64_t(portHost);
-}
-
-static bool ParseIpPort(const char* addrStr, uint32_t& ipNetOut, uint16_t& portHostOut) {
-    if (!addrStr) return false;
-    const char* colon = std::strchr(addrStr, ':');
-    if (!colon) return false;
-    char ipBuf[64];
-    size_t ipLen = static_cast<size_t>(colon - addrStr);
-    if (ipLen < 7 || ipLen >= sizeof(ipBuf)) return false;
-    std::memcpy(ipBuf, addrStr, ipLen);
-    ipBuf[ipLen] = '\0';
-
-    IN_ADDR ia{};
-    if (inet_pton(AF_INET, ipBuf, &ia) != 1) return false;
-    int port = std::atoi(colon + 1);
-    if (port <= 0 || port > 65535) return false;
-
-    ipNetOut    = ia.S_un.S_addr;
-    portHostOut = static_cast<uint16_t>(port);
-    return true;
-}
+struct KnownServerInfo {
+    uint16_t lastPlayers = 0;
+    uint16_t catMask     = CAT_NONE;
+    uint16_t gamePort    = 0;
+};
 
 // ---------------------------------------------------------------------------
 // Persistent Binary Cache & Multi-Thread Ping Engine State
@@ -264,142 +183,7 @@ static void SaveServerCacheLocked() {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Valve A2S_INFO (0x49) + GMod EDF Tag Parser (exact match to menusystem.dll!)
-// ---------------------------------------------------------------------------
-static bool ReadCString(const uint8_t* buf, size_t len, size_t& pos, std::string& out) {
-    if (pos >= len) return false;
-    const uint8_t* nul = static_cast<const uint8_t*>(std::memchr(buf + pos, 0, len - pos));
-    if (!nul) return false;
-    size_t slen = static_cast<size_t>(nul - (buf + pos));
-    out.assign(reinterpret_cast<const char*>(buf + pos), slen);
-    pos += slen + 1;
-    return true;
-}
-
-static void ParseGModKeywords(const std::string& kw, ParsedServer& out) {
-    size_t pos = 0;
-    const size_t n = kw.size();
-    while (pos < n) {
-        while (pos < n && (kw[pos] == ' ' || kw[pos] == ',' || kw[pos] == ';')) ++pos;
-        if (pos >= n) break;
-        size_t end = pos;
-        while (end < n && kw[end] != ' ' && kw[end] != ',' && kw[end] != ';') ++end;
-        std::string tok = kw.substr(pos, end - pos);
-        pos = end;
-
-        if (tok.size() > 3 && tok.compare(0, 3, "gm:") == 0) {
-            out.gm = tok.substr(3);
-        } else if (tok.size() > 5 && tok.compare(0, 5, "gmws:") == 0) {
-            out.workshopid = tok.substr(5);
-        } else if (tok.size() > 4 && tok.compare(0, 4, "ver:") == 0) {
-            out.netVersion = tok.substr(4);
-        } else if (tok.size() > 4 && tok.compare(0, 4, "loc:") == 0) {
-            out.loc = tok.substr(4);
-        } else if (tok.size() > 4 && tok.compare(0, 4, "gmc:") == 0) {
-            out.gmcat = tok.substr(4);
-        }
-    }
-}
-
-static bool ParseA2SInfoPacket(const uint8_t* buf, size_t len, uint32_t ipNet, uint16_t portHost, int pingMs, ParsedServer& out) {
-    if (len < 20) return false;
-    if (buf[0] != 0xFF || buf[1] != 0xFF || buf[2] != 0xFF || buf[3] != 0xFF || buf[4] != 0x49) return false;
-
-    size_t pos = 6; // skip header(4) + 0x49(1) + protocol(1)
-    std::string folder, versionStr;
-    if (!ReadCString(buf, len, pos, out.name)) return false;
-    if (!ReadCString(buf, len, pos, out.map))  return false;
-    if (!ReadCString(buf, len, pos, folder))   return false;
-    if (!ReadCString(buf, len, pos, out.desc)) return false;
-
-    if (pos + 9 > len) return false;
-    uint16_t appId = 0;
-    std::memcpy(&appId, buf + pos, 2); pos += 2;
-    if (appId != 4000 && folder != "garrysmod") return false;
-
-    out.players    = buf[pos++];
-    out.maxplayers = buf[pos++];
-    out.botplayers = buf[pos++];
-    uint8_t srvType = buf[pos++]; // 'd' dedicated, 'l' listen
-    (void)buf[pos++];             // environment
-    out.pass       = (buf[pos++] != 0);
-    (void)buf[pos++];             // VAC
-
-    if (!ReadCString(buf, len, pos, versionStr)) return false;
-
-    out.ping       = std::clamp(pingMs, 1, 1999);
-    out.lastplayed = 0;
-    out.isAnon     = true;
-    out.workshopid = "0";
-    out.netVersion = "261112";
-
-    uint16_t gamePort = portHost;
-    uint64_t steamId  = 0;
-
-    if (pos < len) {
-        uint8_t edf = buf[pos++];
-        if (edf & 0x80) {
-            if (pos + 2 <= len) { std::memcpy(&gamePort, buf + pos, 2); pos += 2; }
-        }
-        if (edf & 0x10) {
-            if (pos + 8 <= len) {
-                std::memcpy(&steamId, buf + pos, 8); pos += 8;
-                uint32_t accType = static_cast<uint32_t>((steamId >> 52) & 0xFu);
-                out.isAnon = (accType != 3u);
-            }
-        }
-        if (edf & 0x40) {
-            if (pos + 2 <= len) {
-                pos += 2;
-                std::string stvName;
-                ReadCString(buf, len, pos, stvName);
-            }
-        }
-        if (edf & 0x20) {
-            std::string keywords;
-            if (ReadCString(buf, len, pos, keywords)) {
-                ParseGModKeywords(keywords, out);
-            }
-        }
-    }
-
-    if (srvType == 'l' && out.desc.compare(0, 4, "[L] ") != 0) {
-        out.desc = "[L] " + out.desc;
-    }
-
-    IN_ADDR ia{};
-    ia.S_un.S_addr = ipNet;
-    char ipStr[32] = {};
-    inet_ntop(AF_INET, &ia, ipStr, sizeof(ipStr));
-    char addrBuf[48] = {};
-    uint16_t finalPort = gamePort ? gamePort : portHost;
-    std::snprintf(addrBuf, sizeof(addrBuf), "%s:%u", ipStr, unsigned(finalPort));
-    out.address  = addrBuf;
-    out.queryKey = MakeAddrKey(ipNet, portHost);
-
-    if (out.gm.empty()) out.gm = out.desc;
-    return !out.name.empty() && out.maxplayers > 1;
-}
-
-// ---------------------------------------------------------------------------
-// Multi-Threaded Non-Blocking Winsock2 UDP A2S_INFO Worker Pool
-// ---------------------------------------------------------------------------
-static constexpr uint8_t kA2SQuery[25] = {
-    0xFF,0xFF,0xFF,0xFF,'T',
-    'S','o','u','r','c','e',' ','E','n','g','i','n','e',' ','Q','u','e','r','y',0x00
-};
-
-#ifndef SIO_UDP_CONNRESET
-#define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
-#endif
-
-static void DisableUdpConnReset(SOCKET sock) {
-    BOOL newBehavior = FALSE;
-    DWORD bytesReturned = 0;
-    WSAIoctl(sock, SIO_UDP_CONNRESET, &newBehavior, sizeof(newBehavior),
-             nullptr, 0, &bytesReturned, nullptr, nullptr);
-}
+// Valve A2S_INFO parser + kA2SQuery + DisableUdpConnReset live in server_browser_common.h
 
 struct InFlightQuery {
     uint64_t      key;
@@ -586,6 +370,334 @@ static std::mutex g_routeCacheMtx;
 static uint32_t   g_cachedBindIpNet = 0;
 static uint32_t   g_cachedPps       = 3500;
 static uint64_t   g_cachedRouteTick = 0;
+static bool       g_cachedUseHelper = false;
+
+// ---------------------------------------------------------------------------
+// Split-Tunnel VPN Helper Client (gmodturbo_probe.exe)
+//   When gmod.exe is excluded from VPN while Steam/system use VPN, UDP A2S
+//   from gmod.exe fails (ISP/DPI drop). Launching gmodturbo_probe.exe routes
+//   A2S_INFO queries through the system VPN tunnel cleanly.
+// ---------------------------------------------------------------------------
+static std::mutex              g_helperMtx;
+static std::mutex              g_helperWriteMtx;
+static HANDLE                  g_helperProc  = nullptr;
+static HANDLE                  g_helperInWr  = INVALID_HANDLE_VALUE;
+static HANDLE                  g_helperOutRd = INVALID_HANDLE_VALUE;
+static std::thread             g_helperThread;
+static std::atomic<bool>       g_helperAlive{false};
+static std::atomic<bool>       g_useHelperProbe{false};
+
+static std::mutex              g_helperSyncMtx;
+static std::condition_variable g_helperCv;
+static uint32_t                g_helperSampleGen   = 0;
+static bool                    g_helperSampleDone  = false;
+static uint32_t                g_helperSampleHits  = 0;
+static uint32_t                g_helperSweepGen    = 0;
+static bool                    g_helperSweepDone   = false;
+static uint32_t                g_helperSweepGot    = 0;
+static uint32_t                g_helperSweepSent   = 0;
+static bool                    g_helperIsPrewarm   = false;
+static std::vector<ParsedServer> g_helperPrewarmBuf;
+static uint32_t                g_helperAddrGen     = 0;
+static bool                    g_helperAddrDone    = false;
+
+static void CloseHelperHandlesLocked() {
+    if (g_helperInWr != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_helperInWr);
+        g_helperInWr = INVALID_HANDLE_VALUE;
+    }
+    if (g_helperOutRd != INVALID_HANDLE_VALUE) {
+        CloseHandle(g_helperOutRd);
+        g_helperOutRd = INVALID_HANDLE_VALUE;
+    }
+    if (g_helperProc) {
+        CloseHandle(g_helperProc);
+        g_helperProc = nullptr;
+    }
+}
+
+static bool SendHelperCmd(uint16_t type, uint32_t gen, const void* payload, uint32_t payloadBytes) {
+    if (!g_helperAlive.load(std::memory_order_acquire)) return false;
+    ProbeMsgHdr hdr{};
+    hdr.magic        = kProbePipeMagic;
+    hdr.type         = type;
+    hdr.reserved     = 0;
+    hdr.gen          = gen;
+    hdr.payloadBytes = payloadBytes;
+
+    std::lock_guard<std::mutex> lk(g_helperWriteMtx);
+    if (g_helperInWr == INVALID_HANDLE_VALUE) return false;
+    if (!WriteExactHandle(g_helperInWr, &hdr, sizeof(hdr))) return false;
+    if (payloadBytes > 0 && payload) {
+        if (!WriteExactHandle(g_helperInWr, payload, payloadBytes)) return false;
+    }
+    return true;
+}
+
+static void HelperReaderProc(HANDLE hOutRd) {
+    std::vector<uint8_t> payload;
+    while (true) {
+        ProbeMsgHdr hdr{};
+        if (!ReadExactHandle(hOutRd, &hdr, sizeof(hdr))) break;
+        if (hdr.magic != kProbePipeMagic || hdr.payloadBytes > 16 * 1024 * 1024) break;
+        payload.resize(hdr.payloadBytes);
+        if (hdr.payloadBytes > 0) {
+            if (!ReadExactHandle(hOutRd, payload.data(), hdr.payloadBytes)) break;
+        }
+
+        switch (hdr.type) {
+            case PROBE_EVT_SAMPLE_RES: {
+                if (payload.size() >= sizeof(ProbeSampleRes)) {
+                    ProbeSampleRes res{};
+                    std::memcpy(&res, payload.data(), sizeof(res));
+                    std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+                    if (hdr.gen == g_helperSampleGen) {
+                        g_helperSampleHits = res.hits;
+                        g_helperSampleDone = true;
+                        g_helperCv.notify_all();
+                    }
+                }
+                break;
+            }
+            case PROBE_EVT_SERVER: {
+                ParsedServer srv{};
+                if (DeserializeParsedServer(payload.data(), payload.size(), srv)) {
+                    if (hdr.gen == g_queryGen.load(std::memory_order_acquire)) {
+                        if (g_helperIsPrewarm) {
+                            std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+                            g_helperPrewarmBuf.push_back(std::move(srv));
+                        } else {
+                            std::lock_guard<std::mutex> lk(g_srvMtx);
+                            uint64_t qKey = srv.queryKey;
+                            KnownServerInfo info{
+                                static_cast<uint16_t>(std::clamp(srv.players, 0, 65535)),
+                                srv.catMask ? srv.catMask : uint16_t(CAT_INTERNET),
+                                srv.gamePort
+                            };
+                            auto it = g_knownServers.find(qKey);
+                            if (it != g_knownServers.end()) {
+                                it->second.lastPlayers = info.lastPlayers;
+                                it->second.catMask    |= info.catMask;
+                                if (info.gamePort) it->second.gamePort = info.gamePort;
+                            } else {
+                                g_knownServers[qKey] = info;
+                            }
+                            if (info.gamePort) {
+                                g_gameToQueryKey[MakeAddrKey(srv.ipNet, info.gamePort)] = qKey;
+                            }
+                            g_stats.servers_fast_loaded.fetch_add(1, std::memory_order_relaxed);
+                            g_readyQueue.push_back(std::move(srv));
+                            g_cacheDirty = true;
+                        }
+                    }
+                }
+                break;
+            }
+            case PROBE_EVT_SWEEP_DONE: {
+                if (payload.size() >= sizeof(ProbeSweepDone)) {
+                    ProbeSweepDone done{};
+                    std::memcpy(&done, payload.data(), sizeof(done));
+                    std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+                    if (hdr.gen == g_helperSweepGen) {
+                        g_helperSweepGot  = done.got;
+                        g_helperSweepSent = done.sent;
+                        g_helperSweepDone = true;
+                        g_helperCv.notify_all();
+                    }
+                }
+                break;
+            }
+            case PROBE_EVT_ADDR_SERVER: {
+                ParsedServer srv{};
+                if (DeserializeParsedServer(payload.data(), payload.size(), srv)) {
+                    std::lock_guard<std::mutex> lk(g_probeMtx);
+                    if (g_probeGen.load(std::memory_order_relaxed) == hdr.gen) {
+                        g_probeResults.push_back(std::move(srv));
+                        g_probeHasUpdate = true;
+                    }
+                }
+                break;
+            }
+            case PROBE_EVT_ADDR_DONE: {
+                {
+                    std::lock_guard<std::mutex> lk(g_probeMtx);
+                    if (g_probeGen.load(std::memory_order_relaxed) == hdr.gen) {
+                        g_probeFinished  = true;
+                        g_probeHasUpdate = true;
+                    }
+                }
+                std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+                if (hdr.gen == g_helperAddrGen) {
+                    g_helperAddrDone = true;
+                    g_helperCv.notify_all();
+                }
+                break;
+            }
+        }
+    }
+
+    g_helperAlive.store(false, std::memory_order_release);
+    std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+    g_helperSampleDone = true;
+    g_helperSweepDone  = true;
+    g_helperAddrDone   = true;
+    g_helperCv.notify_all();
+}
+
+static bool EnsureHelperStarted() {
+    if (g_helperAlive.load(std::memory_order_acquire)) return true;
+
+    std::lock_guard<std::mutex> lk(g_helperMtx);
+    if (g_helperAlive.load(std::memory_order_acquire)) return true;
+
+    if (g_helperThread.joinable()) g_helperThread.join();
+    {
+        std::lock_guard<std::mutex> wlk(g_helperWriteMtx);
+        CloseHelperHandlesLocked();
+    }
+
+    std::wstring exePath(g_moduleDir);
+    exePath += L"\\gmodturbo_probe.exe";
+    if (GetFileAttributesW(exePath.c_str()) == INVALID_FILE_ATTRIBUTES) {
+        return false;
+    }
+
+    SECURITY_ATTRIBUTES sa{sizeof(SECURITY_ATTRIBUTES), nullptr, TRUE};
+    HANDLE hInRd = INVALID_HANDLE_VALUE, hInWr = INVALID_HANDLE_VALUE;
+    HANDLE hOutRd = INVALID_HANDLE_VALUE, hOutWr = INVALID_HANDLE_VALUE;
+    if (!CreatePipe(&hInRd, &hInWr, &sa, 256 * 1024) ||
+        !CreatePipe(&hOutRd, &hOutWr, &sa, 1024 * 1024)) {
+        if (hInRd != INVALID_HANDLE_VALUE) CloseHandle(hInRd);
+        if (hInWr != INVALID_HANDLE_VALUE) CloseHandle(hInWr);
+        if (hOutRd != INVALID_HANDLE_VALUE) CloseHandle(hOutRd);
+        if (hOutWr != INVALID_HANDLE_VALUE) CloseHandle(hOutWr);
+        return false;
+    }
+    SetHandleInformation(hInWr, HANDLE_FLAG_INHERIT, 0);
+    SetHandleInformation(hOutRd, HANDLE_FLAG_INHERIT, 0);
+
+    STARTUPINFOW si{};
+    si.cb          = sizeof(si);
+    si.dwFlags     = STARTF_USESTDHANDLES | STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    si.hStdInput   = hInRd;
+    si.hStdOutput  = hOutWr;
+    si.hStdError   = hOutWr;
+
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(exePath.c_str(), nullptr, nullptr, nullptr, TRUE,
+                             CREATE_NO_WINDOW | BELOW_NORMAL_PRIORITY_CLASS,
+                             nullptr, g_moduleDir, &si, &pi);
+    CloseHandle(hInRd);
+    CloseHandle(hOutWr);
+
+    if (!ok) {
+        CloseHandle(hInWr);
+        CloseHandle(hOutRd);
+        TurboLog("ServerBrowserTurbo: Failed to launch %ls (err=%lu)", exePath.c_str(), GetLastError());
+        return false;
+    }
+
+    CloseHandle(pi.hThread);
+    {
+        std::lock_guard<std::mutex> wlk(g_helperWriteMtx);
+        g_helperProc  = pi.hProcess;
+        g_helperInWr  = hInWr;
+        g_helperOutRd = hOutRd;
+    }
+    g_helperAlive.store(true, std::memory_order_release);
+    g_helperThread = std::thread(HelperReaderProc, hOutRd);
+    TurboLog("ServerBrowserTurbo: Launched VPN-routed probe helper (%ls, pid=%lu)", exePath.c_str(), pi.dwProcessId);
+    return true;
+}
+
+static uint32_t ProbeHelperSample(const std::vector<CachedServerEntry>& targets, size_t maxSample, uint32_t gen) {
+    if (!EnsureHelperStarted()) return 0;
+    size_t cnt = std::min(maxSample, targets.size());
+    if (cnt == 0) return 0;
+
+    {
+        std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+        g_helperSampleGen  = gen;
+        g_helperSampleDone = false;
+        g_helperSampleHits = 0;
+    }
+
+    if (!SendHelperCmd(PROBE_CMD_SAMPLE, gen, targets.data(), static_cast<uint32_t>(cnt * sizeof(CachedServerEntry)))) {
+        return 0;
+    }
+
+    uint64_t deadline = GetTickCount64() + 750ULL;
+    std::unique_lock<std::mutex> lk(g_helperSyncMtx);
+    while (!g_helperSampleDone && g_helperAlive.load(std::memory_order_acquire) &&
+           !g_pingStop.load(std::memory_order_relaxed) &&
+           g_queryGen.load(std::memory_order_relaxed) == gen) {
+        uint64_t now = GetTickCount64();
+        if (now >= deadline) break;
+        g_helperCv.wait_for(lk, std::chrono::milliseconds(std::min<uint64_t>(40ULL, deadline - now)));
+    }
+    return g_helperSampleDone ? g_helperSampleHits : 0;
+}
+
+static void RunHelperSweep(const std::vector<CachedServerEntry>& targets, uint32_t gen,
+                           uint16_t queryCat, bool isPrewarm, bool lanBcast, uint32_t workersN, uint32_t pps) {
+    if (!EnsureHelperStarted()) return;
+
+    {
+        std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+        g_helperSweepGen  = gen;
+        g_helperSweepDone = false;
+        g_helperSweepGot  = 0;
+        g_helperSweepSent = 0;
+        g_helperIsPrewarm = isPrewarm;
+        g_helperPrewarmBuf.clear();
+    }
+
+    ProbeSweepHeader sh{};
+    sh.pps      = pps;
+    sh.workers  = workersN;
+    sh.queryCat = queryCat;
+    sh.flags    = lanBcast ? 1 : 0;
+
+    std::vector<uint8_t> msg(sizeof(sh) + targets.size() * sizeof(CachedServerEntry));
+    std::memcpy(msg.data(), &sh, sizeof(sh));
+    if (!targets.empty()) {
+        std::memcpy(msg.data() + sizeof(sh), targets.data(), targets.size() * sizeof(CachedServerEntry));
+    }
+
+    if (!SendHelperCmd(PROBE_CMD_SWEEP, gen, msg.data(), static_cast<uint32_t>(msg.size()))) {
+        return;
+    }
+
+    std::unique_lock<std::mutex> lk(g_helperSyncMtx);
+    while (!g_helperSweepDone && g_helperAlive.load(std::memory_order_acquire) &&
+           !g_pingStop.load(std::memory_order_relaxed) &&
+           g_queryGen.load(std::memory_order_relaxed) == gen) {
+        g_helperCv.wait_for(lk, std::chrono::milliseconds(50));
+    }
+
+    if (!g_helperSweepDone) {
+        SendHelperCmd(PROBE_CMD_STOP, gen, nullptr, 0);
+    }
+
+    if (isPrewarm && !g_helperPrewarmBuf.empty()) {
+        std::lock_guard<std::mutex> slk(g_srvMtx);
+        g_prewarmSnap = std::move(g_helperPrewarmBuf);
+        g_prewarmTime = GetTickCount64();
+    }
+    g_helperPrewarmBuf.clear();
+}
+
+static void ShutdownHelper() {
+    if (g_helperAlive.load(std::memory_order_acquire)) {
+        SendHelperCmd(PROBE_CMD_QUIT, 0, nullptr, 0);
+    }
+    {
+        std::lock_guard<std::mutex> wlk(g_helperWriteMtx);
+        CloseHelperHandlesLocked();
+    }
+    if (g_helperThread.joinable()) g_helperThread.join();
+}
 
 static uint32_t ResolveWorkerCount(size_t targetCount, bool isLan) {
     if (isLan && targetCount <= 32) return 2;
@@ -888,6 +1000,30 @@ static void UdpWorkerProc(SweepContext* ctx, uint32_t workerId) {
     closesocket(sock);
 }
 
+static std::vector<CachedServerEntry> BuildRouteProbeSample(const std::vector<CachedServerEntry>& targets,
+                                                          size_t maxSample, size_t startOffset = 0) {
+    std::vector<CachedServerEntry> sample;
+    if (targets.empty() || startOffset >= targets.size() || maxSample == 0) return sample;
+    size_t avail = targets.size() - startOffset;
+    if (avail <= maxSample) {
+        sample.assign(targets.begin() + startOffset, targets.end());
+        return sample;
+    }
+    sample.reserve(maxSample);
+    size_t headCount = std::min<size_t>(10, maxSample / 3);
+    for (size_t i = 0; i < headCount; ++i) {
+        sample.push_back(targets[startOffset + i]);
+    }
+    size_t tailNeed = maxSample - headCount;
+    size_t tailBegin = startOffset + headCount;
+    size_t tailAvail = targets.size() - tailBegin;
+    for (size_t i = 0; i < tailNeed; ++i) {
+        size_t idx = tailBegin + (i * tailAvail) / tailNeed;
+        sample.push_back(targets[idx]);
+    }
+    return sample;
+}
+
 static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t gen,
                                 uint16_t queryCat, bool isPrewarm, bool lanBcast) {
     EnsureWsaInit();
@@ -906,24 +1042,35 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
 
     uint32_t chosenBindIp = 0;
     uint32_t chosenPps    = 3500;
+    bool     useHelper    = false;
     if (!lanBcast && ctx.targets.size() >= 32) {
         bool haveCachedRoute = false;
         {
             std::lock_guard<std::mutex> lk(g_routeCacheMtx);
-            if (g_cachedRouteTick > 0 && (GetTickCount64() - g_cachedRouteTick) < 30000ULL) {
+            if (g_cachedRouteTick > 0 && (GetTickCount64() - g_cachedRouteTick) < 60000ULL) {
                 chosenBindIp = g_cachedBindIpNet;
                 chosenPps    = g_cachedPps;
+                useHelper    = g_cachedUseHelper;
                 haveCachedRoute = true;
             }
         }
         if (!haveCachedRoute) {
+            auto probeSample = BuildRouteProbeSample(ctx.targets, 32, 0);
+
+            // Launch gmodturbo_probe.exe route check in parallel so split-tunnel VPN vs direct ISP
+            // are measured across the SAME representative strided sample with zero extra wait time!
+            uint32_t helperHits = 0;
+            std::thread helperProbeThread([&]() {
+                helperHits = ProbeHelperSample(probeSample, probeSample.size(), gen);
+            });
+
             uint32_t defIp   = DetectDefaultUdpLocalIp();
-            uint32_t defHits = ProbeUdpRouteSample(ctx.targets, 24, 0, gen, ctx.invFreqMs);
+            uint32_t defHits = ProbeUdpRouteSample(probeSample, probeSample.size(), 0, gen, ctx.invFreqMs);
             uint32_t bestBind = 0;
             uint32_t bestHits = defHits;
             std::string altSummary = "none";
 
-            if (defHits < 6) {
+            if (defHits < 8) {
                 auto alts = ListAlternativeIpv4Interfaces(defIp);
                 for (uint32_t altIp : alts) {
                     if (g_pingStop.load(std::memory_order_relaxed) ||
@@ -931,8 +1078,8 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
                         break;
                     }
                     int berr = 0;
-                    uint32_t altHits = ProbeUdpRouteSample(ctx.targets, 24, altIp, gen, ctx.invFreqMs, &berr);
-                    altSummary = IpNetToStr(altIp) + "(" + std::to_string(altHits) + "/24";
+                    uint32_t altHits = ProbeUdpRouteSample(probeSample, probeSample.size(), altIp, gen, ctx.invFreqMs, &berr);
+                    altSummary = IpNetToStr(altIp) + "(" + std::to_string(altHits) + "/" + std::to_string(probeSample.size());
                     if (berr) altSummary += ",err=" + std::to_string(berr);
                     altSummary += ")";
                     if (altHits > bestHits) {
@@ -942,31 +1089,69 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
                 }
             }
 
+            if (helperProbeThread.joinable()) helperProbeThread.join();
+
+            if (helperHits > bestHits + 2 || (bestHits < 8 && helperHits > bestHits && helperHits >= 3)) {
+                useHelper = true;
+                bestHits  = helperHits;
+                bestBind  = 0;
+            }
+
             chosenBindIp = bestBind;
-            if (bestHits >= 12)      chosenPps = 3500;
-            else if (bestHits >= 5)  chosenPps = 900;
-            else                     chosenPps = 250;
+            if (useHelper) {
+                // Keep VPN/tun2socks UDP flow & packet rates in the sweet spot (400pps / 2W = ~2150/3000 cleanly without NAT choke)
+                if (bestHits >= 12)      chosenPps = 400;
+                else if (bestHits >= 5)  chosenPps = 280;
+                else                     chosenPps = 200;
+            } else {
+                if (bestHits >= 12)      chosenPps = 3500;
+                else if (bestHits >= 5)  chosenPps = 900;
+                else                     chosenPps = 250;
+            }
 
-            TurboLog("ServerBrowserTurbo: Route probe defIf=%s(%u/24) altIf=%s -> bind=%s pps=%u",
-                     IpNetToStr(defIp).c_str(), defHits, altSummary.c_str(),
-                     IpNetToStr(chosenBindIp).c_str(), chosenPps);
+            g_useHelperProbe.store(useHelper, std::memory_order_release);
 
-            if (bestHits >= 5) {
+            TurboLog("ServerBrowserTurbo: Route probe (n=%zu) defIf=%s(%u) altIf=%s helper=%u -> %s pps=%u",
+                     probeSample.size(), IpNetToStr(defIp).c_str(), defHits, altSummary.c_str(), helperHits,
+                     useHelper ? "VPN-HELPER" : IpNetToStr(chosenBindIp).c_str(), chosenPps);
+
+            if (bestHits >= 5 || useHelper) {
                 std::lock_guard<std::mutex> lk(g_routeCacheMtx);
                 g_cachedBindIpNet = chosenBindIp;
                 g_cachedPps       = chosenPps;
+                g_cachedUseHelper = useHelper;
                 g_cachedRouteTick = GetTickCount64();
             }
         }
+    }
+
+    uint32_t workersN = useHelper ? std::min<uint32_t>(2u, std::max<uint32_t>(1u, static_cast<uint32_t>(ctx.targets.size())))
+                                  : ResolveWorkerCount(ctx.targets.size(), lanBcast);
+    g_stats.server_browser_workers.store(workersN, std::memory_order_relaxed);
+
+    if (useHelper) {
+        QueryPerformanceCounter(&tStart);
+        RunHelperSweep(ctx.targets, gen, queryCat, isPrewarm, lanBcast, workersN, chosenPps);
+        LARGE_INTEGER tEnd{};
+        QueryPerformanceCounter(&tEnd);
+        double totalMs = double(tEnd.QuadPart - tStart.QuadPart) * ctx.invFreqMs;
+        g_stats.server_browser_last_ms.store(totalMs, std::memory_order_relaxed);
+
+        uint32_t got  = g_helperSweepGot;
+        uint32_t sent = g_helperSweepSent;
+        if (!isPrewarm) {
+            std::lock_guard<std::mutex> lk(g_srvMtx);
+            SaveServerCacheLocked();
+        }
+        TurboLog("ServerBrowserTurbo: VPN-Helper (%uT) %s %u/%zu live servers in %.0f ms (sent=%u pps=%u).",
+                 workersN, isPrewarm ? "pre-warmed" : "finished", got, ctx.targets.size(), totalMs, sent, chosenPps);
+        return;
     }
 
     QueryPerformanceCounter(&tStart);
     ctx.bindIpNet = chosenBindIp;
     ctx.ticksPerPkt = std::max<int64_t>(1, freq.QuadPart / chosenPps);
     ctx.nextPaceTick.store(tStart.QuadPart, std::memory_order_relaxed);
-
-    uint32_t workersN = ResolveWorkerCount(ctx.targets.size(), lanBcast);
-    g_stats.server_browser_workers.store(workersN, std::memory_order_relaxed);
 
     std::vector<std::thread> pool;
     pool.reserve(workersN);
@@ -1001,16 +1186,49 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
         TurboLog("ServerBrowserTurbo: Multi-thread (%uT) pre-warmed %u/%zu live servers in %.0f ms (sent=%u err=%u/%d chall=%u ok49=%u fail=%u split=%u rst=%u bind=%s pps=%u).",
                  workersN, got, ctx.targets.size(), totalMs, sent, serr, lerr, chall, ok49, pfail, split, rst, IpNetToStr(chosenBindIp).c_str(), chosenPps);
     } else {
-        if (sent >= 100 && got * 10 < sent) {
-            std::lock_guard<std::mutex> lk(g_routeCacheMtx);
-            g_cachedRouteTick = 0;
-        }
         {
             std::lock_guard<std::mutex> lk(g_srvMtx);
             SaveServerCacheLocked();
         }
         TurboLog("ServerBrowserTurbo: Multi-thread (%uT) A2S_INFO finished %u/%zu live servers in %.0f ms (sent=%u err=%u/%d chall=%u ok49=%u fail=%u split=%u rst=%u bind=%s pps=%u).",
                  workersN, got, ctx.targets.size(), totalMs, sent, serr, lerr, chall, ok49, pfail, split, rst, IpNetToStr(chosenBindIp).c_str(), chosenPps);
+
+        if (sent >= 100 && got * 8 < sent) {
+            {
+                std::lock_guard<std::mutex> lk(g_routeCacheMtx);
+                g_cachedRouteTick = 0;
+            }
+            if (!lanBcast && !g_pingStop.load(std::memory_order_relaxed) &&
+                g_queryGen.load(std::memory_order_relaxed) == gen) {
+                auto fbSample = BuildRouteProbeSample(ctx.targets, 24, std::min<size_t>(48, ctx.targets.size() / 4));
+                uint32_t fbHits = ProbeHelperSample(fbSample, fbSample.size(), gen);
+                if (fbHits >= 4 && !g_pingStop.load(std::memory_order_relaxed) &&
+                    g_queryGen.load(std::memory_order_relaxed) == gen) {
+                    {
+                        std::lock_guard<std::mutex> lk(g_routeCacheMtx);
+                        g_cachedBindIpNet = 0;
+                        g_cachedPps       = 400;
+                        g_cachedUseHelper = true;
+                        g_cachedRouteTick = GetTickCount64();
+                    }
+                    g_useHelperProbe.store(true, std::memory_order_release);
+                    g_stats.server_browser_workers.store(2, std::memory_order_relaxed);
+                    TurboLog("ServerBrowserTurbo: Direct route yielded only %u/%u — auto-switching to VPN-HELPER (probe=%u/%zu)!",
+                             got, sent, fbHits, fbSample.size());
+                    QueryPerformanceCounter(&tStart);
+                    RunHelperSweep(ctx.targets, gen, queryCat, false, false, 2, 400);
+                    QueryPerformanceCounter(&tEnd);
+                    double fbMs = double(tEnd.QuadPart - tStart.QuadPart) * ctx.invFreqMs;
+                    g_stats.server_browser_last_ms.store(totalMs + fbMs, std::memory_order_relaxed);
+                    {
+                        std::lock_guard<std::mutex> lk(g_srvMtx);
+                        SaveServerCacheLocked();
+                    }
+                    TurboLog("ServerBrowserTurbo: VPN-HELPER fallback finished %u/%zu live servers in %.0f ms (pps=400).",
+                             g_helperSweepGot, ctx.targets.size(), fbMs);
+                }
+            }
+        }
     }
 }
 
@@ -1065,7 +1283,7 @@ static void LaunchPingJob(uint16_t queryCat, bool isPrewarm) {
             return a.lastPlayers > b.lastPlayers;
         });
 
-        size_t cap = isPrewarm ? 4096 : kMaxCachedServers;
+        size_t cap = isPrewarm ? 600 : kMaxCachedServers;
         if (targets.size() > cap) targets.resize(cap);
     }
 
@@ -1121,6 +1339,23 @@ static void RunAddressProbeWorker(std::string inputStr, uint32_t probeGen) {
             g_probeHasUpdate = true;
         }
         return;
+    }
+
+    if (g_useHelperProbe.load(std::memory_order_acquire) && EnsureHelperStarted()) {
+        {
+            std::lock_guard<std::mutex> lk(g_helperSyncMtx);
+            g_helperAddrGen  = probeGen;
+            g_helperAddrDone = false;
+        }
+        ProbeAddrReq req{ipNet, explicitPort, 0};
+        if (SendHelperCmd(PROBE_CMD_ADDR, probeGen, &req, sizeof(req))) {
+            std::unique_lock<std::mutex> lk(g_helperSyncMtx);
+            g_helperCv.wait_for(lk, std::chrono::milliseconds(900), [&]() {
+                return g_helperAddrDone || !g_helperAlive.load(std::memory_order_acquire) ||
+                       g_probeGen.load(std::memory_order_relaxed) != probeGen;
+            });
+            return;
+        }
     }
 
     std::vector<uint16_t> ports;
@@ -1381,9 +1616,39 @@ static int Lua_StartTurboQuery(void* L) {
     return 0;
 }
 
+static std::mutex                     g_failedBatchMtx;
+static std::vector<CachedServerEntry> g_failedBatch;
+static uint64_t                       g_failedLastFlushTick = 0;
+
+static void FlushFailedBatchToHelper(bool force) {
+    if (!g_useHelperProbe.load(std::memory_order_acquire) || !g_helperAlive.load(std::memory_order_acquire)) return;
+    std::vector<CachedServerEntry> toSend;
+    {
+        std::lock_guard<std::mutex> lk(g_failedBatchMtx);
+        if (g_failedBatch.empty()) return;
+        uint64_t now = GetTickCount64();
+        if (force || g_failedBatch.size() >= 24 || (now - g_failedLastFlushTick) >= 40ULL) {
+            toSend.swap(g_failedBatch);
+            g_failedLastFlushTick = now;
+        }
+    }
+    if (!toSend.empty()) {
+        uint32_t gen = g_queryGen.load(std::memory_order_acquire);
+        SendHelperCmd(PROBE_CMD_ADD_TARGETS, gen, toSend.data(),
+                      static_cast<uint32_t>(toSend.size() * sizeof(CachedServerEntry)));
+    }
+}
+
 // #2: StopTurboQuery()
 static int Lua_StopTurboQuery(void*) {
-    g_queryGen.fetch_add(1, std::memory_order_acq_rel);
+    uint32_t nextGen = g_queryGen.fetch_add(1, std::memory_order_acq_rel) + 1;
+    {
+        std::lock_guard<std::mutex> blk(g_failedBatchMtx);
+        g_failedBatch.clear();
+    }
+    if (g_helperAlive.load(std::memory_order_acquire)) {
+        SendHelperCmd(PROBE_CMD_STOP, nextGen, nullptr, 0);
+    }
     std::lock_guard<std::mutex> lk(g_srvMtx);
     g_readyQueue.clear();
     SaveServerCacheLocked();
@@ -1433,6 +1698,7 @@ static int Lua_RecordServer(void* L) {
 
 // #4: DrainTurboServers(maxCount) -> array of ready server tables
 static int Lua_DrainTurboServers(void* L) {
+    FlushFailedBatchToHelper(false);
     int maxCount = static_cast<int>(l_tointeger(L, 1));
     if (maxCount <= 0 || maxCount > 512) maxCount = 300;
 
@@ -1503,6 +1769,7 @@ static int Lua_StartAddressProbe(void* L) {
     if (g_probeThread.joinable()) {
         g_probeThread.join();
     }
+    ShutdownHelper();
     {
         std::lock_guard<std::mutex> lk(g_probeMtx);
         g_probeResults.clear();
@@ -1572,8 +1839,45 @@ static int Lua_GetCacheCount(void* L) {
     return 1;
 }
 
+// #12: EnqueueFailedAddress(address, category) -> routes Steamworks CallbackFailed
+//      addresses through VPN-routed helper when gmod.exe is excluded from VPN.
+static int Lua_EnqueueFailedAddress(void* L) {
+    if (!g_useHelperProbe.load(std::memory_order_acquire)) {
+        l_pushboolean(L, 0);
+        return 1;
+    }
+    const char* addr = l_tolstring(L, 1, nullptr);
+    const char* cat  = l_tolstring(L, 2, nullptr);
+    uint32_t ipNet = 0; uint16_t portHost = 0;
+    if (!ParseIpPort(addr, ipNet, portHost)) {
+        l_pushboolean(L, 1);
+        return 1;
+    }
+
+    uint16_t catMask = CategoryFromName(cat);
+    uint16_t qPort   = portHost;
+    {
+        std::lock_guard<std::mutex> lk(g_srvMtx);
+        auto git = g_gameToQueryKey.find(MakeAddrKey(ipNet, portHost));
+        if (git != g_gameToQueryKey.end()) {
+            qPort = static_cast<uint16_t>(git->second & 0xFFFFu);
+        }
+    }
+
+    {
+        std::lock_guard<std::mutex> lk(g_failedBatchMtx);
+        g_failedBatch.push_back(CachedServerEntry{ipNet, qPort, 1, catMask, portHost});
+        if (qPort != portHost) {
+            g_failedBatch.push_back(CachedServerEntry{ipNet, portHost, 1, catMask, portHost});
+        }
+    }
+    FlushFailedBatchToHelper(false);
+    l_pushboolean(L, 1);
+    return 1;
+}
+
 static const char* kMenuLuaBootstrap = R"LUA(
-local fnStart, fnStop, fnRecord, fnDrain, fnEnabled, fnOnConnect, fnFastJoin, fnProbeStart, fnProbePoll, fnNeedPhase2, fnCacheCount = ...
+local fnStart, fnStop, fnRecord, fnDrain, fnEnabled, fnOnConnect, fnFastJoin, fnProbeStart, fnProbePoll, fnNeedPhase2, fnCacheCount, fnEnqueueFailed = ...
 if not GetServers or not pnlMainMenu or not serverlist then return end
 
 -- ============================================================================
@@ -1803,6 +2107,9 @@ local function FlushBatch(force)
     lastFlush = now
 end
 
+local fallbackNetVer = (type(NETVERSIONSTR) == "string" and string.gsub(NETVERSIONSTR, "%D", "")) or ""
+if fallbackNetVer == "" then fallbackNetVer = tostring(VERSION or "") end
+
 local function EnqueueServer(cat, id, ping, name, desc, map, players, maxplayers, botplayers, pass, lastplayed, address, gm, workshopid, isAnon, netVersion, loc, gmcat)
     if not address or seenMap[address] then return end
     seenMap[address] = true
@@ -1816,13 +2123,15 @@ local function EnqueueServer(cat, id, ping, name, desc, map, players, maxplayers
 
     local isFav = serverlist.IsServerFavorite(address) and "true" or "false"
     local passStr = (pass == true or pass == "1" or pass == "true") and "1" or "0"
+    local netVerStr = tostring(netVersion or "")
+    if netVerStr == "" or netVerStr == "0" then netVerStr = fallbackNetVer end
     batchCount = batchCount + 1
     pendingBatch[batchCount] = {
         cat, id, ping or 0, name or "", desc or "", map or "",
         players or 0, maxplayers or 0, botplayers or 0,
         passStr, lastplayed or 0, address or "", gm or "",
         tostring(workshopid or "0"), isAnon and true or false,
-        tostring(netVersion or VERSION), isFav, loc or "", gmcat or ""
+        netVerStr, isFav, loc or "", gmcat or ""
     }
     if batchCount >= 150 then
         FlushBatch(true)
@@ -1855,7 +2164,13 @@ local function RunSteamQueryPhase(catSafe, idSafe, isPhase2)
         end,
         CallbackFailed = function(address)
             if stopFlags[catSafe] or seenMap[address] then return not stopFlags[catSafe] end
-            local ver = tostring(VERSION)
+            if fnEnqueueFailed and fnEnqueueFailed(address, catSafe) then
+                return not stopFlags[catSafe]
+            end
+            if catSafe == "internet" then
+                return not stopFlags[catSafe]
+            end
+            local ver = fallbackNetVer
             EnqueueServer(catSafe, idSafe, 2000, language.FormatPhrase("server_noresponse", address),
                           language.GetPhrase("server_gamemode_unreachable"), "no_map", 0, 2, 0, false, 0,
                           address, "unkn", "0", true, ver, "", "")
@@ -2120,7 +2435,8 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
         l_pushcclosure(pMenuLuaState, &Lua_PollAddressProbe,     0);
         l_pushcclosure(pMenuLuaState, &Lua_NeedsPhase2Discovery, 0);
         l_pushcclosure(pMenuLuaState, &Lua_GetCacheCount,        0);
-        if (l_pcall(pMenuLuaState, 11, 0, 0) == 0) {
+        l_pushcclosure(pMenuLuaState, &Lua_EnqueueFailedAddress, 0);
+        if (l_pcall(pMenuLuaState, 12, 0, 0) == 0) {
             TurboLog("ServerBrowserTurbo v6.3: Paced 6-8T UDP A2S pool + SIO_UDP_CONNRESET fix + anti-contention Steam deferral + O(1) JS batcher ready.");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
@@ -2140,6 +2456,7 @@ void ServerBrowserTurbo_Shutdown() {
     if (g_probeThread.joinable()) {
         g_probeThread.join();
     }
+    ShutdownHelper();
     {
         std::lock_guard<std::mutex> lk(g_srvMtx);
         SaveServerCacheLocked();

@@ -4,7 +4,7 @@
 [![CI](https://img.shields.io/github/actions/workflow/status/slpkbt/gmod-turbo/ci.yml?label=build)](https://github.com/slpkbt/gmod-turbo/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 
-Drop-in native C++20 `d3d9.dll` proxy and runtime optimizer for **Garry's Mod (`x86-64` branch)** on Windows, bundled with **DXVK 3.2** (with automatic fallback to native Windows D3D9 when Vulkan 1.3 is unavailable).
+Drop-in native C++20 `d3d9.dll` proxy and runtime optimizer for **Garry's Mod (64-bit `win64` public & `x86-64` beta)** on Windows, bundled with **DXVK 3.2** (with automatic fallback to native Windows D3D9 when Vulkan 1.3 is unavailable).
 
 GModTurbo does not patch any game binaries on disk. It intercepts hot paths inside `client.dll`, `lua_shared.dll`, `vguimatsurface.dll`, `filesystem_stdio.dll`, `tier0.dll`, `vstdlib.dll`, `engine.dll`, and `shaderapidx9.dll` at runtime to reduce single-threaded Source 1 CPU bottlenecks, eliminate disk/GC frametime spikes, and speed up game startup, server joins, and disconnects.
 
@@ -12,7 +12,7 @@ GModTurbo does not patch any game binaries on disk. It intercepts hot paths insi
 
 ## Install
 
-Requires **Windows 10/11 (64-bit)** and Garry's Mod switched to the **`x86-64`** beta branch (`Steam -> Properties -> Betas -> x86-64`).
+Requires **Windows 10/11 (64-bit)** and 64-bit Garry's Mod — works out of the box on both the **public default `win64` build** (`buildid 27128702`+) and the **`x86-64` beta branch**.
 
 ### PowerShell one-liner
 
@@ -20,7 +20,7 @@ Requires **Windows 10/11 (64-bit)** and Garry's Mod switched to the **`x86-64`**
 irm https://raw.githubusercontent.com/slpkbt/gmod-turbo/main/scripts/web_install.ps1 | iex
 ```
 
-The installer pulls the latest GitHub release, verifies `SHA256`, detects your Steam `GarrysMod` library via `libraryfolders.vdf`, checks Vulkan support, backs up any existing `d3d9.dll`, and writes `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, and `gmod_turbo.ini` into `GarrysMod\bin\win64\`.
+The installer pulls the latest GitHub release, verifies `SHA256`, detects your Steam `GarrysMod` library via `libraryfolders.vdf`, checks Vulkan support, backs up any existing `d3d9.dll`, and writes `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, `gmod_turbo.ini`, and `gmodturbo_probe.exe` into `GarrysMod\bin\win64\`.
 
 ### Manual install / uninstall
 
@@ -29,7 +29,7 @@ The installer pulls the latest GitHub release, verifies `SHA256`, detects your S
    powershell -ExecutionPolicy Bypass -File install.ps1
    ```
    Optional flags: `-Preset Quality|Balanced|MaxFPS|Extreme` (default `Quality`), `-AddDefenderExclusion` (run as Admin to exclude `garrysmod\cache\lua` and `cache\workshop` from Windows Defender).
-2. To uninstall, run `uninstall.ps1` or delete `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, and `gmod_turbo.ini` from `GarrysMod\bin\win64\`.
+2. To uninstall, run `uninstall.ps1` or delete `d3d9.dll`, `d3d9_dxvk.dll`, `dxvk.conf`, `gmod_turbo.ini`, and `gmodturbo_probe.exe` from `GarrysMod\bin\win64\`.
 
 ---
 
@@ -97,9 +97,19 @@ Sandbox peak `net_graph` capture:
 
 ---
 
-## Architecture & What Changed in v6.0 – v6.1
+## Architecture & What Changed in v6.0 – v6.3
 
 ![GModTurbo v6.0 Hook Architecture and CPU Scheduler](assets/architecture.png)
+
+### What's New in v6.3 (Public `win64` + `ServerBrowserTurbo v6.3`)
+- **Full Public `win64` (`buildid 27128702`) + `x86-64` Beta Compatibility:** Dynamically adapts hooks and struct offsets at runtime so a single `d3d9.dll` supports both branches seamlessly:
+  - `tier0.dll` (`CommandLine_Tier0` fallback + `ICommandLine` vtable slot detection) & `VEngineCvar004` field/setter support for `FastBoot` and `ConVar` enforcement
+  - `VMaterialSystem080` (`vt[66]/vt[67]` vs `vt[70]/vt[71]`) prologue auto-detection for `UncacheUnusedMaterials` / `CacheUsedMaterials`
+  - `VGUI_Surface030` `-4` vtable shift + dynamic `m_DrawTextColor.a` offset extraction (`0x33` vs `0x2b`)
+  - `VFileSystem022` (`vt0` `-4` shift & `OpenEx` slot `69` detection via `IBaseFileSystem::Open` call displacement)
+  - `shaderapidx9.dll` shader transition dedup signature + `GameUI.dll` `CConsolePanel` `voff=0x210`/`0x280` fallback
+  - `CServerAddons` dynamic workshop mount vtable slot decoding, `GModDataPack::vt[0]` `[rbp-0x21]` LZMA extract call-site, and wildcarded `LuaCacheTurbo` register match
+- **`ServerBrowserTurbo v6.3` & Mega-Search:** Paced UDP A2S query pool (`SIO_UDP_CONNRESET` storm fix), memoized Chromium JS list/gamemode batcher (`StripWeirdSymbols` / `DoWeHaveMap` O(1) updates), optional external `gmodturbo_probe.exe` VPN split-tunnel interface auto-probe (`2W @ <=400 pps`), accurate 8-digit A2S `netVersion` extraction (`versionStr` instead of `ver:` tag, eliminating false "Outdated" badges and `+300` rank penalties), and tuned `CNetChan` Lua file download pacing to eliminate mid-transfer stalls.
 
 ### What's New in v6.1
 - **Auto `fps_max` Uncap (`FpsMax=-1`):** Garry's Mod `x86-64` registers `fps_max` with a hardcoded default of `150` and does not archive it to `config.cfg`, causing every launch to burn ~10% of the main thread inside `CEngine::Frame` `ThreadSleep` / `Plat_FloatTime`. In auto mode (`-1`), GModTurbo lifts the stock `150` cap to `0` (unlimited) while leaving any user-configured cap intact.
@@ -161,7 +171,7 @@ Sandbox peak `net_graph` capture:
 ## Known Limitations
 
 - **Source 1 single-thread ceiling:** `client.dll` and LuaJIT 2.1 execute on a single main thread. Once native engine overhead is removed, heavy server-side Lua addons (`PostDrawTranslucentRenderables`, `HUDPaint`, `Think`) define the remaining FPS cap. On an i5-13600KF + RTX 5060 in DarkRP, the render thread and GPU remain ~75-85% idle even at 200 FPS.
-- **Missing / unsafe Source 1 multicore CVars:** `r_threaded_renderables`, `cl_threaded_client_leaf_system`, and `r_threaded_client_shadow_manager` do not exist in Garry's Mod `x86-64` binaries. `r_queued_decals` exists, but is intentionally forced to `0` (`v6.0.1`) because Source 1's `R_DrawDecalsAllImmediate_Queued` worker races with main-thread decal eviction (`NULL` `decal->material` crash at `engine.dll+0x1361A0`).
+- **Missing / unsafe Source 1 multicore CVars:** `r_threaded_renderables`, `cl_threaded_client_leaf_system`, and `r_threaded_client_shadow_manager` do not exist in Garry's Mod 64-bit binaries (neither public `win64` nor `x86-64` beta). `r_queued_decals` exists, but is intentionally forced to `0` (`v6.0.1`) because Source 1's `R_DrawDecalsAllImmediate_Queued` worker races with main-thread decal eviction (`NULL` `decal->material` crash at `engine.dll+0x1361A0`).
 - **Task Manager CPU %:** A 20-thread CPU running a saturated single-threaded game thread reports ~15-25% total utilization in Task Manager. Use `Alt+F11` to inspect actual Main Thread bottlenecks rather than aggregate CPU percentage.
 - **60 Hz HUD RT (`EnableHudRtCache`):** Off by default because some custom DarkRP HUDs mix 3D `cam.Start3D` calls or non-standard stencil ops inside `HUDPaint`. Toggle it live in `F11` to test on your server.
 

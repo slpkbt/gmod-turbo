@@ -57,6 +57,7 @@ static FnDrawSetTextureRGBAEx g_origDrawSetTextureRGBAEx = nullptr;
 
 static std::mutex        g_surfHookMtx;
 static std::atomic<bool> g_surfHooked{false};
+static uint32_t          g_textAlphaOffset = 0x2b;
 
 // ---------------------------------------------------------------------------
 // 1. Zero-Alloc 4096-Slot Direct-Mapped L1 GetTextSize Cache
@@ -111,9 +112,9 @@ static void Hook_DrawPrintText(void* self, const wchar_t* text, int textLen, int
             g_stats.surface_draw_skipped.fetch_add(1, std::memory_order_relaxed);
             return;
         }
-        // Verified on GMod x64 CMatSystemSurface: [self + 0x2b] is m_DrawTextColor.a
-        // (same byte checked by DrawUnicodeChar vt[27], missing in DrawPrintText vt[26]!)
-        uint8_t textAlpha = *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(self) + 0x2b);
+        // Verified on GMod x64 CMatSystemSurface: m_DrawTextColor.a at +0x2b (x86-64 beta) or +0x33 (public win64),
+        // detected automatically from DrawUnicodeChar at hook time.
+        uint8_t textAlpha = *reinterpret_cast<const uint8_t*>(reinterpret_cast<const uint8_t*>(self) + g_textAlphaOffset);
         if (textAlpha == 0) {
             g_stats.surface_draw_skipped.fetch_add(1, std::memory_order_relaxed);
             return;
@@ -327,7 +328,41 @@ void SurfaceTurbo_TryHook() {
     if (!pSurf) return;
 
     void** vt = *reinterpret_cast<void***>(pSurf);
-    if (!vt || !vt[26] || !vt[34] || !vt[35] || !vt[40] || !vt[71] || !vt[79] || !vt[80] || !vt[124]) return;
+    if (!vt || !vt[22] || !vt[23] || !vt[26] || !vt[120]) return;
+
+    // Auto-detect public win64 (-4 slot shift + m_DrawTextColor.a=+0x33) vs x86-64 beta (0 shift + +0x2b):
+    //   On public win64, vt[26] is a `ret 0` stub (0xC3) and vt[22] is DrawPrintText (`mov [rsp+0x20], r9d`).
+    const auto* vt22 = reinterpret_cast<const uint8_t*>(vt[22]);
+    const auto* vt26 = reinterpret_cast<const uint8_t*>(vt[26]);
+    bool isPublic = (vt26[0] == 0xC3) ||
+                    (vt22[0] == 0x44 && vt22[1] == 0x89 && vt22[2] == 0x4C && vt22[3] == 0x24 && vt22[4] == 0x20);
+    int shift = isPublic ? -4 : 0;
+
+    int sPrint   = 26  + shift;
+    int sTexFile = 34  + shift;
+    int sTexRGBA = 35  + shift;
+    int sDelTex  = 40  + shift;
+    int sFontSet = 71  + shift;
+    int sCharW   = 79  + shift;
+    int sTextSz  = 80  + shift;
+    int sRGBAEx  = 124 + shift;
+
+    if (!vt[sPrint] || !vt[sPrint + 1] || !vt[sTexFile] || !vt[sTexRGBA] || !vt[sDelTex] ||
+        !vt[sFontSet] || !vt[sCharW] || !vt[sTextSz] || !vt[sRGBAEx]) {
+        return;
+    }
+
+    // Extract m_DrawTextColor.a offset from DrawUnicodeChar (`cmp byte ptr [rcx + off], 0` = 80 79 <off> 00)
+    uint32_t detectedAlphaOff = isPublic ? 0x33u : 0x2bu;
+    const auto* ucBytes = reinterpret_cast<const uint8_t*>(vt[sPrint + 1]);
+    for (size_t off = 0; off < 32; ++off) {
+        if (ucBytes[off] == 0x80 && ucBytes[off + 1] == 0x79 && ucBytes[off + 3] == 0x00 &&
+            ucBytes[off + 2] >= 0x20 && ucBytes[off + 2] <= 0x48) {
+            detectedAlphaOff = ucBytes[off + 2];
+            break;
+        }
+    }
+    g_textAlphaOffset = detectedAlphaOff;
 
     auto patchSlot = [&](int slot, void* hookFn, void** origOut) -> bool {
         DWORD oldProt = 0;
@@ -338,18 +373,19 @@ void SurfaceTurbo_TryHook() {
         return true;
     };
 
-    bool ok0 = patchSlot(26,  reinterpret_cast<void*>(Hook_DrawPrintText),        reinterpret_cast<void**>(&g_origDrawPrintText));
-    bool ok1 = patchSlot(34,  reinterpret_cast<void*>(Hook_DrawSetTextureFile),   reinterpret_cast<void**>(&g_origDrawSetTextureFile));
-    bool ok2 = patchSlot(35,  reinterpret_cast<void*>(Hook_DrawSetTextureRGBA),   reinterpret_cast<void**>(&g_origDrawSetTextureRGBA));
-    bool ok3 = patchSlot(40,  reinterpret_cast<void*>(Hook_DeleteTextureByID),    reinterpret_cast<void**>(&g_origDeleteTextureByID));
-    bool ok4 = patchSlot(71,  reinterpret_cast<void*>(Hook_SetFontGlyphSet),      reinterpret_cast<void**>(&g_origSetFontGlyphSet));
-    bool ok7 = patchSlot(79,  reinterpret_cast<void*>(Hook_GetCharacterWidth),    reinterpret_cast<void**>(&g_origGetCharacterWidth));
-    bool ok5 = patchSlot(80,  reinterpret_cast<void*>(Hook_GetTextSize),          reinterpret_cast<void**>(&g_origGetTextSize));
-    bool ok6 = patchSlot(124, reinterpret_cast<void*>(Hook_DrawSetTextureRGBAEx), reinterpret_cast<void**>(&g_origDrawSetTextureRGBAEx));
+    bool ok0 = patchSlot(sPrint,   reinterpret_cast<void*>(Hook_DrawPrintText),        reinterpret_cast<void**>(&g_origDrawPrintText));
+    bool ok1 = patchSlot(sTexFile, reinterpret_cast<void*>(Hook_DrawSetTextureFile),   reinterpret_cast<void**>(&g_origDrawSetTextureFile));
+    bool ok2 = patchSlot(sTexRGBA, reinterpret_cast<void*>(Hook_DrawSetTextureRGBA),   reinterpret_cast<void**>(&g_origDrawSetTextureRGBA));
+    bool ok3 = patchSlot(sDelTex,  reinterpret_cast<void*>(Hook_DeleteTextureByID),    reinterpret_cast<void**>(&g_origDeleteTextureByID));
+    bool ok4 = patchSlot(sFontSet, reinterpret_cast<void*>(Hook_SetFontGlyphSet),      reinterpret_cast<void**>(&g_origSetFontGlyphSet));
+    bool ok7 = patchSlot(sCharW,   reinterpret_cast<void*>(Hook_GetCharacterWidth),    reinterpret_cast<void**>(&g_origGetCharacterWidth));
+    bool ok5 = patchSlot(sTextSz,  reinterpret_cast<void*>(Hook_GetTextSize),          reinterpret_cast<void**>(&g_origGetTextSize));
+    bool ok6 = patchSlot(sRGBAEx,  reinterpret_cast<void*>(Hook_DrawSetTextureRGBAEx), reinterpret_cast<void**>(&g_origDrawSetTextureRGBAEx));
 
     g_surfHooked.store(true, std::memory_order_release);
     if (ok0 && ok1 && ok2 && ok3 && ok4 && ok5 && ok6 && ok7) {
-        TurboLog("SurfaceTurbo v6.0: Hooked VGUI_Surface030 (GetTextSize/CharWidth 16K L1 + Zero-Alpha DrawPrintText vt[26] + SRWLock RGBA skip cache).");
+        TurboLog("SurfaceTurbo v6.0: Hooked VGUI_Surface030 (GetTextSize vt[%d]/CharWidth vt[%d] + Zero-Alpha DrawPrintText vt[%d] +0x%X + RGBA vt[%d]/vt[%d]).",
+                 sTextSz, sCharW, sPrint, detectedAlphaOff, sTexRGBA, sRGBAEx);
     }
 }
 

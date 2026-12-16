@@ -372,8 +372,35 @@ void FileSystemTurbo_TryHook() {
     void** vt0 = *reinterpret_cast<void***>(pFs);
     void*  pBaseFs = reinterpret_cast<uint8_t*>(pFs) + 8;
     void** vt8 = *reinterpret_cast<void***>(pBaseFs);
-    if (!vt0 || !vt8 || !vt0[11] || !vt0[12] || !vt0[13] || !vt0[14] || !vt0[18] || !vt0[19] || !vt0[73] ||
-        !vt8[10] || !vt8[13]) {
+    if (!vt0 || !vt8 || !vt8[2] || !vt8[10] || !vt8[13]) {
+        return;
+    }
+
+    // Auto-detect IFileSystem vt0 layout from IBaseFileSystem::Open (vt8[2]):
+    //   IBaseFileSystem::Open forwards straight to `call qword ptr [rax + disp32]` (OpenEx):
+    //   public win64: disp32 == 0x228 -> OpenEx vt[69], shift = -4
+    //   x86-64 beta:  disp32 == 0x248 -> OpenEx vt[73], shift = 0
+    int slotOpenEx = 73;
+    const auto* openBytes = reinterpret_cast<const uint8_t*>(vt8[2]);
+    for (size_t off = 0; off + 6 <= 64; ++off) {
+        if (openBytes[off] == 0xFF && openBytes[off + 1] == 0x90) {
+            uint32_t disp = *reinterpret_cast<const uint32_t*>(openBytes + off + 2);
+            if ((disp % 8u) == 0 && disp >= 0x200u && disp <= 0x280u) {
+                slotOpenEx = static_cast<int>(disp / 8u);
+                break;
+            }
+        }
+    }
+    int shift = slotOpenEx - 73;
+    int sAddSearch   = 11 + shift;
+    int sRemSearch   = 12 + shift;
+    int sRemAll      = 13 + shift;
+    int sRemPaths    = 14 + shift;
+    int sAddPack     = 18 + shift;
+    int sRemFile     = 19 + shift;
+
+    if (sAddSearch < 5 || !vt0[sAddSearch] || !vt0[sRemSearch] || !vt0[sRemAll] ||
+        !vt0[sRemPaths] || !vt0[sAddPack] || !vt0[sRemFile] || !vt0[slotOpenEx]) {
         return;
     }
 
@@ -386,26 +413,21 @@ void FileSystemTurbo_TryHook() {
         return true;
     };
 
-    // Verified on real GMod x64 filesystem_stdio.dll by full disassembly:
-    //   vt[11]=AddSearchPath(path,pathID,addType), vt[12]=RemoveSearchPath(path,pathID),
-    //   vt[13]=RemoveAllSearchPaths(), vt[14]=RemoveSearchPaths(pathID),
-    //   vt[18]=AddPackFile(fullpath,pathID), vt[19]=RemoveFile(relPath,pathID),
-    //   vt[73]=OpenEx(name,opts,flags,pathID,resolvedOut)
-    //   (vt[16] is 6-arg RelativePathToFullPath — MUST NOT be hooked as 3-arg RemoveFile!)
     bool ok = true;
-    ok &= patchSlot(vt0, 11, reinterpret_cast<void*>(Hook_AddSearchPath),        reinterpret_cast<void**>(&g_origAddSearchPath));
-    ok &= patchSlot(vt0, 12, reinterpret_cast<void*>(Hook_RemoveSearchPath),     reinterpret_cast<void**>(&g_origRemoveSearchPath));
-    ok &= patchSlot(vt0, 13, reinterpret_cast<void*>(Hook_RemoveAllSearchPaths), reinterpret_cast<void**>(&g_origRemoveAllSearchPaths));
-    ok &= patchSlot(vt0, 14, reinterpret_cast<void*>(Hook_RemoveSearchPaths),    reinterpret_cast<void**>(&g_origRemoveSearchPaths));
-    ok &= patchSlot(vt0, 18, reinterpret_cast<void*>(Hook_AddPackFile),          reinterpret_cast<void**>(&g_origAddPackFile));
-    ok &= patchSlot(vt0, 19, reinterpret_cast<void*>(Hook_RemoveFile),           reinterpret_cast<void**>(&g_origRemoveFile));
-    ok &= patchSlot(vt0, 73, reinterpret_cast<void*>(Hook_OpenEx),               reinterpret_cast<void**>(&g_origOpenEx));
-    ok &= patchSlot(vt8, 10, reinterpret_cast<void*>(Hook_FileExists),           reinterpret_cast<void**>(&g_origFileExists));
-    ok &= patchSlot(vt8, 13, reinterpret_cast<void*>(Hook_GetFileTime),          reinterpret_cast<void**>(&g_origGetFileTime));
+    ok &= patchSlot(vt0, sAddSearch, reinterpret_cast<void*>(Hook_AddSearchPath),        reinterpret_cast<void**>(&g_origAddSearchPath));
+    ok &= patchSlot(vt0, sRemSearch, reinterpret_cast<void*>(Hook_RemoveSearchPath),     reinterpret_cast<void**>(&g_origRemoveSearchPath));
+    ok &= patchSlot(vt0, sRemAll,    reinterpret_cast<void*>(Hook_RemoveAllSearchPaths), reinterpret_cast<void**>(&g_origRemoveAllSearchPaths));
+    ok &= patchSlot(vt0, sRemPaths,  reinterpret_cast<void*>(Hook_RemoveSearchPaths),    reinterpret_cast<void**>(&g_origRemoveSearchPaths));
+    ok &= patchSlot(vt0, sAddPack,   reinterpret_cast<void*>(Hook_AddPackFile),          reinterpret_cast<void**>(&g_origAddPackFile));
+    ok &= patchSlot(vt0, sRemFile,   reinterpret_cast<void*>(Hook_RemoveFile),           reinterpret_cast<void**>(&g_origRemoveFile));
+    ok &= patchSlot(vt0, slotOpenEx, reinterpret_cast<void*>(Hook_OpenEx),               reinterpret_cast<void**>(&g_origOpenEx));
+    ok &= patchSlot(vt8, 10,         reinterpret_cast<void*>(Hook_FileExists),           reinterpret_cast<void**>(&g_origFileExists));
+    ok &= patchSlot(vt8, 13,         reinterpret_cast<void*>(Hook_GetFileTime),          reinterpret_cast<void**>(&g_origGetFileTime));
 
     g_fsHooked.store(true, std::memory_order_release);
     if (ok) {
-        TurboLog("FileSystemTurbo v6.0: Hooked VFileSystem022 (OpenEx vt[73] + FileExists/GetFileTime + 6 verified invalidators vt[11..14,18,19]).");
+        TurboLog("FileSystemTurbo v6.0: Hooked VFileSystem022 (OpenEx vt[%d] + FileExists/GetFileTime + invalidators vt[%d..%d,%d,%d]).",
+                 slotOpenEx, sAddSearch, sRemPaths, sAddPack, sRemFile);
     }
 }
 

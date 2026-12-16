@@ -27,16 +27,25 @@ void FastBoot_InjectCommandLine() {
     if (g_cmdLineInjected.exchange(true)) return;
     HMODULE hTier0 = GetModuleHandleA("tier0.dll");
     if (!hTier0) return;
+    bool usedTier0Cmd = false;
     auto fnCmdLine = reinterpret_cast<FnTier0CommandLine>(GetProcAddress(hTier0, "CommandLine"));
+    if (!fnCmdLine) {
+        fnCmdLine = reinterpret_cast<FnTier0CommandLine>(GetProcAddress(hTier0, "CommandLine_Tier0"));
+        usedTier0Cmd = (fnCmdLine != nullptr);
+    }
     if (!fnCmdLine) return;
     void* pCmd = fnCmdLine();
     if (!pCmd) return;
     void** vt = *reinterpret_cast<void***>(pCmd);
-    if (!vt || !vt[6] || !vt[11]) return;
+    if (!vt || !vt[5] || !vt[6] || !vt[10] || !vt[11]) return;
 
-    // Verified on real GMod x64 tier0.dll: vt[6]=AppendParm, vt[11]=FindParm
-    auto fnFind   = reinterpret_cast<FnCmdFindParm>(vt[11]);
-    auto fnAppend = reinterpret_cast<FnCmdAppendParm>(vt[6]);
+    // Public win64 tier0.dll exports CommandLine_Tier0 with CCommandLine vt[5]=AppendParm, vt[10]=FindParm
+    // (where vt[11] is GetParm starting with `85 D2` = `test edx, edx`).
+    // x86-64 beta exports CommandLine with vt[6]=AppendParm, vt[11]=FindParm.
+    const auto* vt11Bytes = reinterpret_cast<const uint8_t*>(vt[11]);
+    bool isShift5 = usedTier0Cmd || (vt11Bytes && vt11Bytes[0] == 0x85 && vt11Bytes[1] == 0xD2);
+    auto fnFind   = reinterpret_cast<FnCmdFindParm>(vt[isShift5 ? 10 : 11]);
+    auto fnAppend = reinterpret_cast<FnCmdAppendParm>(vt[isShift5 ? 5 : 6]);
 
     static const char* kFastFlags[] = {
         "-novid",
@@ -642,15 +651,22 @@ static void PatchGlobalThreadPool() {
     }
 
     // Patch 2: CThreadPool::Start hidden 3-thread clamp ("Defaulting to limit of 3 worker threads"):
-    //   83 C5 FE  add ebp, -2
-    //   83 FD 03  cmp ebp, 3
-    //   7E 12     jle +0x12    --> patch to EB 12 (jmp +0x12) so CGlobalThreadPool's nThreadsMax applies!
+    //   x86-64 beta: 83 C5 FE 83 FD 03 7E 12  (add ebp,-2; cmp ebp,3; jle +0x12)
+    //   public win64: 8D 68 FF 83 FD 03 7E 12  (lea ebp,[rax-1]; cmp ebp,3; jle +0x12)
     static const int16_t kCap3Pattern[] = {
         0x83, 0xC5, 0xFE,
         0x83, 0xFD, 0x03,
         0x7E, 0x12
     };
+    static const int16_t kCap3PatternPub[] = {
+        0x8D, 0x68, 0xFF,
+        0x83, 0xFD, 0x03,
+        0x7E, 0x12
+    };
     uint8_t* hit3 = FindPatternInModule(hVstd, kCap3Pattern, sizeof(kCap3Pattern) / sizeof(kCap3Pattern[0]));
+    if (!hit3) {
+        hit3 = FindPatternInModule(hVstd, kCap3PatternPub, sizeof(kCap3PatternPub) / sizeof(kCap3PatternPub[0]));
+    }
     if (hit3) {
         uint8_t* jlePtr = hit3 + 6;
         DWORD oldProt = 0;
@@ -710,22 +726,29 @@ static bool GetConVarIntValue(void* icvar, FnICvar_FindVar fnFindVar, bool isCva
 }
 
 static void SetConVarFloat(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar007, const char* name, float value, int& appliedCount) {
-    if (!isCvar007) return;
     void* cv = fnFindVar(icvar, name);
     if (!cv) return;
     void* parent = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(cv) + 0x38);
     if (parent) cv = parent;
 
     void** vt = *reinterpret_cast<void***>(cv);
-    float curVal = reinterpret_cast<FnConVar_GetFloat>(vt[12])(cv);
-    if (std::fabs(curVal - value) < 0.0005f) return;
-    reinterpret_cast<FnConVar_SetFloat>(vt[15])(cv, value);
+    float curVal = 0.0f;
+    if (isCvar007) {
+        curVal = reinterpret_cast<FnConVar_GetFloat>(vt[12])(cv);
+        if (std::fabs(curVal - value) < 0.0005f) return;
+        reinterpret_cast<FnConVar_SetFloat>(vt[15])(cv, value);
+    } else {
+        // VEngineCvar004 ConVar: m_fValue at +0x54, SetValue(float) at vt[11]
+        curVal = *reinterpret_cast<const float*>(reinterpret_cast<uintptr_t>(cv) + 0x54);
+        if (std::fabs(curVal - value) < 0.0005f) return;
+        reinterpret_cast<FnConVar_SetFloat>(vt[11])(cv, value);
+    }
     ++appliedCount;
     TurboLog("CVar: %s %.3f -> %.3f", name, curVal, value);
 }
 
 static void SetConVarString(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar007, const char* name, const char* value, int& appliedCount) {
-    if (!isCvar007 || !value) return;
+    if (!value) return;
     void* cv = fnFindVar(icvar, name);
     if (!cv) return;
     void* parent = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(cv) + 0x38);
@@ -741,7 +764,8 @@ static void SetConVarString(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar0
     }
 
     void** vt = *reinterpret_cast<void***>(cv);
-    reinterpret_cast<FnConVar_SetStr>(vt[14])(cv, value);
+    // VEngineCvar007 SetValue(const char*) at vt[14], VEngineCvar004 at vt[10]
+    reinterpret_cast<FnConVar_SetStr>(vt[isCvar007 ? 14 : 10])(cv, value);
     ++appliedCount;
     TurboLog("CVar: %s '%s' -> '%s'", name, oldCopy, value);
 }
@@ -1531,26 +1555,34 @@ static void TryPatchShaderApiTransitionDedup() {
     HMODULE hSh = GetModuleHandleA("shaderapidx9.dll");
     if (!hSh) return;
 
-    // Verified unique 25-byte signature in shaderapidx9.dll CTransitionTable::CreateTransitionOps:
-    //   48 63 8E A0 02 00 00   movsxd rcx, dword ptr [rsi + 0x2a0]
-    //   85 C9                  test   ecx, ecx
-    //   0F 8E B5 00 00 00      jle    +0xB5 (skip O(N^2) substring search -> append directly)
-    //   48 8B AE C0 02 00 00   mov    rbp, qword ptr [rsi + 0x2c0]
-    //   4C 8B E1               mov    r12, rcx
-    static const int16_t kDedupPat[] = {
+    // Verified unique signatures in shaderapidx9.dll CTransitionTable::CreateTransitionOps:
+    //   x86-64 beta:  48 63 8E A0 02 00 00  85 C9  0F 8E ?? ?? 00 00  48 8B AE C0 02 00 00  4C 8B E1
+    //   public win64: 8B AE A0 02 00 00     85 ED  0F 8E ?? ?? 00 00  4C 8B BE C0 02 00 00
+    static const int16_t kDedupPatBeta[] = {
         0x48, 0x63, 0x8E, 0xA0, 0x02, 0x00, 0x00,
         0x85, 0xC9,
         0x0F, 0x8E, -1, -1, 0x00, 0x00,
         0x48, 0x8B, 0xAE, 0xC0, 0x02, 0x00, 0x00,
         0x4C, 0x8B, 0xE1
     };
-    uint8_t* hit = FindPatternInModule(hSh, kDedupPat, sizeof(kDedupPat) / sizeof(kDedupPat[0]));
+    static const int16_t kDedupPatPub[] = {
+        0x8B, 0xAE, 0xA0, 0x02, 0x00, 0x00,
+        0x85, 0xED,
+        0x0F, 0x8E, -1, -1, 0x00, 0x00,
+        0x4C, 0x8B, 0xBE, 0xC0, 0x02, 0x00, 0x00
+    };
+    size_t jleOffset = 9;
+    uint8_t* hit = FindPatternInModule(hSh, kDedupPatBeta, sizeof(kDedupPatBeta) / sizeof(kDedupPatBeta[0]));
+    if (!hit) {
+        hit = FindPatternInModule(hSh, kDedupPatPub, sizeof(kDedupPatPub) / sizeof(kDedupPatPub[0]));
+        jleOffset = 8;
+    }
     if (!hit) {
         g_shaderApiPatched.store(true, std::memory_order_release);
         return;
     }
 
-    uint8_t* jleInstr = hit + 9;
+    uint8_t* jleInstr = hit + jleOffset;
     int32_t origRel = *reinterpret_cast<int32_t*>(jleInstr + 2);
     // Replace 6-byte `0F 8E rel32` (jle target) with 5-byte `E9 (rel32+1)` + `90` (jmp target; nop)
     int32_t jmpRel = origRel + 1;
@@ -1581,17 +1613,36 @@ static void TryHookMaterialSystem() {
     if (!pMat) return;
 
     void** vt = *reinterpret_cast<void***>(pMat);
-    if (!vt || !vt[70] || !vt[71]) return;
+    if (!vt || !vt[66] || !vt[67] || !vt[70] || !vt[71]) return;
+
+    // Auto-detect VMaterialSystem080 vtable layout:
+    //   public win64: UncacheUnusedMaterials(bool) = vt[66] (has `movzx ebp, dl` = 0F B6 EA), CacheUsedMaterials() = vt[67]
+    //                 (vt[70] is CreateMaterial taking char* in rdx: `mov rax, rdx` = 48 8B C2 -> hooking vt[70] crashes!)
+    //   x86-64 beta:  UncacheUnusedMaterials(bool) = vt[70], CacheUsedMaterials() = vt[71]
+    auto hasSeq = [](void* fn, const uint8_t* seq, size_t len, size_t maxBytes) -> bool {
+        const auto* p = reinterpret_cast<const uint8_t*>(fn);
+        for (size_t i = 0; i + len <= maxBytes; ++i) {
+            if (std::memcmp(p + i, seq, len) == 0) return true;
+        }
+        return false;
+    };
+    static const uint8_t kMovzxEbpDl[] = { 0x0F, 0xB6, 0xEA };
+    static const uint8_t kMovRaxRdx[]  = { 0x48, 0x8B, 0xC2 };
+    bool isPublicLayout = hasSeq(vt[66], kMovzxEbpDl, sizeof(kMovzxEbpDl), 48) ||
+                          hasSeq(vt[70], kMovRaxRdx, sizeof(kMovRaxRdx), 24);
+    int slotUncache = isPublicLayout ? 66 : 70;
+    int slotCache   = isPublicLayout ? 67 : 71;
 
     DWORD oldProt = 0;
-    if (VirtualProtect(&vt[70], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
-        g_origUncacheUnusedMaterials = reinterpret_cast<FnUncacheUnusedMaterials>(vt[70]);
-        g_origCacheUsedMaterials     = reinterpret_cast<FnCacheUsedMaterials>(vt[71]);
-        vt[70] = reinterpret_cast<void*>(Hook_UncacheUnusedMaterials);
-        vt[71] = reinterpret_cast<void*>(Hook_CacheUsedMaterials);
-        VirtualProtect(&vt[70], sizeof(void*) * 2, oldProt, &oldProt);
+    if (VirtualProtect(&vt[slotUncache], sizeof(void*) * 2, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        g_origUncacheUnusedMaterials = reinterpret_cast<FnUncacheUnusedMaterials>(vt[slotUncache]);
+        g_origCacheUsedMaterials     = reinterpret_cast<FnCacheUsedMaterials>(vt[slotCache]);
+        vt[slotUncache] = reinterpret_cast<void*>(Hook_UncacheUnusedMaterials);
+        vt[slotCache]   = reinterpret_cast<void*>(Hook_CacheUsedMaterials);
+        VirtualProtect(&vt[slotUncache], sizeof(void*) * 2, oldProt, &oldProt);
         g_matSysHooked.store(true, std::memory_order_release);
-        TurboLog("FastJoin + FastDisconnect: Hooked VMaterialSystem080::UncacheUnusedMaterials (vt[70]) & CacheUsedMaterials (vt[71]).");
+        TurboLog("FastJoin + FastDisconnect: Hooked VMaterialSystem080::UncacheUnusedMaterials (vt[%d]) & CacheUsedMaterials (vt[%d]).",
+                 slotUncache, slotCache);
     }
 }
 
@@ -3444,8 +3495,13 @@ static void TryHookConsoleSpamDedup() {
     std::lock_guard<std::mutex> lk(g_consoleDedupMtx);
     if (g_consoleDedupHooked.load(std::memory_order_relaxed)) return;
 
-    // Verified on real GMod x64 GameUI.dll: .?AVCConsolePanel@vgui@@ IConsoleDisplayFunc sub-vtable at offset +0x280
-    void** vt = FindRttiVTableWithOffset(hGui, ".?AVCConsolePanel@vgui@@", 0x280);
+    // x86-64 beta: IConsoleDisplayFunc sub-vtable at +0x280; public win64: +0x210 (528)
+    uint32_t voff = 0x280;
+    void** vt = FindRttiVTableWithOffset(hGui, ".?AVCConsolePanel@vgui@@", voff);
+    if (!vt || !vt[0]) {
+        voff = 0x210;
+        vt = FindRttiVTableWithOffset(hGui, ".?AVCConsolePanel@vgui@@", voff);
+    }
     if (!vt || !vt[0]) {
         g_consoleDedupHooked.store(true, std::memory_order_release);
         return;
@@ -3457,8 +3513,8 @@ static void TryHookConsoleSpamDedup() {
         vt[0] = reinterpret_cast<void*>(&Hook_ConsoleColorPrint);
         VirtualProtect(&vt[0], sizeof(void*), oldProt, &oldProt);
         g_consoleDedupHooked.store(true, std::memory_order_release);
-        TurboLog("ConsoleTurbo v6.0: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x280, vt[0]=%p -> spam dedup active!).",
-                 reinterpret_cast<void*>(g_origConsoleColorPrint));
+        TurboLog("ConsoleTurbo v6.0: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x%X, vt[0]=%p -> spam dedup active!).",
+                 voff, reinterpret_cast<void*>(g_origConsoleColorPrint));
     }
 }
 

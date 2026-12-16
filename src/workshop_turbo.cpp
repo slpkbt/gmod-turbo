@@ -590,6 +590,7 @@ using FnWorkshop_MountGma     = bool (*)(void* pWorkshop, const MsvcStringView* 
 static FnServerAddons_Think    g_origServerAddonsThink    = nullptr;
 static FnServerAddons_MountAll g_origServerAddonsMountAll = nullptr;
 static void**                  g_ppGarrysMod              = nullptr;
+static int                     g_workshopSubSlot          = 0x3b0 / 8;
 static std::atomic<bool>       g_workshopHooked{false};
 static std::mutex              g_workshopHookMtx;
 static uint64_t                g_lastSweepTick = 0;
@@ -727,15 +728,16 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
 
     if (toMount.empty()) return false;
 
-    // Resolve IGModWorkshop* via verified vt[5] chain: (*g_ppGarrysMod)->vt[+0x20]()->vt[+0x3b0]()
+    // Resolve IGModWorkshop* via CServerAddons::vt[5] chain: (*g_ppGarrysMod)->vt[+0x20]()->vt[g_workshopSubSlot]()
+    // (+0x3b0 on x86-64 beta, +0x390 on public win64; extracted dynamically in TryHookWorkshopMount!)
     void* pGmod = *g_ppGarrysMod;
     void** vtGmod = *reinterpret_cast<void***>(pGmod);
     if (!vtGmod || !vtGmod[4]) return false;
     void* pSub = reinterpret_cast<FnGetSubObj>(vtGmod[4])(pGmod);
     if (!pSub) return false;
     void** vtSub = *reinterpret_cast<void***>(pSub);
-    if (!vtSub || !vtSub[0x3b0 / 8]) return false;
-    void* pWorkshop = reinterpret_cast<FnGetSubObj>(vtSub[0x3b0 / 8])(pSub);
+    if (!vtSub || g_workshopSubSlot <= 0 || !vtSub[g_workshopSubSlot]) return false;
+    void* pWorkshop = reinterpret_cast<FnGetSubObj>(vtSub[g_workshopSubSlot])(pSub);
     if (!pWorkshop) return false;
     void** vtWs = *reinterpret_cast<void***>(pWorkshop);
     if (!vtWs || !vtWs[2]) return false;
@@ -1383,17 +1385,18 @@ static void TryHookLuaCacheTurbo(HMODULE hClient) {
     }
 
     // 2. Locate exact network call site to CLuaDatapack::SetFileContents(..., bWriteToCache=1)
+    //    (fileId move is `8B D7` [edi] on x86-64 beta or `8B D3` [ebx] on public win64)
     static const int16_t kCallSitePat[] = {
         0xE8, -1, -1, -1, -1,              // call GetLuaDatapack()
         0x48, 0x8B, 0xC8,                  // mov rcx, rax
         0xC6, 0x44, 0x24, 0x20, 0x01,      // mov byte ptr [rsp+0x20], 1
         0x44, 0x8B, 0xCE,                  // mov r9d, esi
         0x4C, 0x8D, 0x05, -1, -1, -1, -1,  // lea r8, [rip + g_luaRecvBuf]
-        0x8B, 0xD7,                        // mov edx, edi
+        0x8B, -1,                          // mov edx, edi (D7) or ebx (D3)
         0xE8, -1, -1, -1, -1               // call CLuaDatapack::SetFileContents
     };
     uint8_t* hit = FindCodePatternInModule(hClient, kCallSitePat, sizeof(kCallSitePat) / sizeof(kCallSitePat[0]));
-    if (!hit) {
+    if (!hit || (hit[24] != 0xD7 && hit[24] != 0xD3)) {
         TurboLog("LuaCacheTurbo: SetFileContents network call-site signature not found in client.dll (skipped).");
         g_luaCacheHooked.store(true, std::memory_order_release);
         return;
@@ -1525,6 +1528,7 @@ static void TryPatchGModDataPackO1(HMODULE hClient) {
     };
     uint8_t* hit = FindCodePatternInModule(hClient, kDpLoopPat, sizeof(kDpLoopPat) / sizeof(kDpLoopPat[0]));
     if (!hit) {
+        // On public win64, GModDataPack::FindFile already queries INetworkStringTable::FindStringIndex directly (O(1)).
         g_dpPatched.store(true, std::memory_order_release);
         return;
     }
@@ -1940,18 +1944,22 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
     }
 
     auto* fnBytes = reinterpret_cast<uint8_t*>(vt[0]);
-    // Verified inside GModDataPack::vt[0] (client.dll):
-    //   4C 8D 44 24 50   lea r8, [rsp+0x50]
-    //   8B D3            mov edx, ebx
-    //   E8 xx xx xx xx   call Bootil::Compression::LZMA::Extract
-    //   84 C0            test al, al
+    // Inside GModDataPack::vt[0] (client.dll):
+    //   x86-64 beta:  4C 8D 44 24 50  8B D3  E8 xx xx xx xx  84 C0  (lea r8, [rsp+0x50]; mov edx, ebx; call; test al, al)
+    //   public win64: 4C 8D 45 DF     8B D3  E8 xx xx xx xx  84 C0  (lea r8, [rbp-0x21]; mov edx, ebx; call; test al, al)
     uint8_t* callInstr = nullptr;
-    for (size_t off = 0; off < 640; ++off) {
+    for (size_t off = 0; off < 768; ++off) {
         if (fnBytes[off] == 0x4C && fnBytes[off + 1] == 0x8D && fnBytes[off + 2] == 0x44 &&
             fnBytes[off + 3] == 0x24 && fnBytes[off + 4] == 0x50 &&
             fnBytes[off + 5] == 0x8B && fnBytes[off + 6] == 0xD3 &&
             fnBytes[off + 7] == 0xE8 && fnBytes[off + 12] == 0x84 && fnBytes[off + 13] == 0xC0) {
             callInstr = fnBytes + off + 7;
+            break;
+        }
+        if (fnBytes[off] == 0x4C && fnBytes[off + 1] == 0x8D && fnBytes[off + 2] == 0x45 &&
+            fnBytes[off + 3] == 0xDF && fnBytes[off + 4] == 0x8B && fnBytes[off + 5] == 0xD3 &&
+            fnBytes[off + 6] == 0xE8 && fnBytes[off + 11] == 0x84 && fnBytes[off + 12] == 0xC0) {
+            callInstr = fnBytes + off + 6;
             break;
         }
     }
@@ -2287,15 +2295,24 @@ void WorkshopTurbo_TryHook() {
         return;
     }
 
-    // Extract g_ppGarrysMod directly from CServerAddons::vt[5] (MountAll) instruction `48 8B 0D [disp32]` (zero hardcoded RVAs!)
+    // Extract g_ppGarrysMod AND IGModWorkshop vtable slot directly from CServerAddons::vt[5] (MountAll)
     if (vt[5]) {
         auto* fnMount = reinterpret_cast<const uint8_t*>(vt[5]);
-        for (int off = 0; off < 64; ++off) {
+        for (int off = 0; off < 96; ++off) {
             if (fnMount[off] == 0x48 && fnMount[off + 1] == 0x8B && fnMount[off + 2] == 0x0D &&
                 fnMount[off + 7] == 0x48 && fnMount[off + 8] == 0x8B && fnMount[off + 9] == 0x01 &&
                 fnMount[off + 10] == 0xFF && fnMount[off + 11] == 0x50 && fnMount[off + 12] == 0x20) {
                 int32_t disp = *reinterpret_cast<const int32_t*>(fnMount + off + 3);
                 g_ppGarrysMod = reinterpret_cast<void**>(const_cast<uint8_t*>(fnMount + off + 7 + disp));
+                for (int subOff = off + 13; subOff <= off + 36; ++subOff) {
+                    if (fnMount[subOff] == 0xFF && (fnMount[subOff + 1] == 0x92 || fnMount[subOff + 1] == 0x90)) {
+                        uint32_t wsDisp = *reinterpret_cast<const uint32_t*>(fnMount + subOff + 2);
+                        if ((wsDisp % 8u) == 0 && wsDisp >= 0x300u && wsDisp <= 0x450u) {
+                            g_workshopSubSlot = static_cast<int>(wsDisp / 8u);
+                        }
+                        break;
+                    }
+                }
                 break;
             }
         }
@@ -2310,8 +2327,8 @@ void WorkshopTurbo_TryHook() {
         vt[5] = reinterpret_cast<void*>(Hook_ServerAddons_MountAll);
         VirtualProtect(&vt[1], sizeof(void*) * 5, oldProt, &oldProt);
         g_workshopHooked.store(true, std::memory_order_release);
-        TurboLog("WorkshopTurbo: Hooked CServerAddons::Think (vt[1]=%p) & MountAll (vt[5]=%p, g_pGarrysMod=%p)",
-                 g_origServerAddonsThink, g_origServerAddonsMountAll, g_ppGarrysMod);
+        TurboLog("WorkshopTurbo: Hooked CServerAddons::Think (vt[1]=%p) & MountAll (vt[5]=%p, g_pGarrysMod=%p, wsSlot=%d)",
+                 g_origServerAddonsThink, g_origServerAddonsMountAll, g_ppGarrysMod, g_workshopSubSlot);
     }
 }
 

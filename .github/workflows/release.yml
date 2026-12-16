@@ -63,31 +63,28 @@ jobs:
           body: |
             ## GModTurbo x64 ${{ github.ref_name }}
 
-            Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for Garry's Mod (`x86-64`).
+            Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for **Garry's Mod (public `win64` & `x86-64` beta)**.
 
-            ### What's New in v6.1.0
-            - **Auto `fps_max` Uncap (`FpsMax=-1`):** Lifts GMod `x86-64`'s unarchived stock `fps_max 150` cap to unlimited (`0`) automatically while preserving any custom user cap (`0` = unlimited, `N` = custom cap, `-2` = untouched). Eliminates the ~10% main-thread `CEngine::Frame` `ThreadSleep`/`Plat_FloatTime` overhead on 165–240 Hz monitors.
-            - **Anti-Atomic LuaJIT GC Drain (`GCPause=165`, `GCBudgetUs=450`):** Targets the #1 source of 25–180 ms DarkRP hitches identified by Spike Catcher (`lua_shared.dll+0x1F2D0`/`0x20D60`, 68% of spikes). Drains up to `16x16 KB` within a strict `0.45 ms` QPC budget on normal frames plus `2x8 KB` (`0.15 ms`) on heavy combat frames.
-            - **Spike Catcher (`EnableSpikeCatcher=1`, `SpikeThresholdMs=25`):** Hitch-triggered ~1 kHz main-thread stack sampler on background cores (zero suspends during normal frames; cached `.pdata` + `RtlVirtualUnwind`) with a Lua slow-hook ring buffer that logs the exact native + Lua cause of every frame `>= 25 ms` to `gmod_turbo.log`.
-            - **3D Skybox Lua Render-Pass Skip (`SkipSkyboxLuaPass=1`):** Skips `Pre/PostDraw{Opaque,Translucent}Renderables` Lua hooks during the `bDrawingSkybox == true` pass so DarkRP 3D2D addons stop rendering twice per frame.
-            - **Pre-Load Parallel GMA Prewarm + Expanded `FastBoot v3.1` + F4 Model Prewarm:** Warms mounted server GMAs across 4 background threads immediately during connect (overlapping disk reads with network/map loading), expands boot Wave-1 prewarm to 6 threads (adding core engine/shader DLLs and HL2 VPK directories), and precaches DarkRP job/F4/shipment models in idle frames (`<= 2 ms`/frame) plus `settings/spawnlist`.
-            - **Includes v6.0.1 Crash Fix:** Explicitly forces `r_queued_decals 0` to prevent the upstream Source 1 `R_DrawDecalsAllImmediate_Queued` `NULL` `decal->material` crash at `engine.dll+0x1361A0`.
+            ### What's New in v6.3.0
+            - **Full Public Garry's Mod `win64` (`buildid 27128702`) Compatibility:** Single `d3d9.dll` now auto-detects and adapts at runtime to both the default public `win64` release and `x86-64` beta:
+              - `tier0.dll` `CommandLine_Tier0` fallback & `VEngineCvar004` direct field/setter support
+              - `VMaterialSystem080` prologue auto-detection (`vt[66]/vt[67]` public vs `vt[70]/vt[71]` beta)
+              - `VGUI_Surface030` `-4` vtable shift + dynamic `m_DrawTextColor.a` offset extraction
+              - `VFileSystem022` `vt0` shift + `OpenEx` slot detection via `IBaseFileSystem::Open`
+              - `shaderapidx9.dll` transition dedup signature + `GameUI.dll` `CConsolePanel` `voff=0x210` fallback
+              - `CServerAddons` dynamic workshop slot decode, `GModDataPack::vt[0]` `[rbp-0x21]` LZMA extract hook, and `LuaCacheTurbo` signature adaptation
+            - **`ServerBrowserTurbo v6.3` & Stall-Free Join:** Paced UDP A2S pool (`SIO_UDP_CONNRESET` storm fix), memoized Chromium JS server-list batcher, optional `gmodturbo_probe.exe` VPN split-tunnel route probe, accurate A2S `netVersion` extraction (`versionStr` instead of `ver:` keyword, eliminating false "Outdated" badges and `+300` rank penalties), and `CNetChan` Lua download stall fixes.
 
-            ### Highlights from v6.0
-            - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** Upgraded BSP Hi-Z to `256x144` + `64x36` 4x4 Min-Z mip pyramid (`4,096` triangles on 4+ cores, `160x92` / `1,536` on `<=3` cores) with runtime CPUID+XGETBV AVX2 dispatch (portable SSE2 fallback, zero global `-mavx2`), Dekker `seq_cst` worker wakeup guard, and RTTI coverage for `C_SENT_anim`, `C_SENT_AI`, `C_LuaNextBot`, and `C_GMOD_Player`
-            - **Offscreen & Behind-Wall Entity Throttling:** Hooked `UpdateClientSideAnimation` (`vt[236]`, 108+ vtables) and `ClientThink` (`voff=24, vt[1]` with `CLIENT_THINK_ALWAYS` pass detector), plus `2048`-slot `SetupBones` cache with SSE2 `CopyAndTranslateBones()` translation up to `64u`
-            - **Pre-Addon Lua & VGUI Accelerators:** Hooked `CLuaInterface::FindAndRunScript` (`vt[97]`) to install event-driven `ents.GetAll`/`player.GetAll`/`ents.FindByClass`/`FindByModel`/`FindByName` caches, `LocalPlayer()` cache, LuaJIT L1 `surface.GetTextSize` + `16384x128` C++ `SurfaceTurbo` cache, and static `Material()` cache before gamemode addons load
-            - **Optional 60 Hz 2D HUD RT Compositor (`EnableHudRtCache`):** Opt-in `F11` live toggle that caches heavy `HUDPaint` hooks into an offscreen RT at 60 Hz (full rate while cursor is visible, `pcall`-safe RT pop)
-            - **Universal 3-Tier CPU Scheduler + MMCSS + Anti-EcoQoS:** Adapts automatically to Hybrid Intel P+E, homogeneous AMD Ryzen / Intel, and `<=3`-core CPUs; registers Main/Render under Windows MMCSS `"Games"` (`avrt.dll`), disables Win11 EcoQoS throttling, and restores `vstdlib` `Pool=8` at `ABOVE_NORMAL` off Core 0/1
-            - **`MemTurbo v2` Slab Allocator:** Expanded to `512 MB` lazy virtual reserve with 10 branchless classes (`16B` to `8192B`), covering `6,144B` `Matrix3x4[128]` bone arrays
-            - **Adaptive `bgIO=1` Post-Spawn GMA Prewarm:** Uses `THREAD_MODE_BACKGROUND_BEGIN` (`IoPriorityVeryLow`) up to `2,048 MB` (max 25% free RAM) to eliminate 170-750 ms district-streaming disk hitches
-            - **Fixed `r_3dsky` Preset Override on Join:** Automatically re-applies the active visual preset at `PostBoot`, `OnFirstWorldFrame`, and `+2.5s` post-spawn so server `InitPostEntity` scripts cannot turn off `r_3dsky` or reflections in `Quality` mode; restored `r_3dsky 1` in `Balanced`
+            ### Highlights from v6.0 – v6.1
+            - **Auto `fps_max` Uncap (`FpsMax=-1`):** Automatically lifts stock `fps_max` caps while preserving custom caps.
+            - **Anti-Atomic LuaJIT GC Drain (`GCPause=165`, `GCBudgetUs=450`) + Spike Catcher (`Alt+F11` / `>=25 ms`):** Drains GC within strict QPC budgets (`0.45 ms` / `0.15 ms` combat) and logs native + Lua call stacks of hitches.
+            - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** `256x144` + `64x36` Min-Z pyramid with runtime CPUID+XGETBV AVX2/SSE2 dispatch and `g_visTrack` entity throttling.
+            - **Pre-Addon Lua, `MemTurbo v2` (512 MB slab), Universal 3-Tier CPU Scheduler + MMCSS, `bgIO=1` GMA Prewarm, and `r_queued_decals 0` crash fix.**
 
-            ### Measured Live DarkRP Results (`rp_bangclaw_umb_v1a`, `i5-13600KF + RTX 5060 @ 1440p`, `Preset=Quality`)
+            ### Measured Live DarkRP Reference (`x86-64` beta, `rp_bangclaw_umb_v1a`, `i5-13600KF + RTX 5060 @ 1440p`, `Preset=Quality`)
             - City (`610-770` draw calls/f): `105-140 FPS` -> **`198-221 FPS`** (`1% Low 25-45` -> **`60-74 FPS`**)
             - Dense Hub (`~1,400` draw calls/f): `92.2 FPS` (`1% Low 26.3`, `81.3 ms` peak) -> **`122.5 FPS`** (`1% Low 47.1`, `31.5 ms` peak)
-            - `client.dll` Main Thread share: `42.7%` -> **`27.1%`**; `ents.FindByClass`: `11.0%` -> **`0.0%`**; `GetTextSize` C++ calls reduced **`1,769x`**
-            - Mid-game streaming spikes: `173-754 ms` -> **`16-38 ms`** (`1,593 MB` across 17 GMAs prewarmed in `4.3s`)
+            - Mid-game streaming spikes: `173-754 ms` -> **`16-38 ms`**
 
             ### Install (Windows PowerShell)
             ```powershell

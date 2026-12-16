@@ -40,7 +40,7 @@ if (-not $GModPath) {
     $GModPath = Find-GModPath
 }
 if (-not $GModPath -or -not (Test-Path (Join-Path $GModPath "bin\win64\launcher.dll"))) {
-    throw "Garry's Mod x86-64 installation not found! Switch to the 'x86-64' beta branch in Steam (Properties -> Betas -> x86-64) or pass -GModPath '<path>'."
+    throw "Garry's Mod x86-64 installation not found! Ensure Garry's Mod is updated (public x64 or x86-64 beta) or pass -GModPath '<path>'."
 }
 
 $TargetWin64 = Join-Path $GModPath "bin\win64"
@@ -56,7 +56,7 @@ if (-not $hasVulkan) {
     Write-Warning "vulkan-1.dll not found in System32. GModTurbo will automatically disable DXVK and use native D3D9 + CPU/LuaJIT/Workshop patches."
 }
 
-$files = @("d3d9.dll", "d3d9_dxvk.dll", "dxvk.conf", "gmod_turbo.ini")
+$files = @("d3d9.dll", "d3d9_dxvk.dll", "dxvk.conf", "gmod_turbo.ini", "gmodturbo_probe.exe")
 $backupDir = Join-Path $TargetWin64 "_gmod_turbo_backup"
 $needsRestart = $false
 
@@ -109,9 +109,9 @@ if ($AddDefenderExclusion) {
 
 Write-Host ""
 if ($needsRestart) {
-    Write-Host "GModTurbo v6.1 installed (hot-replaced) — RESTART Garry's Mod to activate."
+    Write-Host "GModTurbo v6.3 installed (hot-replaced) — RESTART Garry's Mod to activate."
 } else {
-    Write-Host "GModTurbo v6.1 installed successfully to: $TargetWin64"
+    Write-Host "GModTurbo v6.3 installed successfully to: $TargetWin64"
 }
 Write-Host "In-game hotkeys: F11 = Control Menu | Alt+F11 = 10s Dual Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin Loading HUD"
 Write-Host "FastBoot v3 auto-injects launch flags & Borderless Fullscreen at runtime (zero Steam launch options needed!)"
