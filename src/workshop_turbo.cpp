@@ -2020,6 +2020,9 @@ void WorkshopTurbo_StartLocalPrewarm() {
                     GetTickCount64()-started<4500 && FastJoin_IsInProgress();
             };
             std::atomic<unsigned> next{0};
+            MEMORYSTATUSEX mem{};
+            mem.dwLength=sizeof(mem);
+            const auto budget=GlobalMemoryStatusEx(&mem) ? ahead::wardrobeBudget(mem.ullAvailPhys) : 0;
             std::atomic<uint64_t> bytes{0},wardrobe{0};
             auto actual=ahead::workers(3,[&] {
                 if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
@@ -2028,26 +2031,19 @@ void WorkshopTurbo_StartLocalPrewarm() {
                     std::wstring root(g_moduleDir);
                     for (int i=0;i<2;++i) root.erase(root.find_last_of(L"\\/"));
                     ahead::Reader reader;
-                    while (active()) {
-                        auto i=next.fetch_add(1);
-                        if (i==std::size(ahead::localAssets)) {
-                            MEMORYSTATUSEX mem{};
-                            mem.dwLength=sizeof(mem);
-                            if (GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys>=4096*ahead::MiB)
-                                wardrobe.store(ahead::warmWardrobe(reader,root,active));
-                            break;
-                        }
-                        if (i>std::size(ahead::localAssets)) break;
+                    ahead::localQueue(next,active,[&] {
+                        wardrobe.store(ahead::warmWardrobe(reader,root,active,budget));
+                    },[&](unsigned i) {
                         auto dir=ahead::localAssets[i];
                         ahead::warmDirectory(reader,root+dir.path,dir,active);
                         bytes.fetch_add(ahead::localAssets[i].bytes-dir.bytes);
-                    }
+                    });
                 } catch (...) {} // speculative reads are optional
                 SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
             });
             if (g_localReadGen.load()==gen)
-                TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu",
-                    bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB);
+                TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu budgetMiB=%llu",
+                    bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB,budget/ahead::MiB);
         }).detach();
     } catch (...) {}
 }

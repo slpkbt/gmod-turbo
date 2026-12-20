@@ -17,11 +17,31 @@ int main(int argc,char** argv) {
     warmDirectory(reader,L"tests",stopped,[]{return false;});
     assert(stopped.bytes==MiB && stopped.files==5);
     assert(bootPlan(L"no_game_here").empty());
+    assert(wardrobeBudget(2048*MiB-1)==0);
+    assert(wardrobeBudget(3500*MiB)==32*MiB);
+    assert(wardrobeBudget(4096*MiB)==192*MiB);
+    std::atomic<unsigned> ticket{0};
+    bool open=true;
+    localQueue(ticket,[&]{return open;},[&]{open=false;},[](unsigned){assert(false);});
+    assert(!open && ticket==1);
+    ticket=0;
+    std::atomic<unsigned> mask{0};
+    workers(3,[&]{
+        localQueue(ticket,yes,[&]{assert(!(mask.fetch_or(1)&1));},[&](unsigned i){
+            const auto bit=2u<<i;
+            assert(!(mask.fetch_or(bit)&bit));
+        });
+    });
+    assert(mask==((2u<<std::size(localAssets))-1));
     if (argc!=2) return 0;
     std::wstring root;
     for (const char* p=argv[1];*p;++p) root+=wchar_t(*p);
     assert(wardrobeName(L"12345.dat") && !wardrobeName(L"../12.dat") && !wardrobeName(L"12345.txt"));
     assert(!warmWardrobe(reader,root,[]{return false;}));
+    assert(!warmWardrobe(reader,root,yes,0));
+    auto small=warmWardrobe(reader,root,yes,32*MiB);
+    assert(small<=32*MiB);
+    printf("limited wardrobe %llu bytes\n",small);
     auto total=warmWardrobe(reader,root,yes);
     assert(total<=192*MiB);
     printf("wardrobe %llu bytes\n",total);

@@ -87,8 +87,15 @@ inline bool wardrobeName(std::wstring_view name) {
     auto id=name.substr(0,name.size()-4);
     return id.front()!=L'0' && id.find_first_not_of(L"0123456789")==id.npos;
 }
+// Retain headroom for map creation. Under memory pressure, only read
+// recent rebuilt data files, never the second copy from Workshop.
+inline uint64_t wardrobeBudget(uint64_t available) {
+    if (available<2048*MiB) return 0;
+    return available<4096*MiB ? 32*MiB : 192*MiB;
+}
 template<class Active>
-uint64_t warmWardrobe(Reader& reader,const std::wstring& root,Active active) {
+uint64_t warmWardrobe(Reader& reader,const std::wstring& root,Active active,uint64_t cap=192*MiB) {
+    if (!cap) return 0;
     const auto dir=root+L"\\garrysmod\\data\\shkola\\wardrobe";
     auto plain=[](const std::wstring& p){
         auto a=GetFileAttributesW(p.c_str());
@@ -116,9 +123,11 @@ uint64_t warmWardrobe(Reader& reader,const std::wstring& root,Active active) {
         steam.resize(j);
     }
     uint64_t bytes=0;
-    constexpr uint64_t cap=192*MiB;
     for(size_t i=0;i<files.size() && i<16 && bytes<cap && active();i++) {
         auto& name=files[i].name;
+        bytes+=reader.read(dir+L"\\"+name,0,std::min<uint64_t>(cap-bytes,30*MiB),active);
+        if (bytes>=cap || !active()) break;
+        if (cap<=32*MiB) continue;
         auto folder=steam+L"\\workshop\\content\\4000\\"+name.substr(0,name.size()-4);
         if (plain(folder)) {
             HANDLE src=FindFirstFileW((folder+L"\\*.gma").c_str(),&fd);
@@ -129,7 +138,6 @@ uint64_t warmWardrobe(Reader& reader,const std::wstring& root,Active active) {
                     bytes+=reader.read(folder+L"\\"+fd.cFileName,0,std::min<uint64_t>(cap-bytes,fd.nFileSizeLow),active);
             }
         }
-        bytes+=reader.read(dir+L"\\"+name,0,std::min<uint64_t>(cap-bytes,30*MiB),active);
     }
     return bytes;
 }
@@ -165,5 +173,17 @@ void warmDirectory(Reader& reader,const std::wstring& dir,Directory& remaining,A
             --remaining.files;
         }
     } while (remaining.bytes && remaining.files && FindNextFileW(it,&fd));
+}
+
+// Reserve the first ticket for the wardrobe. Directory enumeration can
+// consume the entire join window before a worker asks for a second job.
+template<class Active, class Wardrobe, class Folder>
+void localQueue(std::atomic<unsigned>& next,Active active,Wardrobe wardrobe,Folder folder) {
+    while (active()) {
+        const unsigned ticket=next.fetch_add(1,std::memory_order_relaxed);
+        if (!ticket) wardrobe();
+        else if (ticket<=std::size(localAssets)) folder(ticket-1);
+        else return;
+    }
 }
 }
