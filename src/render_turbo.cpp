@@ -319,6 +319,7 @@ static inline size_t HashPtr(const void* p) {
 }
 
 static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime) {
+    frame::PassTimer timing(frame::Bones);
     g_stats.bones_total_calls.fetch_add(1, std::memory_order_relaxed);
 
     if (!g_cfg.enable_bone_cache || !g_boneCache || !renderable || !pBoneToWorldOut ||
@@ -842,6 +843,17 @@ struct ModelCandidates {
     }
 };
 static ModelCandidates g_models;
+static ModelCandidates g_propModels;
+// Small Source batches never justify another worker wake-up. Project
+// their previous numeric bounds alongside the next camera's BSP work.
+static void ProjectPropSlice(unsigned slice, unsigned count) {
+    if (!g_propModels.prepared) return;
+    g_propModels.project(slice,count);
+    if (slice && frame::enabled.load(std::memory_order_relaxed)) {
+        unsigned n = g_propModels.size;
+        frame::workerBoxes.fetch_add(n*(slice+1)/count-n*slice/count,std::memory_order_relaxed);
+    }
+}
 
 static void ProjectSlice(unsigned slice, unsigned count) {
     const VMatrix& mat = g_hiz.mat;
@@ -887,6 +899,7 @@ static void ProjectSlice(unsigned slice, unsigned count) {
     }
     g_projected[slice].pixels = pixels;
     g_models.project(slice,count);
+    ProjectPropSlice(slice,count);
 }
 
 // Interleave probes on changing views. Include worker wakeup and barrier
@@ -1172,6 +1185,7 @@ static void ExecuteHiZSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     BuildMipBand(y0, y1);
     // Projection uses the view matrix only. Depth is read after the join.
     if (g_models.projectInRaster) g_models.project(sliceIdx,totalSlices);
+    if (g_propModels.projectInRaster) ProjectPropSlice(sliceIdx,totalSlices);
 }
 
 static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
@@ -1365,10 +1379,13 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
     g_camClipRowValid.store(true, std::memory_order_release);
     if (g_cfg.parallel_scene && frame::mode() && g_jobPool.WorkerCount() &&
         g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
+        g_propModels.advance();
+        g_propModels.collect = g_cfg.enable_staticprop_cull;
         g_models.advance();
         g_models.collect = true;
     } else {
         g_models.clear();
+        g_propModels.clear();
     }
 
     if (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
@@ -1378,6 +1395,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
             return;
         }
         ++g_models.matrixId;
+        ++g_propModels.matrixId;
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
@@ -1389,6 +1407,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_projectedCount = usePool ? g_jobPool.WorkerCount() + 1 : 1;
         // Piggyback on projection: no additional wakeup or frame barrier.
         g_models.prepared = usePool && g_models.collect && g_models.size >= 64;
+        const bool propsReady = g_propModels.collect && g_propModels.size >= 48;
+        g_propModels.prepared = usePool && propsReady;
         if (usePool) g_jobPool.RunParallel(RenderJobPool::kProject);
         else ProjectSlice(0, 1);
         if (start) g_projectionPolicy.record(usePool, frame::now() - start);
@@ -1410,6 +1430,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_preserveSerialEdges = extra;
         g_models.projectInRaster = !usePool && (legacy || extra) && g_models.collect && g_models.size >= 64;
         if (g_models.projectInRaster) g_models.prepared = true;
+        g_propModels.projectInRaster = !usePool && (legacy || extra) && propsReady;
+        if (g_propModels.projectInRaster) g_propModels.prepared = true;
         if (legacy || extra) {
             BinScreenTriangles(g_jobPool.WorkerCount()+1);
             g_jobPool.RunParallel(RenderJobPool::kHiZ);
@@ -1564,26 +1586,31 @@ static inline bool TryCullDrawModel(void* renderable, int flags, bool allowSmall
 }
 
 static int Hook_DrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Model);
     if (TryCullDrawModel(renderable, flags, true, false)) return 0;
     return g_origDrawModel(renderable, flags);
 }
 
 static int Hook_SentAnimDrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Scripted);
     if (TryCullDrawModel(renderable, flags, false, true)) return 0;
     return g_origSentAnimDraw(renderable, flags);
 }
 
 static int Hook_SentAiDrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Scripted);
     if (TryCullDrawModel(renderable, flags, false, true)) return 0;
     return g_origSentAiDraw(renderable, flags);
 }
 
 static int Hook_NextBotDrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Scripted);
     if (TryCullDrawModel(renderable, flags, false, true)) return 0;
     return g_origNextBotDraw(renderable, flags);
 }
 
 static int Hook_PlayerDrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Player);
     if (TryCullDrawModel(renderable, flags, false, true)) return 0;
     return g_origPlayerDraw(renderable, flags);
 }
@@ -1599,6 +1626,7 @@ static std::atomic<bool> g_staticPropHooked{false};
 
 static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe) {
     if (!g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
+        frame::PassTimer timing(frame::StaticDraw);
         g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
         return;
     }
@@ -1609,6 +1637,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     }
 
     if (!g_hiz.frameValid) {
+        frame::PassTimer timing(frame::StaticDraw);
         g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
         return;
     }
@@ -1616,6 +1645,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     // 100% view-pass guard ONCE for the entire batch (water/mirror/skybox never culled!)
     const VMatrix& curMat = EngWorldToScreen();
     if (std::memcmp(&curMat, &g_hiz.mat, sizeof(VMatrix)) != 0) {
+        frame::PassTimer timing(frame::StaticDraw);
         g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
         return;
     }
@@ -1666,8 +1696,18 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
             Vec3 bmin{}, bmax{};
             RenderableGetBounds(prop, bmin, bmax);
 
-            if (IsSmallModelCulled(bmin, bmax, distSq) ||
-                (doHiZ && IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq))) {
+            bool reject = IsSmallModelCulled(bmin,bmax,distSq);
+            if (!reject && doHiZ && prepare && g_propModels.collect && distSq >= 360.0f*360.0f) {
+                const auto id = reinterpret_cast<uintptr_t>(prop) >> 3;
+                const unsigned key = (id ^ (id >> 12)) & (ModelCandidates::capacity-1);
+                ProjectedBox box;
+                // Verify all current bounds and the exact matrix generation.
+                // Always use the current depth, even on a projection hit.
+                reject = g_propModels.lookup(key,org,bmin,bmax,box) && TestModelBox(box);
+            } else if (!reject && doHiZ) {
+                reject = IsRenderableOccludedByHiZ_Inner(org,bmin,bmax,distSq);
+            }
+            if (reject) {
                 ++culled;
                 continue;
             }
@@ -1681,6 +1721,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     if (g_filteredStaticProps.empty()) return;
 
     props.finish();
+    frame::PassTimer timing(frame::StaticDraw);
     g_origDrawStaticProps(self, g_filteredStaticProps.data(),
                           static_cast<int>(g_filteredStaticProps.size()),
                           bShadowDepth, bWireframe);
@@ -1694,6 +1735,7 @@ static FnDrawModel       g_origParticleDrawModel = nullptr;
 static std::atomic<bool> g_particleHooked{false};
 
 static int Hook_ParticleDrawModel(void* renderable, int flags) {
+    frame::PassTimer timing(frame::Particle);
     if (g_cfg.enable_particle_cull && renderable && g_camValid.load(std::memory_order_relaxed)) {
         if (g_hiz.needsRaster && g_pEngineClient) {
             g_hiz.needsRaster = false;
@@ -1814,6 +1856,7 @@ static inline bool ShouldThrottleInterpolate(void* ent) {
 }
 
 static bool Hook_BaseEntInterpolate(void* ent, double currentTimeRaw) {
+    frame::PassTimer timing(frame::Interpolation);
     if (ShouldThrottleInterpolate(ent)) {
         return true; // Return true so entity stays registered in InterpolateList!
     }
@@ -1821,6 +1864,7 @@ static bool Hook_BaseEntInterpolate(void* ent, double currentTimeRaw) {
 }
 
 static bool Hook_BaseAnimInterpolate(void* ent, double currentTimeRaw) {
+    frame::PassTimer timing(frame::Interpolation);
     if (ShouldThrottleInterpolate(ent)) {
         return true;
     }
@@ -1896,21 +1940,25 @@ static inline bool ShouldThrottleClientAnim(void* ent) {
 }
 
 static void Hook_BaseAnimUCSA(void* ent) {
+    frame::PassTimer timing(frame::Animation);
     if (ShouldThrottleClientAnim(ent)) return;
     g_origBaseAnimUCSA(ent);
 }
 
 static void Hook_GmodPlyUCSA(void* ent) {
+    frame::PassTimer timing(frame::Animation);
     if (ShouldThrottleClientAnim(ent)) return;
     g_origGmodPlyUCSA(ent);
 }
 
 static void Hook_Hl2mpPlyUCSA(void* ent) {
+    frame::PassTimer timing(frame::Animation);
     if (ShouldThrottleClientAnim(ent)) return;
     g_origHl2mpPlyUCSA(ent);
 }
 
 static void Hook_NextBotUCSA(void* ent) {
+    frame::PassTimer timing(frame::Animation);
     if (ShouldThrottleClientAnim(ent)) return;
     g_origNextBotUCSA(ent);
 }
@@ -2031,21 +2079,25 @@ static inline bool ShouldThrottleSentThink(void* thinkable, bool isPointEntity) 
 }
 
 static void Hook_SentAnimClientThink(void* thinkable) {
+    frame::PassTimer timing(frame::Think);
     if (ShouldThrottleSentThink(thinkable, false)) return;
     g_origSentAnimThink(thinkable);
 }
 
 static void Hook_SentAiClientThink(void* thinkable) {
+    frame::PassTimer timing(frame::Think);
     if (ShouldThrottleSentThink(thinkable, false)) return;
     g_origSentAiThink(thinkable);
 }
 
 static void Hook_NextBotClientThink(void* thinkable) {
+    frame::PassTimer timing(frame::Think);
     if (ShouldThrottleSentThink(thinkable, false)) return;
     g_origNextBotThink(thinkable);
 }
 
 static void Hook_SentPointClientThink(void* thinkable) {
+    frame::PassTimer timing(frame::Think);
     if (ShouldThrottleSentThink(thinkable, true)) return;
     g_origSentPointThink(thinkable);
 }
@@ -2083,7 +2135,7 @@ static void Hook_ShadowPreRender(void* self) {
         g_hiz.maxTris = 1536;
     }
     g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
-    g_renderFrame.fetch_add(1, std::memory_order_relaxed);
+    frame::beginPass(g_renderFrame.fetch_add(1, std::memory_order_relaxed)+1);
 
     if (EngIsInGame()) {
         if (!g_hud.in_world.exchange(true, std::memory_order_acq_rel)) {
@@ -2108,6 +2160,7 @@ static void Hook_ShadowPreRender(void* self) {
             const char* lvl = EngGetLevelName();
             if (lvl && lvl[0] && g_hiz.loadedMap != lvl) {
                 g_models.clear();
+                g_propModels.clear();
                 g_projectionPolicy = {};
                 for (auto& policy : g_bandPolicy) policy = {};
                 LoadBspOccluders(lvl);
@@ -2122,6 +2175,7 @@ static void Hook_ShadowPreRender(void* self) {
     } else {
         g_hud.in_world.store(false, std::memory_order_release);
         g_models.clear();
+        g_propModels.clear();
         if (g_camValid.exchange(false, std::memory_order_relaxed)) {
             std::memset(g_thinkTrack, 0, sizeof(g_thinkTrack));
             g_thinkPassFrame = 0;
@@ -2138,6 +2192,7 @@ static void Hook_ShadowPreRender(void* self) {
 }
 
 static void Hook_ComputeShadowTextures(void* self, const void* pView, int leafCount, void* pLeafList) {
+    frame::PassTimer timing(frame::Shadows);
     if (g_cfg.enable_smart_shadows && g_cfg.preset == TurboPreset::Quality && g_camValid.load(std::memory_order_relaxed)) {
         uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
         float dx = g_camOrigin.x - g_lastShadowCamOrg.x;

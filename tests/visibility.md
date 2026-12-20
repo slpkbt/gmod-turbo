@@ -42,3 +42,11 @@ dist/scene_checks.exe $map 4 check-sse
 zig c++ -target x86_64-windows-gnu -O3 -UNDEBUG -std=c++20 tests/material_commands.cpp -o dist/material_checks.exe
 dist/material_checks.exe
 ~~~
+
+### Reading the 7.0-dev.3 profile
+
+With FrameProfile and stats enabled, SOURCE samples approximately one in sixteen main-thread passes. The numbers include blocking time within intercepted calls. Nested measured stages are subtracted from their parents. Unhooked work is absent. LUA reports inclusive event durations over its own frame interval and can overlap SOURCE. Do not sum the two rows.
+
+workerPropBoxes counts speculative projections performed on worker threads during the reporting interval. It excludes main-thread slices. A stationary view can reuse projections and report zero. Each small batch still validates the current origin, bounds and matrix generation before reading current depth. The renderer owns draw order, materials, callbacks and submission.
+
+The scene fixture exercises a 319-entry batch with camera movement, repeated views, changed positions, null handles, shadow and wireframe bypasses. Compare with the serial path on the same BSP. A visibility benchmark measures only the software depth pass, not whole-game FPS.

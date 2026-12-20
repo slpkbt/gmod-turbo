@@ -27,6 +27,10 @@ assert(timers==0 and calls==10000)
 assert(select('#',hook.Call('Other',nil))==1)
 assert(select('#',hook.Call('Think',nil,1,nil,3,4,5,6,7,nil))==9)
 assert(timers==2 and __gt_spk_take():find('Think'))
+frame=frame+5
+assert(__gt_frame_cost():find("Think=1.000",1,true))
+frame=frame+5
+assert(__gt_frame_cost():find("Think=0.000",1,true))
 local n=calls
 hook.Call('PreDrawOpaqueRenderables',nil,false,true)
 assert(calls==n)

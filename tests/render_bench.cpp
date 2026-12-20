@@ -90,6 +90,34 @@ static void checkPropHook() {
     camera=view(47);
     for(auto& p:props) p.pos.x=30000.0f;
     assert(run().empty() && calls==0);
+    // Real RP maps often submit less than 512 props per call.
+    handles.resize(319);
+    for (unsigned i=0;i<handles.size();++i)
+        props[i].pos={float(500+i),float(int(i)-150),10};
+    const bool wasEnabled=frame::enabled.exchange(true);
+    frame::workerBoxes=0;
+    frame::owner=owner;
+    frame::beginPass(0);
+    assert(frame::sampling);
+    for(int i=0;i<20;i++) {
+        camera=view(i/2);
+        g_hiz.needsRaster=true;
+        props[7].pos.x+=10;
+        frame::parallel=2;
+        auto actual=run();
+        assert(!frame::PassTimer::active);
+        frame::parallel=0;
+        assert(actual==run());
+        frame::parallel=2;
+        assert(run(true)==handles);
+        assert(run(false,true)==handles);
+    }
+    assert((frame::workerBoxes.load()>0)==(g_jobPool.WorkerCount()>0));
+    assert(frame::passTicks[frame::StaticDraw].load()>0);
+    frame::enabled=false;
+    frame::beginPass(0);
+    assert(!frame::sampling);
+    frame::enabled=wasEnabled;
     g_pEngineClient=nullptr;
     g_origDrawStaticProps=nullptr;
 }

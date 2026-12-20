@@ -2791,8 +2791,19 @@ static const char* kSpawnExtrasScript =
     "local mine = setmetatable({}, { __mode = 'k' }) "
     "local select = select "
     "local timed = {Think=true, Tick=true, HUDPaint=true, PreRender=true, PostRender=true, RenderScene=true, PreDrawEffects=true, PostDrawEffects=true} "
+    "local totals, since = {}, FrameNumber() "
+    "_G.__gt_frame_cost = function() "
+    "  local f = FrameNumber() "
+    "  local n = f - since "
+    "  if n <= 0 then since = f totals = {} return '' end "
+    "  local lines = {} "
+    "  for name, t in pairs(totals) do lines[#lines+1] = fmt('%s=%.3f',name,t*1000/n) totals[name] = 0 end "
+    "  since = f "
+    "  return fmt('frames=%d ',n) .. tconcat(lines,' ') "
+    "end "
     "local function finish(ev, t0, ...) "
     "    local dt = SysTime() - t0 "
+    "    totals[ev] = (totals[ev] or 0) + dt "
     "    if dt > 0.004 then "
     "      ringN = ringN % ringCap + 1 "
     "      local e = ring[ringN] "
@@ -2926,6 +2937,18 @@ static void TryRunPostSpawnExtras(void* L) {
             }
         }
         g_lua_settop(L, savedTop);
+    }
+
+    static uint64_t lastCosts = 0;
+    if (frame::enabled.load(std::memory_order_relaxed) && nowTick-lastCosts >= 10000ULL) {
+        lastCosts = nowTick;
+        int top = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, "return _G.__gt_frame_cost and _G.__gt_frame_cost() or ''") == 0 &&
+            g_lua_pcall(L, 0, 1, 0) == 0) {
+            const char* result = g_lua_tolstring(L,-1,nullptr);
+            if (result && *result) TurboLog("LUA | inclusive ms/frame %.768s",result);
+        }
+        g_lua_settop(L,top);
     }
 
     // 4. Every 2s: re-wrap hook.Call if a late addon replaced it
@@ -3911,6 +3934,7 @@ void EnginePatch_Init() {
     g_lastFrameQpc = g_lastReportQpc;
 
     g_mainThreadId = GetCurrentThreadId();
+    frame::owner.store(g_mainThreadId);
     DetectCpuTopology();
     g_prewarmECoreMask = g_topo.eCoreMask;
 

@@ -44,6 +44,39 @@ inline uint64_t now() {
     QueryPerformanceCounter(&t);
     return t.QuadPart;
 }
+// Sample complete main-thread passes, including blocked time. Charge
+// nested engine callbacks only to their innermost measured stage.
+enum Pass { Model, Player, Scripted, Bones, Animation, Interpolation, Think,
+            Shadows, StaticDraw, Particle, PassCount };
+inline std::atomic<uint64_t> passTicks[PassCount]{};
+inline std::atomic<unsigned> measured{0}, workerBoxes{0};
+inline std::atomic<DWORD> owner{0};
+inline thread_local bool sampling = false;
+inline void beginPass(uint64_t frameId) {
+    sampling = enabled.load(std::memory_order_relaxed) &&
+               GetCurrentThreadId() == owner.load(std::memory_order_relaxed) &&
+               ((frameId * 0x9E3779B97F4A7C15ULL) >> 60) == 0;
+    if (sampling) measured.fetch_add(1, std::memory_order_relaxed);
+}
+struct PassTimer {
+    static inline thread_local PassTimer* active = nullptr;
+    PassTimer* parent;
+    Pass stage;
+    uint64_t start = 0, nested = 0;
+    explicit PassTimer(Pass p) : stage(p) {
+        if (!sampling) return;
+        parent = active;
+        active = this;
+        start = now();
+    }
+    ~PassTimer() {
+        if (!start) return;
+        auto duration = now() - start;
+        active = parent;
+        if (parent) parent->nested += duration;
+        passTicks[stage].fetch_add(duration - nested, std::memory_order_relaxed);
+    }
+};
 struct Scope {
     Stage stage;
     uint64_t start;
@@ -71,6 +104,17 @@ struct Distribution {
     }
 };
 inline void report(const Distribution& samples, double frequency, DWORD mainId, DWORD presentId) {
+    const unsigned windows = measured.exchange(0);
+    const auto boxes = workerBoxes.exchange(0);
+    double pass[PassCount]{};
+    for (int i=0; i<PassCount; ++i) {
+        const auto ticks = passTicks[i].exchange(0, std::memory_order_relaxed);
+        if (windows) pass[i] = ticks * 1000.0 / frequency / windows;
+    }
+    if (windows && enabled.load(std::memory_order_relaxed))
+        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u",
+            windows,pass[Model],pass[Player],pass[Scripted],pass[Bones],pass[Animation],
+            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes);
     double avg[Count]{};
     for (int i = 0; i < Count; ++i) {
         auto ticks = totals[i].exchange(0, std::memory_order_relaxed);
