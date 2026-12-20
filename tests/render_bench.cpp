@@ -32,6 +32,13 @@ static VMatrix view(int i) {
     return {{{-s,c,0,0},{0,0,1.6f,-180},{0,0,1,0},{c,s,0,200}}};
 }
 int main(int argc, char** argv) {
+    frame::Benchmark ab;
+    ab.advance(false);
+    assert(frame::experiment == -1);
+    for(int mode:{0,1,1,0,1,0,0,1,-1,-1}) {
+        ab.advance(true);
+        assert(frame::experiment == mode);
+    }
     frame::Distribution d;
     assert(d.summarize(5)==5 && d.percentile(95)==0);
     d.ms.assign(3960,2.0);
@@ -50,6 +57,54 @@ int main(int argc, char** argv) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     frame::enabled=true;
+    ProjectionPolicy policy;
+    for (int i=0;i<32;i++) policy.record(policy.choose(),policy.choose()?110:100);
+    assert(!policy.choose());
+    for (int i=32;i<512;i++) policy.record(false,100);
+    for (int i=0;i<32;i++) policy.record(policy.choose(),policy.choose()?55:100);
+    assert(policy.choose());
+    for(int i=0;i<180;i++) {
+        auto mat=view(i);
+        frame::parallel=0;
+        g_hiz.hasRasterMat=false;
+        RasterizeHiZFrame(mat);
+        auto depth=std::vector<float>(std::begin(g_hiz.invW),std::end(g_hiz.invW));
+        auto mip=std::vector<float>(std::begin(g_hiz.mipMin),std::end(g_hiz.mipMin));
+        frame::parallel=2;
+        g_hiz.hasRasterMat=false;
+        RasterizeHiZFrame(mat);
+        assert(!memcmp(depth.data(),g_hiz.invW,sizeof(g_hiz.invW)));
+        assert(!memcmp(mip.data(),g_hiz.mipMin,sizeof(g_hiz.mipMin)));
+        assert(g_projectedCount==workers+1);
+        auto before=frame::parallelFrames.load();
+        RasterizeHiZFrame(mat);
+        assert(frame::parallelFrames.load()==before);
+    }
+    for (size_t n : {0u, 1u, 1024u, 1031u, 4096u}) {
+        const auto caller=GetCurrentThreadId();
+        auto snapshot=[&](size_t lo, size_t hi) {
+            assert(GetCurrentThreadId()==caller);
+            for(size_t i=lo;i<hi;i++) {
+                float x=float(i)*3;
+                g_spWork[i]={{x,30,0},{-4,-4,-4},{4,4,4},i%9?x*x:-1.0f};
+            }
+        };
+        for (bool depth : {false,true}) {
+            g_spJobDoHiZ=depth;
+            g_jobPool.PrepareProps(n,false,snapshot);
+            auto orig=g_spKeep;
+            for(int repeat=0;repeat<50;repeat++) {
+                std::fill(g_spKeep.begin(),g_spKeep.end(),255);
+                g_jobPool.PrepareProps(n,true,snapshot);
+                assert(orig==g_spKeep);
+            }
+        }
+    }
+    for (int mode : {0,2,1}) {
+    frame::parallel=mode;
+    frame::parallelFrames=0;
+    frame::bandFrames=0;
+    for(auto& t : frame::totals) t=0;
     d.ms.clear();
     size_t active=0;
     for (int i=0;i<1800;++i) {
@@ -66,5 +121,7 @@ int main(int argc, char** argv) {
         g_hiz.tris.size(),workers,g_hiz.useAVX2,active,d.percentile(50)*1000,d.percentile(95)*1000,
         frame::totals[frame::Project].load()*1e6/freq.QuadPart/1800,
         frame::totals[frame::Join].load()*1e6/freq.QuadPart/1800);
+    printf("mode=%d parallel frames=%u bands=%u\n",mode,frame::parallelFrames.load(),frame::bandFrames.load());
+    }
     g_jobPool.Shutdown();
 }

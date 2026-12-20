@@ -375,6 +375,8 @@ void TurboLoadConfig() {
     g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
 
+    frame::pipeline.store(ini.GetBool("DeepTurbo", "PipelineStaticProps", true));
+    frame::parallel.store(std::clamp(ini.GetInt("DeepTurbo", "ParallelProjection", 1), 0, 2));
     frame::enabled.store(ini.GetBool("Telemetry", "FrameProfile", true));
     g_cfg.log_stats                   = ini.GetBool("Telemetry", "LogStats", true);
     g_cfg.print_console_banner        = ini.GetBool("Telemetry", "PrintConsoleBanner", true);

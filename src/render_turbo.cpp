@@ -442,7 +442,6 @@ struct ScreenTri {
 struct HiZState {
     std::string              loadedMap;
     std::vector<OccluderTri> tris;
-    std::vector<ScreenTri>   screenTris;
     int                      w = 160;
     int                      h = 92;
     int                      mipW = 40;
@@ -684,25 +683,126 @@ static inline float EdgeFn(float ax, float ay, float bx, float by, float cx, flo
     return (cx - ax) * (by - ay) - (cy - ay) * (bx - ax);
 }
 
+// Map data and matrix are immutable until the join. Consume disjoint
+// contiguous ranges in input order, without a merge pass or shared appends.
+struct alignas(64) ProjectedRange {
+    std::vector<ScreenTri> tris;
+    uint64_t pixels = 0;
+};
+static ProjectedRange g_projected[5]; // main + at most four pool threads
+static unsigned g_projectedCount = 1;
+static void ProjectSlice(unsigned slice, unsigned count) {
+    const VMatrix& mat = g_hiz.mat;
+    const size_t begin = g_hiz.tris.size() * slice / count;
+    const size_t end = g_hiz.tris.size() * (slice + 1) / count;
+    auto& out = g_projected[slice].tris;
+    out.clear();
+    uint64_t pixels = 0;
+    out.reserve(end - begin);
+    const int maxWm1 = g_hiz.w - 1;
+    const int maxHm1 = g_hiz.h - 1;
+    for (size_t i = begin; i < end; ++i) {
+        const OccluderTri& t = g_hiz.tris[i];
+        float x0, y0, iw0, x1, y1, iw1, x2, y2, iw2;
+        if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0)) continue;
+        if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1)) continue;
+        if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2)) continue;
+
+        float area = EdgeFn(x0, y0, x1, y1, x2, y2);
+        if (std::fabs(area) < 6.0f) continue;
+        if (area < 0.0f) {
+            std::swap(x1, x2); std::swap(y1, y2); std::swap(iw1, iw2);
+            area = -area;
+        }
+        int minX = std::max(0, static_cast<int>(std::ceil(std::min({ x0, x1, x2 }))));
+        int maxX = std::min(maxWm1, static_cast<int>(std::floor(std::max({ x0, x1, x2 }))));
+        int minY = std::max(0, static_cast<int>(std::ceil(std::min({ y0, y1, y2 }))));
+        int maxY = std::min(maxHm1, static_cast<int>(std::floor(std::max({ y0, y1, y2 }))));
+        if (minX > maxX || minY > maxY) continue;
+
+        ScreenTri st;
+        st.x0 = x0; st.y0 = y0; st.iw0 = iw0;
+        st.x1 = x1; st.y1 = y1; st.iw1 = iw1;
+        st.x2 = x2; st.y2 = y2; st.iw2 = iw2;
+        st.invArea = 1.0f / area;
+        st.dx0 = y2 - y1; st.dy0 = x1 - x2;
+        st.dx1 = y0 - y2; st.dy1 = x2 - x0;
+        st.dx2 = y1 - y0; st.dy2 = x0 - x1;
+        st.minX = minX; st.maxX = maxX;
+        st.minY = minY; st.maxY = maxY;
+        out.push_back(st);
+        pixels += uint64_t(maxX-minX+1) * (maxY-minY+1);
+    }
+    g_projected[slice].pixels = pixels;
+
+}
+
+// Interleave probes on changing views. Include worker wakeup and barrier
+// costs, require a 10% advantage and recheck periodically as load changes.
+struct ProjectionPolicy {
+    unsigned step = 0;
+    uint64_t serial = 0, parallel = 0;
+    bool preferred = false;
+    bool choose() const { return step < 32 ? (step & 1) != 0 : preferred; }
+    void record(bool pool, uint64_t ticks) {
+        if (step < 32) (pool ? parallel : serial) += ticks;
+        if (++step == 32) preferred = parallel * 10 < serial * 9;
+        if (step == 512) { step = 0; serial = parallel = 0; }
+    }
+};
+static ProjectionPolicy g_projectionPolicy;
+static ProjectionPolicy g_bandPolicy[3];
+static bool g_preserveSerialEdges = false;
+static std::vector<const ScreenTri*> g_bands[5];
+
+// Only index triangles touching each band. Projected geometry is held
+// stable until all readers finish. No calls into Source from these jobs.
+static void BinScreenTriangles(unsigned count) {
+    for (unsigned i=0; i<count; ++i) g_bands[i].clear();
+    for (unsigned part=0; part<g_projectedCount; ++part) {
+        for (const auto& tri : g_projected[part].tris) {
+            for (unsigned i=0; i<count; ++i) {
+                int lo = int(g_hiz.mipH*i/count)*4;
+                int hi = int(g_hiz.mipH*(i+1)/count)*4;
+                if (tri.minY < hi && tri.maxY >= lo) g_bands[i].push_back(&tri);
+            }
+        }
+    }
+}
+
 // Runtime-dispatched 8-wide AVX2 rasterizer band kernel (NEVER called on CPUs without AVX2!)
 __attribute__((target("avx2,fma")))
-static void RasterizeBand_AVX2(int bandY0, int bandY1) {
+static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binned) {
     const int W = g_hiz.w;
     std::memset(g_hiz.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
 
     const __m256 vZero = _mm256_setzero_ps();
     const __m256 vOff  = _mm256_setr_ps(0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f);
 
-    for (const ScreenTri& t : g_hiz.screenTris) {
+    const unsigned parts = binned ? 1u : g_projectedCount;
+    for (unsigned part = 0; part < parts; ++part) {
+      const auto& tris = g_projected[part].tris;
+      const auto& band = g_bands[slice];
+      const size_t n = binned ? band.size() : tris.size();
+      for (size_t i = 0; i < n; ++i) {
+        const ScreenTri& t = binned ? *band[i] : tris[i];
         if (t.maxY < bandY0 || t.minY >= bandY1) continue;
         int y0 = std::max(t.minY, bandY0);
         int y1 = std::min(t.maxY, bandY1 - 1);
 
         const float startX = float(t.minX) + 0.5f;
-        const float startY = float(y0) + 0.5f;
+        // Match the old serial path bit for bit, including accumulated
+        // floating point rounding at newly introduced band boundaries.
+        const int origin = g_preserveSerialEdges ? t.minY : y0;
+        const float startY = float(origin) + 0.5f;
         float rowW0 = EdgeFn(t.x1, t.y1, t.x2, t.y2, startX, startY);
         float rowW1 = EdgeFn(t.x2, t.y2, t.x0, t.y0, startX, startY);
         float rowW2 = EdgeFn(t.x0, t.y0, t.x1, t.y1, startX, startY);
+        for (int y = origin; y < y0; ++y) {
+            rowW0 += t.dy0;
+            rowW1 += t.dy1;
+            rowW2 += t.dy2;
+        }
 
         const __m256 vDx0  = _mm256_set1_ps(t.dx0);
         const __m256 vDx1  = _mm256_set1_ps(t.dx1);
@@ -756,27 +856,42 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1) {
             rowW1 += t.dy1;
             rowW2 += t.dy2;
         }
+      }
     }
 }
 
 // Universal baseline x86-64 SSE2 4-wide rasterizer band kernel (works on 100% of x64 CPUs!)
-static void RasterizeBand_SSE2(int bandY0, int bandY1) {
+static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binned) {
     const int W = g_hiz.w;
     std::memset(g_hiz.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
 
     const __m128 vZero = _mm_setzero_ps();
     const __m128 vOff  = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
 
-    for (const ScreenTri& t : g_hiz.screenTris) {
+    const unsigned parts = binned ? 1u : g_projectedCount;
+    for (unsigned part = 0; part < parts; ++part) {
+      const auto& tris = g_projected[part].tris;
+      const auto& band = g_bands[slice];
+      const size_t n = binned ? band.size() : tris.size();
+      for (size_t i = 0; i < n; ++i) {
+        const ScreenTri& t = binned ? *band[i] : tris[i];
         if (t.maxY < bandY0 || t.minY >= bandY1) continue;
         int y0 = std::max(t.minY, bandY0);
         int y1 = std::min(t.maxY, bandY1 - 1);
 
         const float startX = float(t.minX) + 0.5f;
-        const float startY = float(y0) + 0.5f;
+        // Match the old serial path bit for bit, including accumulated
+        // floating point rounding at newly introduced band boundaries.
+        const int origin = g_preserveSerialEdges ? t.minY : y0;
+        const float startY = float(origin) + 0.5f;
         float rowW0 = EdgeFn(t.x1, t.y1, t.x2, t.y2, startX, startY);
         float rowW1 = EdgeFn(t.x2, t.y2, t.x0, t.y0, startX, startY);
         float rowW2 = EdgeFn(t.x0, t.y0, t.x1, t.y1, startX, startY);
+        for (int y = origin; y < y0; ++y) {
+            rowW0 += t.dy0;
+            rowW1 += t.dy1;
+            rowW2 += t.dy2;
+        }
 
         const __m128 vDx04 = _mm_set1_ps(t.dx0 * 4.0f);
         const __m128 vDx14 = _mm_set1_ps(t.dx1 * 4.0f);
@@ -825,6 +940,7 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1) {
             rowW1 += t.dy1;
             rowW2 += t.dy2;
         }
+      }
     }
 }
 
@@ -874,8 +990,8 @@ static void ExecuteHiZSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     int y0 = my0 * 4;
     int y1 = my1 * 4;
     if (y0 >= y1) return;
-    if (g_hiz.useAVX2) RasterizeBand_AVX2(y0, y1);
-    else               RasterizeBand_SSE2(y0, y1);
+    if (g_hiz.useAVX2) RasterizeBand_AVX2(y0, y1, sliceIdx, totalSlices>1);
+    else               RasterizeBand_SSE2(y0, y1, sliceIdx, totalSlices>1);
     BuildMipBand(y0, y1);
 }
 
@@ -886,6 +1002,7 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     const bool doHiZ = g_spJobDoHiZ;
     for (size_t i = i0; i < i1; ++i) {
         const StaticPropWorkItem& it = g_spWork[i];
+        if (it.distSq < 0) { g_spKeep[i] = 0; continue; }
         bool cull = IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
                     (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq));
         g_spKeep[i] = cull ? 0u : 1u;
@@ -895,10 +1012,11 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
 // Persistent zero-alloc worker pool (0 workers on <=3 core CPUs, 2 on 4-5 cores, up to 4 on 6+ cores!)
 class RenderJobPool {
 public:
-    enum JobKind : uint32_t { kNone = 0, kHiZ = 1, kStaticProps = 2 };
+    enum JobKind : uint32_t { kNone = 0, kHiZ = 1, kStaticProps = 2, kProject = 3 };
 
     void Start(uint32_t numWorkers, DWORD_PTR affinityMask) {
         if (started_.exchange(true, std::memory_order_acq_rel)) return;
+        numWorkers = std::min(numWorkers, 4u);
         workerCount_ = numWorkers;
         stop_.store(false, std::memory_order_release);
         if (numWorkers == 0) return;
@@ -937,6 +1055,7 @@ public:
                     JobKind k = static_cast<JobKind>(jobKind_.load(std::memory_order_relaxed));
                     if (k == kHiZ)              ExecuteHiZSlice(sliceIdx, tot);
                     else if (k == kStaticProps) ExecuteStaticPropSlice(sliceIdx, tot);
+                    else if (k == kProject) ProjectSlice(sliceIdx, tot);
 
                     doneCount_.fetch_add(1, std::memory_order_release);
                 }
@@ -948,8 +1067,42 @@ public:
         if (workerCount_ == 0 || !started_.load(std::memory_order_relaxed)) {
             if (k == kHiZ)              ExecuteHiZSlice(0, 1);
             else if (k == kStaticProps) ExecuteStaticPropSlice(0, 1);
+            else if (k == kProject) ProjectSlice(0, 1);
             return;
         }
+        Dispatch(k);
+        // Main Thread executes slice 0 immediately in parallel with workers!
+        uint32_t tot = workerCount_ + 1;
+        if (k == kHiZ)              ExecuteHiZSlice(0, tot);
+        else if (k == kStaticProps) ExecuteStaticPropSlice(0, tot);
+        else if (k == kProject) ProjectSlice(0, tot);
+
+        Join();
+    }
+
+    // The main thread owns the first range. Publish the remaining
+    // snapshots before fetching this range from Source, then join before
+    // consuming any worker output. No live entity pointers in the pool.
+    template<class Capture>
+    void PrepareProps(size_t n, bool pipeline, Capture capture) {
+        g_spWork.resize(n);
+        g_spKeep.resize(n);
+        if (!pipeline || !workerCount_) {
+            capture(0, n);
+            RunParallel(kStaticProps);
+            return;
+        }
+        const size_t first = n / (workerCount_ + 1);
+        capture(first, n);
+        Dispatch(kStaticProps);
+        capture(0, first);
+        ExecuteStaticPropSlice(0, workerCount_ + 1);
+        Join();
+        frame::propBatches.fetch_add(1, std::memory_order_relaxed);
+    }
+
+private:
+    void Dispatch(JobKind k) {
         jobKind_.store(static_cast<uint32_t>(k), std::memory_order_relaxed);
         doneCount_.store(0, std::memory_order_relaxed);
         // Dekker seq_cst fence: store jobGen_ FIRST, then read sleepingWorkers_ -> mathematically impossible to lose wakeup!
@@ -959,18 +1112,17 @@ public:
             cv_.notify_all();
         }
 
-        // Main Thread executes slice 0 immediately in parallel with workers!
-        uint32_t tot = workerCount_ + 1;
-        if (k == kHiZ)              ExecuteHiZSlice(0, tot);
-        else if (k == kStaticProps) ExecuteStaticPropSlice(0, tot);
+    }
 
-        // Brief wait for remaining slices (~0.02-0.06ms)
+    void Join() {
+        // Included in the enclosing project, raster or prop duration.
         frame::Scope join(frame::Join);
         while (doneCount_.load(std::memory_order_acquire) < workerCount_) {
             YieldProcessor();
         }
     }
 
+public:
     void Shutdown() {
         if (!started_.exchange(false, std::memory_order_acq_rel)) return;
         {
@@ -1019,55 +1171,41 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
-        // Project visible occluder tris once into compact screen-space list
         frame::Scope project(frame::Project);
-        g_hiz.screenTris.clear();
-        if (g_hiz.screenTris.capacity() < g_hiz.tris.size()) {
-            g_hiz.screenTris.reserve(g_hiz.tris.size());
+        const auto mode = frame::mode();
+        const bool eligible = mode && g_jobPool.WorkerCount() && g_hiz.tris.size() >= 2048;
+        const bool usePool = eligible && (mode == 2 || g_projectionPolicy.choose());
+        const auto start = eligible && mode == 1 ? frame::now() : 0;
+        g_projectedCount = usePool ? g_jobPool.WorkerCount() + 1 : 1;
+        if (usePool) g_jobPool.RunParallel(RenderJobPool::kProject);
+        else ProjectSlice(0, 1);
+        if (start) g_projectionPolicy.record(usePool, frame::now() - start);
+        size_t visible = 0;
+        uint64_t pixels = 0;
+        for (unsigned i = 0; i < g_projectedCount; ++i) {
+            visible += g_projected[i].tris.size();
+            pixels += g_projected[i].pixels;
         }
-        const int maxWm1 = g_hiz.w - 1;
-        const int maxHm1 = g_hiz.h - 1;
-        for (const OccluderTri& t : g_hiz.tris) {
-            float x0, y0, iw0, x1, y1, iw1, x2, y2, iw2;
-            if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0)) continue;
-            if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1)) continue;
-            if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2)) continue;
-
-            float area = EdgeFn(x0, y0, x1, y1, x2, y2);
-            if (std::fabs(area) < 6.0f) continue;
-            if (area < 0.0f) {
-                std::swap(x1, x2); std::swap(y1, y2); std::swap(iw1, iw2);
-                area = -area;
-            }
-            int minX = std::max(0, static_cast<int>(std::ceil(std::min({ x0, x1, x2 }))));
-            int maxX = std::min(maxWm1, static_cast<int>(std::floor(std::max({ x0, x1, x2 }))));
-            int minY = std::max(0, static_cast<int>(std::ceil(std::min({ y0, y1, y2 }))));
-            int maxY = std::min(maxHm1, static_cast<int>(std::floor(std::max({ y0, y1, y2 }))));
-            if (minX > maxX || minY > maxY) continue;
-
-            ScreenTri st;
-            st.x0 = x0; st.y0 = y0; st.iw0 = iw0;
-            st.x1 = x1; st.y1 = y1; st.iw1 = iw1;
-            st.x2 = x2; st.y2 = y2; st.iw2 = iw2;
-            st.invArea = 1.0f / area;
-            st.dx0 = y2 - y1; st.dy0 = x1 - x2;
-            st.dx1 = y0 - y2; st.dy1 = x2 - x0;
-            st.dx2 = y1 - y0; st.dy2 = x0 - x1;
-            st.minX = minX; st.maxX = maxX;
-            st.minY = minY; st.maxY = maxY;
-            g_hiz.screenTris.push_back(st);
-        }
-
+        if (usePool) frame::parallelFrames.fetch_add(1, std::memory_order_relaxed);
         project.finish();
         frame::Scope raster(frame::Raster);
-        // Only wake parallel workers when visible screen-tri workload justifies OS wake latency (>=1400 tris);
-        // smaller frames run L2-hot single-pass AVX2/SSE2 directly in ~0.03ms with 0 kernel wakeup overhead!
-        if (g_hiz.screenTris.size() >= 1400 && g_jobPool.WorkerCount() > 0) {
+        // Legacy multi-band draws keep their exact original edge origins.
+        const bool legacy = visible >= 1400 && g_jobPool.WorkerCount();
+        const bool candidate = !legacy && mode && g_jobPool.WorkerCount() && pixels >= 24000;
+        auto& policy = g_bandPolicy[pixels < 60000 ? 0 : pixels < 150000 ? 1 : 2];
+        const bool extra = candidate && (mode == 2 || policy.choose());
+        const auto bandStart = candidate && mode == 1 ? frame::now() : 0;
+        g_preserveSerialEdges = extra;
+        if (legacy || extra) {
+            BinScreenTriangles(g_jobPool.WorkerCount()+1);
             g_jobPool.RunParallel(RenderJobPool::kHiZ);
+            frame::bandFrames.fetch_add(1, std::memory_order_relaxed);
         } else {
             ExecuteHiZSlice(0, 1);
         }
+        if (bandStart) policy.record(extra, frame::now()-bandStart);
     } else {
+        g_hiz.hasRasterMat = false;
         std::memset(g_hiz.invW, 0, size_t(g_hiz.w) * size_t(g_hiz.h) * sizeof(float));
         std::memset(g_hiz.mipMin, 0, size_t(g_hiz.mipW) * size_t(g_hiz.mipH) * sizeof(float));
     }
@@ -1304,25 +1442,25 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     const bool doHiZ = g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
     if (count >= 1024 && g_jobPool.WorkerCount() > 0) {
         // Extract origin/bounds on Main Thread (0 engine.dll calls from workers!), cull across P-cores in parallel!
-        g_spWork.resize(static_cast<size_t>(count));
-        g_spKeep.resize(static_cast<size_t>(count));
-        for (int i = 0; i < count; ++i) {
-            void* prop = pProps[i];
-            if (!prop) {
-                g_spWork[i].distSq = -1.0f;
-                continue;
-            }
-            const Vec3& org = RenderableGetOrigin(prop);
-            float dx = org.x - g_camOrigin.x;
-            float dy = org.y - g_camOrigin.y;
-            float dz = org.z - g_camOrigin.z;
-            StaticPropWorkItem& it = g_spWork[i];
-            it.org    = org;
-            it.distSq = dx * dx + dy * dy + dz * dz;
-            RenderableGetBounds(prop, it.bmin, it.bmax);
-        }
         g_spJobDoHiZ = doHiZ;
-        g_jobPool.RunParallel(RenderJobPool::kStaticProps);
+        const bool pipeline = frame::mode() && frame::pipeline.load(std::memory_order_relaxed);
+        g_jobPool.PrepareProps(count, pipeline, [&](size_t first, size_t last) {
+            for (size_t i = first; i < last; ++i) {
+                void* prop = pProps[i];
+                if (!prop) {
+                    g_spWork[i].distSq = -1.0f;
+                    continue;
+                }
+                const Vec3& org = RenderableGetOrigin(prop);
+                float dx = org.x - g_camOrigin.x;
+                float dy = org.y - g_camOrigin.y;
+                float dz = org.z - g_camOrigin.z;
+                StaticPropWorkItem& it = g_spWork[i];
+                it.org    = org;
+                it.distSq = dx * dx + dy * dy + dz * dz;
+                RenderableGetBounds(prop, it.bmin, it.bmax);
+            }
+        });
         for (int i = 0; i < count; ++i) {
             void* prop = pProps[i];
             if (!prop) continue;
@@ -1784,6 +1922,8 @@ static void Hook_ShadowPreRender(void* self) {
         if (g_cfg.enable_hiz_occlusion) {
             const char* lvl = EngGetLevelName();
             if (lvl && lvl[0] && g_hiz.loadedMap != lvl) {
+                g_projectionPolicy = {};
+                for (auto& policy : g_bandPolicy) policy = {};
                 LoadBspOccluders(lvl);
             }
         }

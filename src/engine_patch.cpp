@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstring>
 #include <cstdio>
+#include <cwchar>
 
 // ---------------------------------------------------------------------------
 // FastBoot v2: Runtime ICommandLine Injection + Zero-Contention E-Core Prewarmer
@@ -3882,6 +3883,9 @@ static double        g_worstFrameMs      = 0.0;
 static frame::Distribution g_samples;
 
 void EnginePatch_Init() {
+    frame::compare = std::wcsstr(GetCommandLineW(), L"-turboab") != nullptr;
+    g_samples.ms.reserve(16384);
+    TurboLog("Parallel visibility preview | benchmark=%d", int(frame::compare));
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_lastReportQpc);
     g_lastFrameQpc = g_lastReportQpc;
@@ -4030,6 +4034,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_prevConstFiltered = curCFilt;
         g_worstFrameMs      = 0.0;
         g_samples.ms.clear();
+        if (frame::compare) frame::benchmark.advance(g_hud.in_world.load(std::memory_order_relaxed));
         g_lastReportQpc     = now;
     }
 }
