@@ -30,7 +30,7 @@ struct PoseTask {
     }
 };
 
-// Single main-thread producer. Publish a batch once at the view boundary.
+// Single main-thread producer. Publish during animation and drain leftovers at the view boundary.
 // An incomplete batch never stalls drawing. The normal synchronous kernel
 // handles an early request, changed inputs, missing worker or saturated ring.
 class PoseWorker {
@@ -62,6 +62,7 @@ public:
         if (!event) return false;
         stopping.store(false);
         head = 0;
+        lastPass=~uint64_t(0);
         tail.store(0);
         published.store(0);
         try { worker = std::thread([this]{ run(); }); }
@@ -80,6 +81,18 @@ public:
         queue[head++ % capacity]=&job;
         return true;
     }
+    // The first pose gets the full animation pass as lead time. Publish
+    // subsequent groups together to limit event traffic in crowded views.
+    void publishAnimation(uint64_t pass) {
+        if (head==published.load(std::memory_order_relaxed)) return;
+        if (pass!=lastPass || head-published.load(std::memory_order_relaxed)>=4) {
+            lastPass=pass;
+            flush();
+        }
+    }
+private:
+    uint64_t lastPass=~uint64_t(0);
+public:
     void flush() {
         if (head==published.load(std::memory_order_relaxed)) return;
         published.store(head,std::memory_order_release);

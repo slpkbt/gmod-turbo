@@ -1984,7 +1984,11 @@ static inline bool ShouldThrottleClientAnim(void* ent) {
     }
 
     uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
-    if (distSq >= 450.0f*450.0f) PreparePose(rend,org,curFrame);
+    if (distSq >= 450.0f*450.0f && g_poseStorage &&
+        GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed)) {
+        PreparePose(rend,org,curFrame);
+        g_poses.publishAnimation(curFrame);
+    }
     bool behindWall = WasRecentlyHiZCulled(rend, curFrame);
 
     bool behindCam = false;

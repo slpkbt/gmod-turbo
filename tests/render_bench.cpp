@@ -159,6 +159,21 @@ static void checkPoses() {
         assert(!job.copy(dst,n+1,d));
         assert(!job.copy(dst,n,{0,0,0}));
     }
+    auto early=std::make_unique<PoseTask[]>(6);
+    for (unsigned i=0;i<6;++i) {
+        assert(w.submit(early[i],slot.bones,128,d));
+        w.publishAnimation(i<5 ? 12 : 13);
+        if (i>0 && i<4) assert(early[i].busy.load());
+        else {
+            auto limit=GetTickCount64()+2000;
+            while(early[i].busy.load()) {assert(GetTickCount64()<limit);YieldProcessor();}
+            assert(early[i].copy(dst,128,d));
+            CopyAndTranslateBones(ref,slot.bones,128,d.x,d.y,d.z);
+            assert(!memcmp(dst,ref,sizeof(ref)));
+        }
+    }
+    w.shutdown();
+    assert(w.start());
     auto batch=std::make_unique<PoseTask[]>(257);
     for(int i=0;i<256;++i) assert(w.submit(batch[i],slot.bones,128,d));
     assert(!w.submit(batch[256],slot.bones,128,d));
