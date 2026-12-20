@@ -4,7 +4,9 @@
 #include "read_ahead.h"
 #include "asset_crc.h"
 #include "lua_ahead.h"
+#include "lua_stage.h"
 #include "material_commands.h"
+#include "material_files.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
@@ -165,7 +167,7 @@ void FastBoot_StartPrewarmAsync() {
                 size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);
                 if (i>=jobs.size()) break;
                 const auto& job=jobs[i];
-                totalBytes.fetch_add(reader.read(job.path,job.offset,job.bytes,active),std::memory_order_relaxed);
+                totalBytes.fetch_add(reader.prefetch(job.path,job.offset,job.bytes,active),std::memory_order_relaxed);
             }
         });
 
@@ -174,7 +176,7 @@ void FastBoot_StartPrewarmAsync() {
         uint64_t mb = totalBytes.load() / (1024 * 1024);
         g_stats.prewarmed_mb.store(mb, std::memory_order_relaxed);
         g_stats.prewarm_ms.store(ms, std::memory_order_relaxed);
-        TurboLog("FastBoot v3: Wave-1 pre-warmed %llu MB (critical CEF/DLL/VPK) on E-cores in %.0f ms (%d threads, SkipBootWS=%d)",
+        TurboLog("FastBoot | requested %llu MiB of CEF, modules, VPKs and menu files in %.0f ms (%d threads, SkipBootWS=%d)",
                  (unsigned long long)mb, ms, kWorkers, g_cfg.enable_skip_startup_workshop ? 1 : 0);
 
         // Wave 2 (IDLE priority, only if user actually mounts local Workshop GMAs at boot):
@@ -1487,12 +1489,14 @@ static void Hook_CacheUsedMaterials(void* self) {
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
+        matfiles::Window files(g_cfg.enable_filesystem_cache && g_fastJoinWorkshopDoneTick.load() &&
+                               !g_hud.dl_pending.load() && !g_hud.dl_active.load());
         g_origCacheUsedMaterials(self);
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         g_fastJoinSessionMatSkips.fetch_add(static_cast<uint32_t>(ms + 0.5), std::memory_order_relaxed);
-        TurboLog("FastJoin [%s]: CMaterialSystem::CacheUsedMaterials() completed safely in %.0f ms.",
-                 FastJoinModeName(g_cfg.fastjoin_mode), ms);
+        TurboLog("FastJoin [%s]: CacheUsedMaterials %.0f ms | metadata=%u reused=%u",
+                 FastJoinModeName(g_cfg.fastjoin_mode),ms,files.probes,files.hits);
         return;
     }
     g_origCacheUsedMaterials(self);
@@ -1607,7 +1611,7 @@ void FastJoin_TouchLuaActivity() {
     g_hud.last_active_tick.store(now, std::memory_order_relaxed);
 }
 
-void FastJoin_OnConnectStart() {
+void FastJoin_OnConnectStart(const char* address) {
     if (!g_cfg.enable_fast_join) return;
     if (FastJoin_IsInProgress()) {
         g_hud.last_active_tick.store(GetTickCount64(), std::memory_order_relaxed);
@@ -1625,6 +1629,7 @@ void FastJoin_OnConnectStart() {
     g_fastJoinLuaInitTick.store(0, std::memory_order_relaxed);
     g_fastJoinSpawnedTick.store(0, std::memory_order_relaxed);
     g_fastJoinSessionMatSkips.store(0, std::memory_order_relaxed);
+    g_stats.lua_spec_unpacked.store(0, std::memory_order_relaxed);
     g_fastJoinSessionBurstBase.store(g_stats.fastjoin_workshop_bursts.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_fastJoinInProgress.store(true, std::memory_order_release);
     g_hud.in_world.store(false, std::memory_order_release);
@@ -1638,77 +1643,31 @@ void FastJoin_OnConnectStart() {
     // Ensure latest cl_downloadfilter / fps_max_menu CVars are active before connect!
     EnginePatch_RequestApplyCVars();
 
-    WorkshopTurbo_StartLocalPrewarm();
+    const bool remember=g_cfg.remember_join_files;
+    const uint64_t server=remember && address ? joinplan::key(address) : 0;
+    joinplan::recorder.begin(server,remember);
+    WorkshopTurbo_StartLocalPrewarm(server,remember);
     // Read recent Lua pages concurrently with the initial connection handshake.
     const auto epoch=g_luaAhead.reset();
     const bool decode=g_cfg.enable_parallel_lua_unpack;
-    std::thread([epoch,decode]() {
-        LARGE_INTEGER freq{}, t0{}, t1{};
-        QueryPerformanceFrequency(&freq);
-        QueryPerformanceCounter(&t0);
-
-        std::wstring luaDir(g_moduleDir);
-        for (int i = 0; i < 2; ++i) {
-            size_t pos = luaDir.find_last_of(L"\\/");
-            if (pos != std::wstring::npos) luaDir.resize(pos);
-        }
-        luaDir += L"\\garrysmod\\cache\\lua";
-
-        struct LuaFileEntry { std::wstring name; uint64_t mtime; };
-        std::vector<LuaFileEntry> files;
-        files.reserve(4096);
-
-        WIN32_FIND_DATAW fd{};
-        auto active=[&]{ return g_luaAhead.gen.load()==epoch && FastJoin_IsInProgress() &&
-                                !g_fastJoinLuaInitTick.load(std::memory_order_acquire); };
-        HANDLE hFind=FindFirstFileExW((luaDir+L"\\*.lua").c_str(),FindExInfoBasic,&fd,
-                                    FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
-        if (hFind!=INVALID_HANDLE_VALUE) {
-            do {
-                if (!active()) break;
-                if (fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) continue;
-                const auto mt=(uint64_t(fd.ftLastWriteTime.dwHighDateTime)<<32)|fd.ftLastWriteTime.dwLowDateTime;
-                files.push_back({fd.cFileName,mt});
-            } while (FindNextFileW(hFind,&fd));
-            FindClose(hFind);
-        }
-        if (!active() || files.empty()) return;
-        const auto n=std::min<size_t>(5000,files.size());
-        std::partial_sort(files.begin(),files.begin()+n,files.end(),
-            [](const auto& a,const auto& b){ return a.mtime>b.mtime; });
-        std::atomic<size_t> nextIdx{0};
-        std::atomic<uint64_t> warmedCount{0},decoded{0};
-        const auto mask=EnginePatch_GetBgMask();
-        auto threads=ahead::workers(6,[&] {
-            if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
-            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
-            uint8_t buf[65536];
-            while (active()) {
-                auto i=nextIdx.fetch_add(1,std::memory_order_relaxed);
-                if (i>=n) break;
-                auto full=luaDir+L"\\"+files[i].name;
-                HANDLE h=CreateFileW(full.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
-                                     nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
-                if (h==INVALID_HANDLE_VALUE) continue;
-                DWORD rd=0;
-                const bool ok=ReadFile(h,buf,sizeof(buf),&rd,nullptr) && rd;
-                CloseHandle(h);
-                if (!ok) continue;
-                ++warmedCount;
-                if (decode && rd<sizeof(buf) && active()) {
-                    try { if (g_luaAhead.stage(epoch,buf,rd)) ++decoded; } catch (...) {}
-                }
-            }
-        });
-        if (g_luaAhead.gen.load()!=epoch) return;
-
-        QueryPerformanceCounter(&t1);
-        double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
-        uint64_t cnt = warmedCount.load(std::memory_order_relaxed);
-        g_stats.fastjoin_lua_prewarmed.store(cnt, std::memory_order_relaxed);
-        TurboLog("FastJoin | cache/lua files=%llu decoded=%llu time=%.0f ms workers=%u",
-                 (unsigned long long)cnt, decoded.load(), ms, threads);
-    }).detach();
+    try {
+        std::thread([epoch,decode,server,remember] {
+            try {
+                auto active=[&] {
+                    return g_luaAhead.gen.load()==epoch && FastJoin_IsInProgress() &&
+                           !g_fastJoinLuaInitTick.load(std::memory_order_acquire);
+                };
+                const auto root=joinplan::gameRoot(g_moduleDir);
+                auto plan=remember ? joinplan::select(joinplan::read(joinplan::historyPath(root)),server)
+                                   : joinplan::Plan{};
+                auto r=joinplan::prepareLua(root,plan,g_luaAhead,epoch,decode,EnginePatch_GetBgMask(),active);
+                if (g_luaAhead.gen.load()!=epoch || !r.threads) return;
+                g_stats.fastjoin_lua_prewarmed.store(r.files,std::memory_order_relaxed);
+                TurboLog("FastJoin | cache/lua files=%u decoded=%u time=%.1f ms workers=%u planned=%zu",
+                         r.files,r.decoded,r.ms,r.threads,r.planned);
+            } catch (...) {}
+        }).detach();
+    } catch (...) {}
 }
 
 void FastJoin_OnWorkshopDone() {
@@ -1719,7 +1678,7 @@ void FastJoin_OnWorkshopDone() {
         WorkshopTurbo_StartPreLoadPrewarm();
 }
 
-void FastJoin_OnFirstWorldFrame() {
+static void FinishJoin(bool firstFrame) {
     // Guard against firing on the previous map's last frame during map-to-map reconnect!
     if (g_fastJoinLuaInitTick.load(std::memory_order_acquire) == 0) return;
     if (!g_fastJoinInProgress.exchange(false, std::memory_order_acq_rel)) return;
@@ -1745,20 +1704,27 @@ void FastJoin_OnFirstWorldFrame() {
     uint64_t bursts = g_stats.fastjoin_workshop_bursts.load(std::memory_order_relaxed)
                     - g_fastJoinSessionBurstBase.load(std::memory_order_relaxed);
 
-    if (tConn > 0 && now >= tConn) {
+    if (firstFrame && tConn > 0 && now >= tConn) {
         double totalSec    = double(now - tConn) / 1000.0;
         double wsSec       = (tWs >= tConn) ? double(tWs - tConn) / 1000.0 : 0.0;
         double preLuaSec   = (tLua >= tConn) ? double(tLua - tConn) / 1000.0 : 0.0;
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+            "[GModTurbo v6.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop ready: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
     }
     WorkshopTurbo_StopPrewarm();
+    if (firstFrame) joinplan::recorder.finish();
+    else {
+        joinplan::recorder.begin(0,false);
+        TurboLog("FastJoin | Lua startup timeout, no world frame recorded");
+    }
 }
+
+void FastJoin_OnFirstWorldFrame() { FinishJoin(true); }
 
 // ---------------------------------------------------------------------------
 // SQLite WAL Turbo (v4.4: cl.db / mn.db / sv.db)
@@ -3235,7 +3201,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                 g_lua_gc(clientL,kLUA_GCRESTART,0);
                 TurboLog("FastJoin: client automatic GC resumed at cycle %u.",cyc);
             }
-            if (timeout && !spawnTick) FastJoin_OnFirstWorldFrame();
+            if (timeout && !spawnTick) FinishJoin(false);
         } else if (g_cfg.enable_frame_budget_gc) {
             frame::Scope timer(frame::Gc);
             LARGE_INTEGER now{};
@@ -4031,6 +3997,12 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         FileSystemTurbo_TryHook();
         ServerBrowserTurbo_TryHook();
 
+        if (joinplan::recorder.ready()) {
+            try {
+                if (!joinplan::recorder.flush(joinplan::historyPath(joinplan::gameRoot(g_moduleDir))))
+                    TurboLog("FastJoin | Could not save file list");
+            } catch (...) {}
+        }
         bool fastBootPhase = (GetTickCount64() - startMs) < 8000ULL;
         bool curInGame = g_inGameClientActive.load(std::memory_order_relaxed);
         bool stateChanged = (curInGame != prevInGame);
@@ -4078,6 +4050,10 @@ void EnginePatch_Init() {
     frame::owner.store(g_mainThreadId);
     DetectCpuTopology();
     g_prewarmECoreMask = g_topo.eCoreMask;
+    // Overlap file reads with the remaining engine setup and interface discovery.
+    if (g_cfg.enable_fast_boot) {
+        try { FastBoot_StartPrewarmAsync(); } catch (...) {}
+    }
 
     if (g_cfg.high_process_priority) {
         SetPriorityClass(GetCurrentProcess(), HIGH_PRIORITY_CLASS);

@@ -184,7 +184,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 8.0-dev.6 Configuration (auto-generated)\n"
+        "; GModTurbo x64 8.0-dev.7 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -196,6 +196,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "SkipStartupWorkshop=1\n\n"
         "[FastJoin]\n"
         "EnableFastJoin=1\n"
+        "RememberJoinFiles=1\n"
         "EnableFastDisconnect=1\n"
         "EnableFastQuit=1\n"
         "EnableParallelLuaUnpack=1\n"
@@ -375,6 +376,7 @@ void TurboLoadConfig() {
     g_cfg.enable_async_asset_load     = ini.GetBool("FastBoot",  "EnableAsyncAssetLoad", true);
     g_cfg.enable_skip_startup_workshop= ini.GetBool("FastBoot",  "SkipStartupWorkshop", true);
 
+    g_cfg.remember_join_files         = ini.GetBool("FastJoin",  "RememberJoinFiles", true);
     g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
     g_cfg.enable_fast_disconnect      = ini.GetBool("FastJoin",  "EnableFastDisconnect", true);
     g_cfg.enable_fast_quit            = ini.GetBool("FastJoin",  "EnableFastQuit", true);
@@ -418,6 +420,7 @@ void TurboSaveConfig() {
     wBool(L"FastBoot",  L"EnablePageCachePrewarm", g_cfg.enable_fast_boot);
     wBool(L"FastBoot",  L"EnableAsyncAssetLoad",   g_cfg.enable_async_asset_load);
     wBool(L"FastBoot",  L"SkipStartupWorkshop",    g_cfg.enable_skip_startup_workshop);
+    wBool(L"FastJoin",  L"RememberJoinFiles", g_cfg.remember_join_files);
     wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
     wBool(L"FastJoin",  L"EnableFastDisconnect",   g_cfg.enable_fast_disconnect);
     wBool(L"FastJoin",  L"EnableFastQuit",         g_cfg.enable_fast_quit);
@@ -526,7 +529,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 8.0-dev.6 | Parallel scene preparation");
+    TurboLog("GModTurbo x64 8.0-dev.7 | Parallel scene preparation and repeat joins");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -587,11 +590,6 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
 
     EnginePatch_Init();
 
-    // Start FastBoot v2 zero-contention E-core NVMe prewarmer AFTER DXVK load & CPU topology detection
-    // so d3d9_dxvk.dll loads without I/O contention and prewarm workers stay strictly on E-cores!
-    if (g_cfg.enable_fast_boot) {
-        FastBoot_StartPrewarmAsync();
-    }
     TurboLogFlush();
     return TRUE;
 }

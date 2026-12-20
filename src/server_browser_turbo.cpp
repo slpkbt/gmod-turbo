@@ -1749,8 +1749,9 @@ static int Lua_IsTurboEnabled(void* L) {
 }
 
 // #6: OnConnectStart()
-static int Lua_OnConnectStart(void*) {
-    FastJoin_OnConnectStart();
+static int Lua_OnConnectStart(void* L) {
+    const char* address=l_gettop(L)>0 ? l_tolstring(L,1,nullptr) : nullptr;
+    FastJoin_OnConnectStart(address);
     return 0;
 }
 
@@ -1888,14 +1889,30 @@ local function PatchLoadingPanel(lp)
     lp._gtFastJoinPatched = true
 
     local origActivate = lp.OnActivate
+    local existsCache = {}
+    local lastDlCheck = 0
+    local lastStatusIpc = 0
+    local lastRawStatus
     function lp:OnActivate()
+        existsCache, lastDlCheck, lastStatusIpc, lastRawStatus = {}, 0, 0, nil
+        self.OldStatus = nil
         if fnFastJoin() then fnOnConnect() end
         if origActivate then return origActivate(self) end
     end
 
-    local existsCache = {}
-    local lastDlCheck = 0
-    local lastStatusIpc = 0
+    -- Keep the original formatting, translation and notifications. Skip
+    -- unchanged strings before the panel repeatedly applies Lua patterns.
+    local origCheck = lp.CheckForStatusChanges
+    if origCheck and GetLoadStatus then
+        function lp:CheckForStatusChanges()
+            if fnFastJoin() then
+                local raw = GetLoadStatus()
+                if raw == lastRawStatus then return end
+                lastRawStatus = raw
+            end
+            return origCheck(self)
+        end
+    end
     local origStatusChanged = lp.StatusChanged
 
     function lp:FileNeedsDownload(filename)
@@ -1943,7 +1960,7 @@ if JoinServer then
     local origJoinServer = JoinServer
     function JoinServer(addr)
         if fnFastJoin() then
-            fnOnConnect()
+            fnOnConnect(addr)
             if GetLoadPanel then PatchLoadingPanel(GetLoadPanel()) end
         end
         return origJoinServer(addr)

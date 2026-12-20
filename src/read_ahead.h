@@ -18,6 +18,39 @@ constexpr DWORD chunk = 256 * 1024;
 class Reader {
     std::unique_ptr<unsigned char[]> buffer{new (std::nothrow) unsigned char[chunk]};
 public:
+    // Windows can populate file-backed pages without copying the entire
+    // file through a user buffer. Never touch mapped data in this process.
+    // Return bytes requested, not a claim about physical cache residency.
+    template<class Active>
+    uint64_t prefetch(const std::wstring& path,uint64_t offset,uint64_t bytes,Active active) {
+        struct Range {void* address; SIZE_T length;};
+        using Prefetch=BOOL(WINAPI*)(HANDLE,ULONG_PTR,Range*,ULONG);
+        static const auto request=reinterpret_cast<Prefetch>(
+            GetProcAddress(GetModuleHandleW(L"kernel32.dll"),"PrefetchVirtualMemory"));
+        if (!request || bytes<MiB || bytes>8*MiB || (offset&65535))
+            return read(path,offset,bytes,active);
+        if (!active()) return 0;
+        HANDLE file=CreateFileW(path.c_str(),GENERIC_READ,
+            FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+        if (file==INVALID_HANDLE_VALUE) return 0;
+        LARGE_INTEGER size{};
+        bool ok=false;
+        if (GetFileSizeEx(file,&size) && size.QuadPart>0 && uint64_t(size.QuadPart)>offset) {
+            bytes=std::min(bytes,uint64_t(size.QuadPart)-offset);
+            auto map=CreateFileMappingW(file,nullptr,PAGE_READONLY,0,0,nullptr);
+            if (map) {
+                auto ptr=MapViewOfFile(map,FILE_MAP_READ,DWORD(offset>>32),DWORD(offset),SIZE_T(bytes));
+                if (ptr) {
+                    Range r{ptr,SIZE_T(bytes)};
+                    ok=active() && request(GetCurrentProcess(),1,&r,0);
+                    UnmapViewOfFile(ptr);
+                }
+                CloseHandle(map);
+            }
+        }
+        CloseHandle(file);
+        return ok ? bytes : read(path,offset,bytes,active);
+    }
     template<class Active>
     uint64_t read(const std::wstring& path, uint64_t offset, uint64_t bytes, Active active) {
         if (!buffer || !bytes || !active()) return 0;
@@ -64,6 +97,11 @@ inline std::vector<Span> bootPlan(const std::wstring& root) {
         add(root+L"\\garrysmod\\"+name);
     for (auto name:{L"hl2_misc_dir.vpk",L"hl2_textures_dir.vpk",L"hl2_sound_misc_dir.vpk",
         L"content_hl2_dir.vpk",L"content_cstrike_dir.vpk"}) add(root+L"\\sourceengine\\"+name);
+    for (auto name:{L"lua\\menu\\menu.lua",L"lua\\menu\\mainmenu.lua",L"lua\\menu\\loading.lua",
+        L"lua\\includes\\init.lua",L"html\\menu.html",L"html\\loading.html",
+        L"html\\js\\lua.js",L"html\\js\\ngLocalize.js",L"resource\\clientscheme.res",
+        L"resource\\sourcescheme.res",L"gameinfo.txt"})
+        add(root+L"\\garrysmod\\"+name);
     // Make headers available first. Spread the large CEF tail across workers.
     std::stable_sort(jobs.begin(),jobs.end(),[](const Span& a,const Span& b){return a.offset<b.offset;});
     return jobs;
