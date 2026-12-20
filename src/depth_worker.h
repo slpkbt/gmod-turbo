@@ -1,7 +1,7 @@
 // One private depth buffer. Main is the only producer and consumer.
-// Idle -> Running -> Projected -> Ready -> Idle. Never block a draw on this worker.
+// Idle -> Running -> Projected -> Rasterized -> Ready -> Idle. Never block a draw on this worker.
 class DepthWorker {
-    enum State { Idle, Running, Projected, Ready };
+    enum State { Idle, Running, Projected, Rasterized, Ready };
     std::atomic<State> state{Idle};
     std::atomic<bool> stopping{false};
     HANDLE wake=nullptr;
@@ -13,7 +13,7 @@ class DepthWorker {
     unsigned attempts=0, used=0, cooldown=0;
     bool initialized=false;
 
-    bool projectionUsed=false;
+    bool projectionUsed=false,depthTaken=false;
     bool matches(const HiZState& dest, uint64_t map, unsigned workers) const {
         return map==generation && workers+1==slices && view.useAVX2==dest.useAVX2 &&
             dest.w==view.w && dest.h==view.h && dest.mipW==view.mipW && dest.mipH==view.mipH &&
@@ -85,6 +85,9 @@ class DepthWorker {
                 else RasterizeBand_SSE2(y0,y1,0,false,view,&range,1,false);
                 BuildMipBand(y0,y1,view);
             }
+            // Both buffers are immutable now. A draw may import depth while
+            // the worker evaluates bounds, without a second raster pass.
+            state.store(Rasterized,std::memory_order_release);
             models.evaluate(view);
             props.evaluate(view);
             state.store(Ready,std::memory_order_release);
@@ -110,8 +113,8 @@ public:
             if (cooldown) return false;
         }
         const State old=state.load(std::memory_order_acquire);
-        if (old==Running || old==Projected) return false;
-        if (old==Ready && generation==map && slices==workers+1 && view.w==src.w &&
+        if (old==Running || old==Projected || old==Rasterized) return false;
+        if (old==Ready && !depthTaken && generation==map && slices==workers+1 && view.w==src.w &&
             view.h==src.h && view.useAVX2==src.useAVX2 &&
             !std::memcmp(&view.mat,&camera,sizeof(camera))) return false;
         for (auto& row:camera.m) for (float v:row) if (!std::isfinite(v)) return false;
@@ -128,7 +131,7 @@ public:
         view.useAVX2=src.useAVX2;
         view.mat=camera;
         slices=workers+1;
-        projectionUsed=false;
+        projectionUsed=depthTaken=false;
         models.capture(g_models);
         props.capture(g_propModels);
         state.store(Running,std::memory_order_release);
@@ -140,7 +143,7 @@ public:
     bool ready() const { return state.load(std::memory_order_acquire)==Ready; }
     bool copyProjection(const HiZState& dest,uint64_t map,unsigned workers,ProjectedRange& out) {
         const State cur=state.load(std::memory_order_acquire);
-        if ((cur!=Projected && cur!=Ready) || projectionUsed || !matches(dest,map,workers)) return false;
+        if ((cur!=Projected && cur!=Rasterized && cur!=Ready) || depthTaken || projectionUsed || !matches(dest,map,workers)) return false;
         // Both kernels only read range until the owner publishes another job.
         try { out=range; } catch (...) { return false; }
         projectionUsed=true;
@@ -149,17 +152,20 @@ public:
         return true;
     }
     bool consume(HiZState& dest, uint64_t map, unsigned workers) {
-        if (!ready()) return false;
+        const auto stage=state.load(std::memory_order_acquire);
+        if (depthTaken || (stage!=Ready && stage!=Rasterized)) return false;
         bool valid=matches(dest,map,workers);
         if (valid) {
             std::memcpy(dest.invW,view.invW,sizeof(float)*dest.w*dest.h);
             std::memcpy(dest.mipMin,view.mipMin,sizeof(float)*dest.mipW*dest.mipH);
             if (!projectionUsed) ++used;
-            const auto merged=models.merge(g_models)+props.merge(g_propModels);
+            depthTaken=true;
+            const auto merged=stage==Ready ? models.merge(g_models)+props.merge(g_propModels) : 0;
+            if (stage==Rasterized) frame::depthOverlap.fetch_add(1,std::memory_order_relaxed);
             frame::earlyBoxes.fetch_add(merged,std::memory_order_relaxed);
             frame::depthHits.fetch_add(1,std::memory_order_relaxed);
         }
-        state.store(Idle,std::memory_order_release);
+        if (stage==Ready) state.store(Idle,std::memory_order_release);
         return valid;
     }
     void shutdown() {

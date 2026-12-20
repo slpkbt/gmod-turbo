@@ -204,8 +204,14 @@ static void checkBoneHook() {
     assert(Hook_SetupBones(&ent,pose,128,1,0));
     assert(setups==1);
     ent.pos.y=7.25f;
+    frame::parallel=1;
+    PreparePose(&ent,ent.pos,g_renderFrame.load());
+    assert(!storage[HashPtr(&ent)].busy.load());
     frame::parallel=0;
     assert(Hook_SetupBones(&ent,serial,128,1,0));
+    auto& slot=slots[HashPtr(&ent)];
+    assert(slot.wantsPose(g_renderFrame.load()+12));
+    assert(!slot.wantsPose(g_renderFrame.load()+13));
     frame::parallel=1;
     PreparePose(&ent,ent.pos,g_renderFrame.load());
     auto& job=storage[HashPtr(&ent)];

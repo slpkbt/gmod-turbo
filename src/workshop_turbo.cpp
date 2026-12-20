@@ -2020,7 +2020,7 @@ void WorkshopTurbo_StartLocalPrewarm() {
                     GetTickCount64()-started<4500 && FastJoin_IsInProgress();
             };
             std::atomic<unsigned> next{0};
-            std::atomic<uint64_t> bytes{0};
+            std::atomic<uint64_t> bytes{0},wardrobe{0};
             auto actual=ahead::workers(3,[&] {
                 if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
                 SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
@@ -2030,7 +2030,14 @@ void WorkshopTurbo_StartLocalPrewarm() {
                     ahead::Reader reader;
                     while (active()) {
                         auto i=next.fetch_add(1);
-                        if (i>=std::size(ahead::localAssets)) break;
+                        if (i==std::size(ahead::localAssets)) {
+                            MEMORYSTATUSEX mem{};
+                            mem.dwLength=sizeof(mem);
+                            if (GlobalMemoryStatusEx(&mem) && mem.ullAvailPhys>=4096*ahead::MiB)
+                                wardrobe.store(ahead::warmWardrobe(reader,root,active));
+                            break;
+                        }
+                        if (i>std::size(ahead::localAssets)) break;
                         auto dir=ahead::localAssets[i];
                         ahead::warmDirectory(reader,root+dir.path,dir,active);
                         bytes.fetch_add(ahead::localAssets[i].bytes-dir.bytes);
@@ -2039,8 +2046,8 @@ void WorkshopTurbo_StartLocalPrewarm() {
                 SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
             });
             if (g_localReadGen.load()==gen)
-                TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u",
-                    bytes.load()/ahead::MiB,GetTickCount64()-started,actual);
+                TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu",
+                    bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB);
         }).detach();
     } catch (...) {}
 }

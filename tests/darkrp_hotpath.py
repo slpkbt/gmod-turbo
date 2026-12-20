@@ -195,3 +195,28 @@ local v,n=util.CRC(big,nil)
 assert(v=='original' and n==1)
 """)
 print("Large asset routing, unavailable native worker and incompatible checksum passed")
+
+idle=LuaRuntime()
+idle.execute("""
+now,dt,loads=0,.03,0
+SysTime=function() return now end
+FrameNumber=function() return 1 end
+RealFrameTime=function() return dt end
+hook={Call=function() end,Add=function(k,id,f) hook[k]=f end,Remove=function(k) hook[k]=nil end}
+util={PrecacheModel=function() loads=loads+1 now=now+.01 end}
+RPExtraTeams={{model={'a','b','a'}}}
+""")
+assert idle.execute(script("kSpawnExtrasScript"))=="1"
+idle.execute("""
+for i=1,100 do hook.Think() end
+now=10
+for i=1,100 do hook.Think() end
+assert(loads==0)
+dt=.005
+for i=1,100 do hook.Think() end
+assert(loads==1)
+now=11
+hook.Think()
+assert(loads==2 and not hook.Think)
+""")
+print("Model loading waits for spare frames, backs off and drains passed")

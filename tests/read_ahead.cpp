@@ -20,6 +20,11 @@ int main(int argc,char** argv) {
     if (argc!=2) return 0;
     std::wstring root;
     for (const char* p=argv[1];*p;++p) root+=wchar_t(*p);
+    assert(wardrobeName(L"12345.dat") && !wardrobeName(L"../12.dat") && !wardrobeName(L"12345.txt"));
+    assert(!warmWardrobe(reader,root,[]{return false;}));
+    auto total=warmWardrobe(reader,root,yes);
+    assert(total<=192*MiB);
+    printf("wardrobe %llu bytes\n",total);
     auto plan=bootPlan(root);
     std::set<std::wstring> games;
     uint64_t prev=0,sum=0;

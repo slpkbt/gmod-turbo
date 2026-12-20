@@ -5,6 +5,7 @@
 #include <cstdint>
 #include <memory>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -77,6 +78,60 @@ unsigned workers(unsigned count, Task task) {
     task();
     for (auto& t:threads) t.join();
     return unsigned(threads.size())+1;
+}
+
+// Pair recently rebuilt model archives with their local Workshop inputs.
+// Only warm pages, never mount a file or assume it is current or trusted.
+inline bool wardrobeName(std::wstring_view name) {
+    if (name.size()<9 || name.size()>16 || !name.ends_with(L".dat")) return false;
+    auto id=name.substr(0,name.size()-4);
+    return id.front()!=L'0' && id.find_first_not_of(L"0123456789")==id.npos;
+}
+template<class Active>
+uint64_t warmWardrobe(Reader& reader,const std::wstring& root,Active active) {
+    const auto dir=root+L"\\garrysmod\\data\\shkola\\wardrobe";
+    auto plain=[](const std::wstring& p){
+        auto a=GetFileAttributesW(p.c_str());
+        return a!=INVALID_FILE_ATTRIBUTES && !(a&FILE_ATTRIBUTE_REPARSE_POINT);
+    };
+    if (!active() || !plain(dir)) return 0;
+    struct Item { std::wstring name; uint64_t time; };
+    std::vector<Item> files;
+    WIN32_FIND_DATAW fd{};
+    HANDLE h=FindFirstFileW((dir+L"\\*.dat").c_str(),&fd);
+    if (h==INVALID_HANDLE_VALUE) return 0;
+    struct Guard {HANDLE h; ~Guard(){FindClose(h);}} guard{h};
+    do {
+        if (!active() || files.size()>=4096) break;
+        if (!wardrobeName(fd.cFileName) || fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) ||
+            fd.nFileSizeHigh || fd.nFileSizeLow>30*MiB) continue;
+        auto t=fd.ftLastWriteTime;
+        files.push_back({fd.cFileName,(uint64_t(t.dwHighDateTime)<<32)|t.dwLowDateTime});
+    } while (FindNextFileW(h,&fd));
+    std::sort(files.begin(),files.end(),[](auto& a,auto& b){return a.time>b.time;});
+    auto steam=root;
+    for(int i=0;i<2;i++) {
+        auto j=steam.find_last_of(L"\\/");
+        if(j==steam.npos) return 0;
+        steam.resize(j);
+    }
+    uint64_t bytes=0;
+    constexpr uint64_t cap=192*MiB;
+    for(size_t i=0;i<files.size() && i<16 && bytes<cap && active();i++) {
+        auto& name=files[i].name;
+        auto folder=steam+L"\\workshop\\content\\4000\\"+name.substr(0,name.size()-4);
+        if (plain(folder)) {
+            HANDLE src=FindFirstFileW((folder+L"\\*.gma").c_str(),&fd);
+            if (src!=INVALID_HANDLE_VALUE) {
+                Guard source{src};
+                if (!(fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) &&
+                    !fd.nFileSizeHigh && fd.nFileSizeLow<=30*MiB)
+                    bytes+=reader.read(folder+L"\\"+fd.cFileName,0,std::min<uint64_t>(cap-bytes,fd.nFileSizeLow),active);
+            }
+        }
+        bytes+=reader.read(dir+L"\\"+name,0,std::min<uint64_t>(cap-bytes,30*MiB),active);
+    }
+    return bytes;
 }
 
 struct Directory { const wchar_t* path; uint64_t bytes; unsigned files; };

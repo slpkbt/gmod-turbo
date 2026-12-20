@@ -287,6 +287,11 @@ struct BoneCacheSlot {
     Matrix3x4 primary[kMaxCachedBones];
     Matrix3x4* bones = primary;
     PoseTask* pose = nullptr;
+    // Speculate only after a draw actually requested a translated cache hit.
+    uint64_t lastDemand = ~uint64_t(0);
+    bool wantsPose(uint64_t pass) const {
+        return pass>=lastDemand && pass-lastDemand<=12;
+    }
 };
 
 static BoneCacheSlot* g_boneCache = nullptr;
@@ -334,7 +339,7 @@ static void PreparePose(void* rend, const Vec3& org, uint64_t pass) {
     const auto key = HashPtr(rend);
     auto& slot = g_boneCache[key];
     if (slot.lock.test_and_set(std::memory_order_acquire)) return;
-    if (slot.renderable == rend && slot.numBones >= 32 && pass-slot.lastFrame < 4) {
+    if (slot.renderable == rend && slot.numBones >= 32 && slot.wantsPose(pass) && pass-slot.lastFrame < 4) {
         Vec3 d{org.x-slot.lastOrigin.x,org.y-slot.lastOrigin.y,org.z-slot.lastOrigin.z};
         const float sq = d.x*d.x + d.y*d.y + d.z*d.z;
         if (sq>=1 && sq<4096) {
@@ -420,6 +425,7 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
                 g_stats.bones_cached_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
             } else if (movedSq < (64.0f * 64.0f)) {
+                slot.lastDemand=curFrame;
                 if (slot.pose && g_cfg.parallel_scene && frame::mode() &&
                     slot.pose->copy(pBoneToWorldOut,nMaxBones,{mx,my,mz})) {
                     frame::poseHits.fetch_add(1,std::memory_order_relaxed);
@@ -438,6 +444,7 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
     if (ok) {
         if (!slot.lock.test_and_set(std::memory_order_acquire)) {
             if (slot.pose) slot.pose->invalidate(slot.bones,slot.primary);
+            if (slot.renderable!=renderable) slot.lastDemand=~uint64_t(0);
             slot.renderable = renderable;
             slot.lastFrame  = curFrame;
             slot.numBones   = nMaxBones;
