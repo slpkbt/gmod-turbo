@@ -325,6 +325,7 @@ void TurboLoadConfig() {
     g_cfg.skip_skybox_lua_pass        = ini.GetBool("DeepTurbo", "SkipSkyboxLuaPass", true);
     g_cfg.enable_model_prewarm        = ini.GetBool("DeepTurbo", "EnableModelPrewarm", true);
 
+    g_cfg.pin_visibility_workers      = ini.GetBool("CPU", "PinVisibilityWorkers", false);
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
     g_cfg.enable_hybrid_affinity      = ini.GetBool("CPU",       "HybridPCoreAffinity", true);

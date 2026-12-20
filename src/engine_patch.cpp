@@ -545,7 +545,10 @@ static void PinThreadToPCores(DWORD tid, int priority, uint32_t idealCoreSlot) {
     CloseHandle(h);
 }
 
-DWORD_PTR EnginePatch_GetHiZWorkerMask()  { return g_topo.workerPCoreMask ? g_topo.workerPCoreMask : g_topo.allMask; }
+DWORD_PTR EnginePatch_GetHiZWorkerMask() {
+    if (!g_cfg.enable_hybrid_affinity || !g_cfg.pin_visibility_workers) return 0;
+    return g_topo.workerPCoreMask ? g_topo.workerPCoreMask : g_topo.allMask;
+}
 DWORD_PTR EnginePatch_GetBgMask()         { return g_topo.bgMask ? g_topo.bgMask : g_topo.allMask; }
 uint32_t  EnginePatch_GetHiZWorkerCount() { return g_topo.hizWorkerCount; }
 bool      EnginePatch_HasAVX2()           { return g_topo.hasAVX2; }

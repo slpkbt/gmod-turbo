@@ -48,12 +48,21 @@ int main(int argc, char** argv) {
     void* fs[]{nullptr,vt};
     g_pFileSystem = fs;
     g_hiz.w=256; g_hiz.h=144; g_hiz.mipW=64; g_hiz.mipH=36; g_hiz.maxTris=4096;
-    g_hiz.useAVX2=EnginePatch_HasAVX2() && argc < 4;
+    g_hiz.useAVX2=EnginePatch_HasAVX2() && (argc < 4 || strcmp(argv[3], "sse") != 0);
     assert(!LoadBspOccluders(nullptr));
     if (argc < 2 || !LoadBspOccluders(argv[1])) return 2;
     unsigned workers = argc > 2 ? unsigned(atoi(argv[2])) : 4;
     if (workers>4) return 3;
-    g_jobPool.Start(workers,0);
+    // Optional inter-frame delay, worker mask and caller mask for testing
+    // wakeup cost separately from throughput with a warm pool.
+    const int delayUs = argc > 4 ? atoi(argv[4]) : 0;
+    const auto mask = argc > 5 ? strtoull(argv[5],nullptr,16) : 0;
+    const auto callerMask = argc > 6 ? strtoull(argv[6],nullptr,16) : 0;
+    if (callerMask && !SetThreadAffinityMask(GetCurrentThread(),callerMask)) return 4;
+    HANDLE timer = delayUs > 0 ? CreateWaitableTimerExW(nullptr,nullptr,2,TIMER_ALL_ACCESS) : nullptr;
+    if (delayUs > 0 && !timer) return 5;
+    const int iterations = timer ? 360 : 1800;
+    g_jobPool.Start(workers,mask);
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     frame::enabled=true;
@@ -63,6 +72,8 @@ int main(int argc, char** argv) {
     for (int i=32;i<512;i++) policy.record(false,100);
     for (int i=0;i<32;i++) policy.record(policy.choose(),policy.choose()?55:100);
     assert(policy.choose());
+    for (int i=0; i<3; ++i) policy.record(true,300);
+    assert(!policy.choose());
     for(int i=0;i<180;i++) {
         auto mat=view(i);
         frame::parallel=0;
@@ -101,27 +112,34 @@ int main(int argc, char** argv) {
         }
     }
     for (int mode : {0,2,1}) {
-    frame::parallel=mode;
-    frame::parallelFrames=0;
-    frame::bandFrames=0;
-    for(auto& t : frame::totals) t=0;
-    d.ms.clear();
-    size_t active=0;
-    for (int i=0;i<1800;++i) {
-        auto mat = view(i%180);
-        auto start=frame::now();
-        RasterizeHiZFrame(mat);
-        d.ms.push_back((frame::now()-start)*1000.0/freq.QuadPart);
-        assert(g_hiz.frameValid);
-        if(i<180) for (float z:g_hiz.invW) active+=z>0;
+        frame::parallel=mode;
+        frame::parallelFrames=0;
+        frame::bandFrames=0;
+        for(auto& t : frame::totals) t=0;
+        d.ms.clear();
+        size_t active=0;
+        for (int i=0;i<iterations;++i) {
+            if (timer) {
+                LARGE_INTEGER period;
+                period.QuadPart = -10LL * delayUs;
+                assert(SetWaitableTimer(timer,&period,0,nullptr,nullptr,FALSE));
+                assert(WaitForSingleObject(timer,2000)==WAIT_OBJECT_0);
+            }
+            auto mat = view(i%180);
+            auto start=frame::now();
+            RasterizeHiZFrame(mat);
+            d.ms.push_back((frame::now()-start)*1000.0/freq.QuadPart);
+            assert(g_hiz.frameValid);
+            if(i<180) for (float z:g_hiz.invW) active+=z>0;
+        }
+        assert(active>0);
+        d.summarize(0);
+        printf("tris=%zu workers=%u avx=%d pixels=%zu p50=%.2fus p95=%.2fus project=%.2fus join=%.2fus\n",
+            g_hiz.tris.size(),workers,g_hiz.useAVX2,active,d.percentile(50)*1000,d.percentile(95)*1000,
+            frame::totals[frame::Project].load()*1e6/freq.QuadPart/iterations,
+            frame::totals[frame::Join].load()*1e6/freq.QuadPart/iterations);
+        printf("mode=%d parallel frames=%u bands=%u\n",mode,frame::parallelFrames.load(),frame::bandFrames.load());
     }
-    assert(active>0);
-    d.summarize(0);
-    printf("tris=%zu workers=%u avx=%d pixels=%zu p50=%.2fus p95=%.2fus project=%.2fus join=%.2fus\n",
-        g_hiz.tris.size(),workers,g_hiz.useAVX2,active,d.percentile(50)*1000,d.percentile(95)*1000,
-        frame::totals[frame::Project].load()*1e6/freq.QuadPart/1800,
-        frame::totals[frame::Join].load()*1e6/freq.QuadPart/1800);
-    printf("mode=%d parallel frames=%u bands=%u\n",mode,frame::parallelFrames.load(),frame::bandFrames.load());
-    }
+    if (timer) CloseHandle(timer);
     g_jobPool.Shutdown();
 }

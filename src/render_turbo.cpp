@@ -742,12 +742,17 @@ static void ProjectSlice(unsigned slice, unsigned count) {
 struct ProjectionPolicy {
     unsigned step = 0;
     uint64_t serial = 0, parallel = 0;
+    unsigned slowJobs = 0;
     bool preferred = false;
     bool choose() const { return step < 32 ? (step & 1) != 0 : preferred; }
     void record(bool pool, uint64_t ticks) {
         if (step < 32) (pool ? parallel : serial) += ticks;
         if (++step == 32) preferred = parallel * 10 < serial * 9;
-        if (step == 512) { step = 0; serial = parallel = 0; }
+        // A busy machine can change scheduling mid-window. Stop using
+        // the pool after three long dispatches until the next probe.
+        if (step > 32 && pool && ticks * 16 > serial * 2 && ++slowJobs >= 3)
+            preferred = false;
+        if (step == 512) { step = slowJobs = 0; serial = parallel = 0; }
     }
 };
 static ProjectionPolicy g_projectionPolicy;
@@ -1021,6 +1026,7 @@ public:
         stop_.store(false, std::memory_order_release);
         if (numWorkers == 0) return;
 
+        TurboLog("Visibility pool | workers=%u affinity=%llX (0=OS)", numWorkers, (unsigned long long)affinityMask);
         workers_.reserve(numWorkers);
         for (uint32_t i = 0; i < numWorkers; ++i) {
             uint32_t sliceIdx = i + 1; // Slice 0 runs on Main Thread!
