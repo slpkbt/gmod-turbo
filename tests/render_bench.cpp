@@ -247,7 +247,10 @@ static void checkPoses() {
 }
 
 static int setups=0;
-static bool makePose(void*,Matrix3x4* dst,int n,int,float) {
+static double receivedTime;
+static bool makePose(void*,Matrix3x4* dst,int n,int mask,double time) {
+    receivedTime=time;
+    if (!dst) return n==-1 && mask==-1;
     ++setups;
     for(int i=0;i<n;++i) for(int j=0;j<3;++j) for(int k=0;k<4;++k)
         dst[i].m[j][k]=float(i+j+k+setups);
@@ -266,7 +269,15 @@ static void checkBoneHook() {
     g_origSetupBones=makePose;
     assert(g_poses.start());
     Matrix3x4 pose[128], serial[128], parallel[128];
-    assert(Hook_SetupBones(&ent,pose,128,1,0));
+    const double time=12345.6789012345;
+    std::thread native([&]{
+        assert(Hook_SetupBones(&ent,nullptr,-1,-1,time));
+    });
+    native.join();
+    assert(!std::memcmp(&receivedTime,&time,sizeof(time)));
+    const double next=time+0.000000001;
+    assert(Hook_SetupBones(&ent,pose,128,1,next));
+    assert(!std::memcmp(&receivedTime,&next,sizeof(next)));
     assert(setups==1);
     ent.pos.y=7.25f;
     frame::parallel=1;
@@ -352,6 +363,33 @@ int main(int argc, char** argv) {
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     frame::enabled=true;
+    // Measure submission to full result readiness, including OS wakeups.
+    if (argc>3 && !strcmp(argv[3],"depth-ab") && workers==4) {
+        frame::Distribution dt[2];
+        for (int parallel:{0,1,1,0}) {
+            assert(g_depth.start(parallel!=0));
+            for(int i=0;i<1980;++i) {
+                g_hiz.hasRasterMat=false;
+                g_hiz.mat=view(i%180);
+                const auto start=frame::now();
+                assert(g_depth.submit(g_hiz,g_hiz.mat,g_mapGeneration,workers));
+                while (!g_depth.ready()) {
+                    YieldProcessor();
+                    assert(frame::now()-start<2*freq.QuadPart);
+                }
+                if (i>=180) dt[parallel].ms.push_back((frame::now()-start)*1000.0/freq.QuadPart);
+                assert(g_depth.consume(g_hiz,g_mapGeneration,workers));
+            }
+            g_depth.shutdown();
+        }
+        for(int i=0;i<=1;++i) {
+            dt[i].summarize(0);
+            printf("adaptive=%d n=%zu ready p50=%.2fus p95=%.2fus\n",i,dt[i].ms.size(),
+                   dt[i].percentile(50)*1000,dt[i].percentile(95)*1000);
+        }
+        g_jobPool.Shutdown();
+        return 0;
+    }
     ProjectionPolicy policy;
     for (int i=0;i<32;i++) policy.record(policy.choose(),policy.choose()?110:100);
     assert(!policy.choose());
@@ -454,6 +492,19 @@ int main(int argc, char** argv) {
             if(mismatch==1) g_hiz.useAVX2=!g_hiz.useAVX2;
         }
         assert(g_depth.submit(g_hiz,view(2),g_mapGeneration,workers));
+        g_depth.shutdown();
+        printf("assisted projections=%u\n",frame::depthSplit.load());
+        if (workers<4) assert(!frame::depthSplit.load());
+        assert(g_depth.start(false));
+        const auto splits=frame::depthSplit.load();
+        for(int v=0;v<12;++v) {
+            g_hiz.hasRasterMat=false;
+            g_hiz.mat=view(v);
+            assert(g_depth.submit(g_hiz,g_hiz.mat,g_mapGeneration,workers));
+            waitReady();
+            assert(g_depth.consume(g_hiz,g_mapGeneration,workers));
+        }
+        assert(splits==frame::depthSplit.load());
         g_depth.shutdown();
         frame::parallel=2;
     }

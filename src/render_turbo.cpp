@@ -315,7 +315,8 @@ static inline void CopyAndTranslateBones(Matrix3x4* __restrict dst, const Matrix
 static float             g_camClipRowW[4] = {};
 static std::atomic<bool> g_camClipRowValid{false};
 
-using FnSetupBones = bool (*)(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime);
+// Win64 SetupBones reads the full 8-byte time argument, including threaded calls.
+using FnSetupBones = bool (*)(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, double currentTime);
 static FnSetupBones g_origSetupBones = nullptr;
 
 static inline size_t HashPtr(const void* p) {
@@ -351,11 +352,15 @@ static void PreparePose(void* rend, const Vec3& org, uint64_t pass) {
     slot.lock.clear(std::memory_order_release);
 }
 
-static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime) {
+static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, double currentTime) {
     frame::PassTimer timing(frame::Bones);
     g_stats.bones_total_calls.fetch_add(1, std::memory_order_relaxed);
+    // Native threaded setup builds Source's internal cache with no caller
+    // output. Never touch the scene snapshot or pose locks for those calls.
+    if (!pBoneToWorldOut)
+        return g_origSetupBones(renderable,nullptr,nMaxBones,boneMask,currentTime);
 
-    if (!g_cfg.enable_bone_cache || !g_boneCache || !renderable || !pBoneToWorldOut ||
+    if (!g_cfg.enable_bone_cache || !g_boneCache || !renderable ||
         nMaxBones <= 0 || nMaxBones > kMaxCachedBones || !g_camValid.load(std::memory_order_relaxed)) {
         return g_origSetupBones(renderable, pBoneToWorldOut, nMaxBones, boneMask, currentTime);
     }
@@ -2395,7 +2400,7 @@ void RenderTurbo_TryHook() {
     g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
 
     if (hizWorkers>=2 && g_cfg.parallel_scene && g_cfg.enable_hiz_occlusion &&
-        g_cfg.enable_smart_shadows) g_depth.start();
+        g_cfg.enable_smart_shadows) g_depth.start(hizWorkers>=4);
 
     // 1. Hook C_BaseAnimating IClientRenderable secondary vtable (voff=8):
     //    vt[16] = SetupBones, vt[10] = DrawModel -> patched across ALL .rdata subclasses!

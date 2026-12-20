@@ -7,7 +7,49 @@ class DepthWorker {
     HANDLE wake=nullptr;
     std::thread thread;
     HiZState view;
-    ProjectedRange range;
+    ProjectedRange ranges[2];
+    unsigned parts=1;
+    ProjectionPolicy splitPolicy;
+    HANDLE assist=nullptr, finished=nullptr;
+    std::thread helper;
+    std::atomic<bool> retire{false};
+    enum Claim { Free, Pending, Taken };
+    std::atomic<Claim> claim{Free};
+
+    void help() {
+        while (WaitForSingleObject(assist,INFINITE)==WAIT_OBJECT_0) {
+            if (retire.load(std::memory_order_acquire)) return;
+            Claim expected=Pending;
+            if (!claim.compare_exchange_strong(expected,Taken,std::memory_order_acquire)) continue;
+            ProjectGeometry(view,ranges[1],1,2);
+            frame::depthSplit.fetch_add(1,std::memory_order_relaxed);
+            SetEvent(finished);
+        }
+    }
+
+    void project() {
+        const bool eligible=helper.joinable() && slices>=5 && view.tris.size()>=3072;
+        const bool split=eligible && splitPolicy.choose();
+        const auto start=eligible ? frame::now() : 0;
+        parts=split ? 2 : 1;
+        if (split) {
+            claim.store(Pending,std::memory_order_release);
+            SetEvent(assist);
+        }
+        ProjectGeometry(view,ranges[0],0,parts);
+        if (split) {
+            // Only the background coordinator joins. Take the second half
+            // locally if the scheduler hasn't started it yet.
+            Claim expected=Pending;
+            if (claim.compare_exchange_strong(expected,Free,std::memory_order_acq_rel))
+                ProjectGeometry(view,ranges[1],1,2);
+            else {
+                WaitForSingleObject(finished,INFINITE);
+                claim.store(Free,std::memory_order_release);
+            }
+        }
+        if (eligible) splitPolicy.record(split,frame::now()-start);
+    }
     uint64_t generation=0;
     unsigned slices=0;
     unsigned attempts=0, used=0, cooldown=0;
@@ -74,15 +116,16 @@ class DepthWorker {
         while (WaitForSingleObject(wake,INFINITE)==WAIT_OBJECT_0) {
             if (stopping.load(std::memory_order_acquire)) return;
             if (state.load(std::memory_order_acquire)!=Running) continue;
-            ProjectGeometry(view,range,0,1);
+            project();
             state.store(Projected,std::memory_order_release);
             // Match legacy band boundaries for dense views, including
             // the original rounding at the first pixel of each band.
-            const unsigned bands=range.tris.size()>=1400 ? slices : 1;
+            const auto count=ranges[0].tris.size()+(parts==2 ? ranges[1].tris.size() : 0);
+            const unsigned bands=count>=1400 ? slices : 1;
             for (unsigned i=0;i<bands;++i) {
                 const int y0=(view.mipH*i/bands)*4, y1=(view.mipH*(i+1)/bands)*4;
-                if (view.useAVX2) RasterizeBand_AVX2(y0,y1,0,false,view,&range,1,false);
-                else RasterizeBand_SSE2(y0,y1,0,false,view,&range,1,false);
+                if (view.useAVX2) RasterizeBand_AVX2(y0,y1,0,false,view,ranges,parts,false);
+                else RasterizeBand_SSE2(y0,y1,0,false,view,ranges,parts,false);
                 BuildMipBand(y0,y1,view);
             }
             // Both buffers are immutable now. A draw may import depth while
@@ -94,13 +137,22 @@ class DepthWorker {
         }
     }
 public:
-    bool start() {
+    bool start(bool allowHelper=true) {
         if (wake) return true;
         wake=CreateEventW(nullptr,FALSE,FALSE,nullptr);
         if (!wake) return false;
         stopping.store(false);
         try { thread=std::thread([this]{run();}); }
         catch (...) { CloseHandle(wake); wake=nullptr; return false; }
+        if (allowHelper) {
+            retire.store(false);
+            assist=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            finished=CreateEventW(nullptr,FALSE,FALSE,nullptr);
+            if (assist && finished) {
+                try { helper=std::thread([this]{help();}); }
+                catch (...) {} // Single-worker path remains available.
+            }
+        }
         return true;
     }
     bool submit(const HiZState& src, const VMatrix& camera, uint64_t map, unsigned workers) {
@@ -122,7 +174,9 @@ public:
         if (!initialized || generation!=map) {
             try {
                 view.tris=src.tris;
-                range.tris.reserve(view.tris.size());
+                ranges[0].tris.reserve(view.tris.size());
+                if (helper.joinable()) ranges[1].tris.reserve((view.tris.size()+1)/2);
+                splitPolicy={};
             } catch (...) { initialized=false; return false; }
             initialized=true;
             generation=map;
@@ -145,7 +199,16 @@ public:
         const State cur=state.load(std::memory_order_acquire);
         if ((cur!=Projected && cur!=Rasterized && cur!=Ready) || depthTaken || projectionUsed || !matches(dest,map,workers)) return false;
         // Both kernels only read range until the owner publishes another job.
-        try { out=range; } catch (...) { return false; }
+        try {
+            const auto n=ranges[0].tris.size()+(parts==2 ? ranges[1].tris.size() : 0);
+            out.tris.reserve(n);
+            out=ranges[0];
+            if (parts==2) {
+                const auto& second=ranges[1];
+                out.tris.insert(out.tris.end(),second.tris.begin(),second.tris.end());
+                out.pixels+=second.pixels;
+            }
+        } catch (...) { return false; }
         projectionUsed=true;
         ++used;
         frame::projectionHits.fetch_add(1,std::memory_order_relaxed);
@@ -173,6 +236,15 @@ public:
         stopping.store(true,std::memory_order_release);
         SetEvent(wake);
         thread.join();
+        // Keep the helper alive until the last in-flight join finishes.
+        if (helper.joinable()) {
+            retire.store(true,std::memory_order_release);
+            SetEvent(assist);
+            helper.join();
+        }
+        if (assist) CloseHandle(assist);
+        if (finished) CloseHandle(finished);
+        assist=finished=nullptr;
         CloseHandle(wake);
         wake=nullptr;
         state.store(Idle);
