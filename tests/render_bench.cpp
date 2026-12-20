@@ -346,6 +346,17 @@ int main(int argc, char** argv) {
             }
         }
     }
+    // Mix rapid submissions with cold starts. Every range must execute
+    // exactly once, even when a worker misses several generations.
+    for(unsigned run=0;run<3000;run++) {
+        std::atomic<unsigned> seen{0};
+        if(run%500==0) Sleep(2);
+        RunMapTask(true,[&](unsigned slice,unsigned total) {
+            assert(total==workers+1 && slice<total);
+            assert((seen.fetch_or(1u<<slice)&(1u<<slice))==0);
+        });
+        assert(seen.load()==(1u<<(workers+1))-1);
+    }
     checkPropHook();
     if (argc>3 && !strncmp(argv[3],"check",5)) {
         g_jobPool.Shutdown();

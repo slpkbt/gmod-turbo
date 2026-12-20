@@ -886,7 +886,7 @@ static ModelCandidates g_propModels;
 static void ProjectPropSlice(unsigned slice, unsigned count) {
     if (!g_propModels.prepared) return;
     g_propModels.project(slice,count);
-    if (slice && frame::enabled.load(std::memory_order_relaxed)) {
+    if (slice && frame::enabled.load(std::memory_order_relaxed) && GetCurrentThreadId()!=frame::owner.load(std::memory_order_relaxed)) {
         unsigned n = g_propModels.size;
         frame::workerBoxes.fetch_add(n*(slice+1)/count-n*slice/count,std::memory_order_relaxed);
     }
@@ -1285,14 +1285,7 @@ public:
                     if (curGen == seenGen) continue;
                     seenGen = curGen;
 
-                    uint32_t tot = workerCount_ + 1;
-                    JobKind k = static_cast<JobKind>(jobKind_.load(std::memory_order_relaxed));
-                    if (k == kHiZ)              ExecuteHiZSlice(sliceIdx, tot);
-                    else if (k == kStaticProps) ExecuteStaticPropSlice(sliceIdx, tot);
-                    else if (k == kProject) ProjectSlice(sliceIdx, tot);
-                    else if (k == kMap) g_mapTask(g_mapContext, sliceIdx, tot);
-
-                    doneCount_.fetch_add(1, std::memory_order_release);
+                    TrySlice(curGen,sliceIdx);
                 }
             });
         }
@@ -1340,9 +1333,25 @@ public:
     }
 
 private:
+    // A sleeping worker may wake multiple dispatches late. It can claim
+    // only its own generation. No reads of job inputs before a successful CAS.
+    std::atomic<uint64_t> pending_[5]{};
+    void TrySlice(uint64_t gen, uint32_t index) {
+        if (!pending_[index].compare_exchange_strong(gen,0,std::memory_order_acquire,
+                                                     std::memory_order_relaxed)) return;
+        const uint32_t total = workerCount_ + 1;
+        const auto kind = static_cast<JobKind>(jobKind_.load(std::memory_order_relaxed));
+        if (kind == kHiZ) ExecuteHiZSlice(index,total);
+        else if (kind == kStaticProps) ExecuteStaticPropSlice(index,total);
+        else if (kind == kProject) ProjectSlice(index,total);
+        else if (kind == kMap) g_mapTask(g_mapContext,index,total);
+        doneCount_.fetch_add(1,std::memory_order_release);
+    }
     void Dispatch(JobKind k) {
         jobKind_.store(static_cast<uint32_t>(k), std::memory_order_relaxed);
         doneCount_.store(0, std::memory_order_relaxed);
+        const uint64_t gen = jobGen_.load(std::memory_order_relaxed)+1;
+        for (unsigned i=1;i<=workerCount_;++i) pending_[i].store(gen,std::memory_order_release);
         // Dekker seq_cst fence: store jobGen_ FIRST, then read sleepingWorkers_ -> mathematically impossible to lose wakeup!
         jobGen_.fetch_add(1, std::memory_order_seq_cst);
         if (sleepingWorkers_.load(std::memory_order_seq_cst) > 0) {
@@ -1355,6 +1364,12 @@ private:
     void Join() {
         // Included in the enclosing project, raster or prop duration.
         frame::Scope join(frame::Join);
+        // After its own range, the caller handles work still waiting for a
+        // wake-up. A claimed slice always completes on the claiming thread.
+        if (doneCount_.load(std::memory_order_acquire) == workerCount_) return;
+        const uint64_t gen = jobGen_.load(std::memory_order_relaxed);
+        for (unsigned i=workerCount_;i>0;--i)
+            if (pending_[i].load(std::memory_order_relaxed)==gen) TrySlice(gen,i);
         while (doneCount_.load(std::memory_order_acquire) < workerCount_) {
             YieldProcessor();
         }

@@ -1373,7 +1373,7 @@ static void TuneLuaJITStateMainThread(void* L) {
             "    jit.opt.start("
             "      'maxtrace=%d','maxrecord=24000','maxirconst=2500',"
             "      'maxside=600','maxsnap=2000','sizemcode=128',"
-            "      'maxmcode=%d','hotloop=10','hotexit=3',"
+            "      'maxmcode=%d','hotloop=32','hotexit=8',"
             "      'loopunroll=30','instunroll=10','callunroll=10',"
             "      'recunroll=4','tryside=24'"
             "    ) "
@@ -2130,13 +2130,21 @@ static void TryInstallClientLuaExtras(void* L) {
             "if not (si and si.SetModel) then return '0' end "
             "if si.__gt_si then return '1' end "
             "si.__gt_si = true "
-            "local curFrame, frameCnt = -1, 0 "
+            "local curFrame, frameCnt, spent = -1, 0, 0 "
+            "local clock = SysTime or os.clock "
+            "local function refresh() "
+            "  local f = FrameNumber() "
+            "  if f ~= curFrame then curFrame = f frameCnt = 0 spent = 0 end "
+            "end "
             "local q, qHead, qTail = {}, 1, 0 "
             "local isValid = IsValid "
             "hook.Add('Think', '__gt_si_drain', function() "
             "  if qHead > qTail then return end "
-            "  local budget = 16 "
-            "  while qHead <= qTail and budget > 0 do "
+            "  refresh() "
+            "  local start = clock() "
+            "  local scanned = 0 "
+            "  while qHead <= qTail and frameCnt < 8 and scanned < 32 and spent+clock()-start < 0.0004 do "
+            "    scanned = scanned + 1 "
             "    local pnl = q[qHead] "
             "    q[qHead] = nil "
             "    qHead = qHead + 1 "
@@ -2145,10 +2153,11 @@ static void TryInstallClientLuaExtras(void* L) {
             "      pnl.__gt_si_p = nil "
             "      if pend and isValid(pnl.Icon) then "
             "        pcall(pnl.Icon.SetModel, pnl.Icon, pend[1], pend[2], pend[3]) "
-            "        budget = budget - 1 "
+            "        frameCnt = frameCnt + 1 "
             "      end "
             "    end "
             "  end "
+            "  spent = spent + (clock()-start) "
             "  if qHead > qTail then qHead = 1 qTail = 0 end "
             "end) "
             "si.SetModel = function(self, mdl, iSkin, BodyGroups) "
@@ -2161,12 +2170,13 @@ static void TryInstallClientLuaExtras(void* L) {
             "    if iSkin and iSkin > 0 then self:SetTooltip(string.format('%s (Skin %i)', mdl, iSkin + 1)) "
             "    else self:SetTooltip(tostring(mdl)) end "
             "  end "
-            "  local f = FrameNumber() "
-            "  if f ~= curFrame then curFrame = f frameCnt = 0 end "
-            "  frameCnt = frameCnt + 1 "
-            "  if frameCnt <= 12 then "
+            "  refresh() "
+            "  if frameCnt < 8 and spent < 0.0004 and qHead > qTail then "
             "    self.__gt_si_p = nil "
+            "    frameCnt = frameCnt + 1 "
+            "    local start = clock() "
             "    if isValid(self.Icon) then self.Icon:SetModel(mdl, iSkin, BodyGroups) end "
+            "    spent = spent + (clock()-start) "
             "  else "
             "    local wasQueued = (self.__gt_si_p ~= nil) "
             "    self.__gt_si_p = { mdl, iSkin, BodyGroups } "
@@ -3187,26 +3197,20 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
             pacing = {};
             uint32_t cyc = (spawnTick > 0) ? (g_fastJoinClientCycles.fetch_add(1, std::memory_order_relaxed) + 1) : 0;
             uint64_t elapsedMs = GetTickCount64() - g_fastJoinGcStartTick.load(std::memory_order_relaxed);
-            if ((spawnTick > 0 && cyc >= 45) || elapsedMs >= 18000ULL) {
-                void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
-                if (L) {
-                    if (g_fastJoinJitDeferred.exchange(false, std::memory_order_acq_rel) && g_luaJIT_setmode) {
-                        g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_ON);
-                    }
-                    if (g_fastJoinGcDeferred.exchange(false, std::memory_order_acq_rel)) {
-                        g_lua_gc(L, kLUA_GCRESTART, 0);
-                    }
-                } else {
-                    g_fastJoinJitDeferred.store(false, std::memory_order_release);
-                    g_fastJoinGcDeferred.store(false, std::memory_order_release);
-                }
-                // Fallback report if RenderTurbo didn't fire FirstWorldFrame yet
-                if (spawnTick == 0) {
-                    FastJoin_OnFirstWorldFrame();
-                }
-                TurboLog("FastJoin: Restored LuaJIT=ON + BudgetGC after spawn (%.1fs deferred, %u post-spawn frames).",
-                         double(elapsedMs) / 1000.0, cyc);
+            // Start compiling client loops on the first view. Restore automatic
+            // GC separately so the two bursts do not start on the same frame.
+            const bool timeout = elapsedMs >= 18000ULL;
+            if (clientL && (cyc >= 1 || timeout) && g_luaJIT_setmode &&
+                g_fastJoinJitDeferred.exchange(false,std::memory_order_acq_rel)) {
+                g_luaJIT_setmode(clientL,0,kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_ON);
+                TurboLog("FastJoin: client JIT resumed at cycle %u.",cyc);
             }
+            if (clientL && (cyc >= 12 || timeout) &&
+                g_fastJoinGcDeferred.exchange(false,std::memory_order_acq_rel)) {
+                g_lua_gc(clientL,kLUA_GCRESTART,0);
+                TurboLog("FastJoin: client automatic GC resumed at cycle %u.",cyc);
+            }
+            if (timeout && !spawnTick) FastJoin_OnFirstWorldFrame();
         } else if (g_cfg.enable_frame_budget_gc) {
             frame::Scope timer(frame::Gc);
             LARGE_INTEGER now{};

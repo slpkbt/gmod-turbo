@@ -100,3 +100,41 @@ for preallocate in (False, True):
     end
     """)
 print("LuaJIT hooks, timing, snapshots, exact coordinates, invalidation and allocation fallback passed")
+
+ui=LuaRuntime()
+ui.execute("""
+t, frame, applied = 0, 1, 0
+function FrameNumber() return frame end
+function SysTime() return t end
+function IsValid(x) return x and not x.removed end
+hook={Add=function(k,id,f) hook[k]=f end}
+si={SetModel=function() error("unpatched") end}
+vgui={GetControlTable=function(k) if k=='SpawnIcon' then return si end end}
+function panel()
+  local icon={SetModel=function(self,mdl,skin,body)
+    self.model,self.skin,self.body=mdl,skin,body
+    t=t+.00025
+    applied=applied+1
+  end}
+  return setmetatable({Icon=icon},{__index=si})
+end
+""")
+assert ui.execute(script("kSpawnIconScript"))=="1"
+ui.execute("""
+local panels={}
+for i=1,35 do panels[i]=panel() panels[i]:SetModel('m'..i) end
+assert(applied==2)
+hook.Think()
+assert(applied==2)
+panels[3].removed=true
+panels[4]:SetModel('new',2,'123456789')
+for i=1,30 do
+  frame=frame+1
+  local prev=applied
+  hook.Think()
+  assert(applied-prev<=2)
+end
+assert(applied==34 and panels[4].Icon.model=='new' and panels[4].Icon.skin==2)
+assert(panels[4].Icon.body=='123456789' and panels[35].Icon.model=='m35')
+""")
+print("SpawnIcon budget, FIFO, removal and replacement passed")
