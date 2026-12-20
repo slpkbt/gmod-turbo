@@ -184,7 +184,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 8.0-dev.5 Configuration (auto-generated)\n"
+        "; GModTurbo x64 8.0-dev.6 Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -218,6 +218,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSmartShadows=1\n"
         "EnableHiZOcclusion=1\n"
         "ParallelScene=1\n"
+        "NativePropCommands=1\n"
         "EnableStaticPropCull=1\n"
         "EnableSurfaceTurbo=1\n"
         "EnableFileSystemCache=1\n"
@@ -331,6 +332,7 @@ void TurboLoadConfig() {
     g_cfg.skip_skybox_lua_pass        = ini.GetBool("DeepTurbo", "SkipSkyboxLuaPass", true);
     g_cfg.enable_model_prewarm        = ini.GetBool("DeepTurbo", "EnableModelPrewarm", true);
 
+    g_cfg.native_prop_commands        = ini.GetBool("DeepTurbo", "NativePropCommands", true);
     g_cfg.parallel_scene              = ini.GetBool("DeepTurbo", "ParallelScene", true);
     g_cfg.pin_visibility_workers      = ini.GetBool("CPU", "PinVisibilityWorkers", false);
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
@@ -524,7 +526,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 8.0-dev.5 | Parallel scene preparation");
+    TurboLog("GModTurbo x64 8.0-dev.6 | Parallel scene preparation");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -625,12 +627,12 @@ static bool PatchVTableSlot(void* obj, size_t index, Fn hookFn, Fn* origOut) {
 
 // ---------------------------------------------------------------------------
 // L1 D3D9 POD State + Shader Constant + Viewport/Scissor Cache
-// 100% StateBlock & SetRenderTarget coherent, bitwise exact (no -0.0/NaN bug)
+// Snapshot scoped to one command producer and one D3D device.
 // ---------------------------------------------------------------------------
+static material::CommandEpoch g_materialEpoch;
 struct D3D9StateCache {
     IDirect3DDevice9* device   = nullptr;
-    DWORD             threadId = 0;
-    bool              inStateBlock = false;
+    uint64_t epoch = 0;
 
     uint32_t rsVal[256];
     uint8_t  rsValid[256];
@@ -677,15 +679,14 @@ struct D3D9StateCache {
     uint8_t                psConstBValid[16];
 
     void InvalidatePerFrameResources() {
-        // Clear pointer-keyed resource caches once per Present so COM pointer reuse (ABA) is 100% impossible
+        // Do not carry pointer identities into another frame.
         std::memset(texValid,    0, sizeof(texValid));
         std::memset(streamValid, 0, sizeof(streamValid));
-        ibValid = false;
+        ibValid = vdeclValid = vsValid = psValid = fvfValid = false;
     }
 
-    void Invalidate(IDirect3DDevice9* dev = nullptr, DWORD tid = 0) {
-        device   = dev;
-        threadId = tid;
+    void Invalidate(IDirect3DDevice9* dev = nullptr) {
+        device = dev;
         std::memset(rsValid,      0, sizeof(rsValid));
         std::memset(ssValid,      0, sizeof(ssValid));
         std::memset(tssValid,     0, sizeof(tssValid));
@@ -705,35 +706,24 @@ struct D3D9StateCache {
         g_stats.state_cache_invalidations.fetch_add(1, std::memory_order_relaxed);
     }
 
-    inline bool CheckOwnerState(IDirect3DDevice9* dev) {
-        if (!g_cfg.enable_state_cache || inStateBlock) return false;
-        DWORD tid = GetCurrentThreadId();
-        if (dev != device || tid != threadId) {
-            Invalidate(dev, tid);
-        }
-        return true;
+    inline bool CheckOwnerState(IDirect3DDevice9*) const {
+        return g_cfg.enable_state_cache && !g_materialEpoch.recording.load(std::memory_order_acquire);
     }
-
-    inline bool CheckOwnerConst(IDirect3DDevice9* dev) {
-        if (!g_cfg.enable_shader_const_cache || inStateBlock) return false;
-        DWORD tid = GetCurrentThreadId();
-        if (dev != device || tid != threadId) {
-            Invalidate(dev, tid);
-        }
-        return true;
+    inline bool CheckOwnerConst(IDirect3DDevice9*) const {
+        return g_cfg.enable_shader_const_cache && !g_materialEpoch.recording.load(std::memory_order_acquire);
     }
-
-    inline bool CheckOwnerRes(IDirect3DDevice9* dev) {
-        if (!g_cfg.enable_resource_cache || inStateBlock) return false;
-        DWORD tid = GetCurrentThreadId();
-        if (dev != device || tid != threadId) {
-            Invalidate(dev, tid);
-        }
-        return true;
+    inline bool CheckOwnerRes(IDirect3DDevice9*) const {
+        return g_cfg.enable_resource_cache && !g_materialEpoch.recording.load(std::memory_order_acquire);
     }
 };
 
-static D3D9StateCache g_cache;
+static thread_local D3D9StateCache g_cache{};
+struct MaterialCommand {
+    material::CommandEpoch::Use use{g_materialEpoch,g_cache.epoch};
+    explicit MaterialCommand(IDirect3DDevice9* dev) {
+        if (use.changed || g_cache.device!=dev) g_cache.Invalidate(dev);
+    }
+};
 static thread_local material::Counters g_calls;
 
 // ---------------------------------------------------------------------------
@@ -743,8 +733,10 @@ using FnSB_Apply = HRESULT (STDMETHODCALLTYPE*)(IDirect3DStateBlock9*);
 static FnSB_Apply g_origSB_Apply = nullptr;
 
 static HRESULT STDMETHODCALLTYPE Hook_SB_Apply(IDirect3DStateBlock9* self) {
-    g_cache.Invalidate();
-    return g_origSB_Apply(self);
+    g_materialEpoch.invalidate();
+    const auto hr=g_origSB_Apply(self);
+    g_materialEpoch.invalidate();
+    return hr;
 }
 
 static void HookStateBlock(IDirect3DStateBlock9* sb) {
@@ -889,10 +881,11 @@ static bool PrepareBorderlessPresentParams(HWND focusWnd, const D3DPRESENT_PARAM
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
+    MaterialCommand command(dev);
     LoadingHud_OnReset();
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
-    g_cache.Invalidate();
+    g_materialEpoch.invalidate();
     if (pp && g_cfg.enable_borderless_fullscreen) {
         D3DPRESENT_PARAMETERS localPp{};
         D3DDISPLAYMODEEX* dummyMode = nullptr;
@@ -903,10 +896,11 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PA
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode) {
+    MaterialCommand command(dev);
     LoadingHud_OnReset();
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
-    g_cache.Invalidate();
+    g_materialEpoch.invalidate();
     if (pp && g_cfg.enable_borderless_fullscreen) {
         D3DPRESENT_PARAMETERS localPp{};
         D3DDISPLAYMODEEX* localMode = mode;
@@ -917,6 +911,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESEN
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
+    MaterialCommand command(dev);
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
@@ -927,6 +922,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags) {
+    MaterialCommand command(dev);
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
@@ -937,6 +933,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDirect3DSurface9* rt) {
+    MaterialCommand command(dev);
     // D3D9 implicitly resets viewport when RT 0 changes — keep viewport cache 100% coherent!
     if (idx == 0) {
         g_cache.viewportValid = false;
@@ -945,6 +942,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWO
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9* vp) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (vp && g_cache.CheckOwnerState(dev)) {
         if (g_cache.viewportValid && std::memcmp(&g_cache.viewportVal, vp, sizeof(D3DVIEWPORT9)) == 0) {
@@ -962,6 +960,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetViewport(IDirect3DDevice9* dev, const D
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetScissorRect(IDirect3DDevice9* dev, const RECT* rect) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (rect && g_cache.CheckOwnerState(dev)) {
         if (g_cache.scissorValid && std::memcmp(&g_cache.scissorVal, rect, sizeof(RECT)) == 0) {
@@ -979,6 +978,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetScissorRect(IDirect3DDevice9* dev, cons
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD val) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t idx = static_cast<uint32_t>(state);
     if (idx < 256 && g_cache.CheckOwnerState(dev)) {
@@ -997,6 +997,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DR
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD val) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t t = static_cast<uint32_t>(type);
     if (sampler < 16 && t < 16 && g_cache.CheckOwnerState(dev)) {
@@ -1015,6 +1016,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWO
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD val) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t t = static_cast<uint32_t>(type);
     if (stage < 8 && t < 36 && g_cache.CheckOwnerState(dev)) {
@@ -1033,6 +1035,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DW
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (g_cache.CheckOwnerState(dev)) {
         if (g_cache.fvfValid && g_cache.fvfVal == fvf) {
@@ -1051,6 +1054,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.constants, g_stats.const_calls_total);
     if (!g_cache.CheckOwnerConst(dev)) return g_origSetVSConstF(dev,startReg,data,count);
     bool skipped;
@@ -1064,6 +1068,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVSConstF(IDirect3DDevice9* dev, UINT st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.constants, g_stats.const_calls_total);
     if (!g_cache.CheckOwnerConst(dev)) return g_origSetPSConstF(dev,startReg,data,count);
     bool skipped;
@@ -1077,6 +1082,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetPSConstF(IDirect3DDevice9* dev, UINT st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (stage < 16 && g_cache.CheckOwnerRes(dev)) {
         if (g_cache.texValid[stage] && g_cache.textures[stage] == tex) {
@@ -1094,6 +1100,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetTexture(IDirect3DDevice9* dev, DWORD st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVertexDecl(IDirect3DDevice9* dev, IDirect3DVertexDeclaration9* decl) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.vdeclValid && g_cache.vdecl == decl) {
@@ -1112,6 +1119,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVertexDecl(IDirect3DDevice9* dev, IDire
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVertexShader9* shader) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.vsValid && g_cache.vs == shader) {
@@ -1129,6 +1137,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVertexShader(IDirect3DDevice9* dev, IDi
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* shader) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.psValid && g_cache.ps == shader) {
@@ -1146,6 +1155,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetPixelShader(IDirect3DDevice9* dev, IDir
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetStreamSource(IDirect3DDevice9* dev, UINT stream, IDirect3DVertexBuffer9* vb, UINT off, UINT stride) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (stream < 4 && g_cache.CheckOwnerRes(dev)) {
         if (g_cache.streamValid[stream] &&
@@ -1166,6 +1176,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetStreamSource(IDirect3DDevice9* dev, UIN
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetIndices(IDirect3DDevice9* dev, IDirect3DIndexBuffer9* ib) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.ibValid && g_cache.ib == ib) {
@@ -1183,6 +1194,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetIndices(IDirect3DDevice9* dev, IDirect3
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVSConstB(IDirect3DDevice9* dev, UINT startReg, const BOOL* data, UINT count) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.constants, g_stats.const_calls_total);
     if (data && count > 0 && startReg < 16 && count <= 16-startReg && g_cache.CheckOwnerConst(dev)) {
         bool allMatch = true;
@@ -1209,6 +1221,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVSConstB(IDirect3DDevice9* dev, UINT st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPSConstB(IDirect3DDevice9* dev, UINT startReg, const BOOL* data, UINT count) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.constants, g_stats.const_calls_total);
     if (data && count > 0 && startReg < 16 && count <= 16-startReg && g_cache.CheckOwnerConst(dev)) {
         bool allMatch = true;
@@ -1243,15 +1256,17 @@ static HRESULT STDMETHODCALLTYPE Hook_CreateStateBlock(IDirect3DDevice9* dev, D3
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_BeginStateBlock(IDirect3DDevice9* dev) {
-    g_cache.inStateBlock = true;
-    g_cache.Invalidate();
-    return g_origBeginStateBlock(dev);
+    const bool previous=g_materialEpoch.recording.exchange(true,std::memory_order_acq_rel);
+    g_materialEpoch.invalidate();
+    const auto hr=g_origBeginStateBlock(dev);
+    if (FAILED(hr)) g_materialEpoch.recording.store(previous,std::memory_order_release);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_EndStateBlock(IDirect3DDevice9* dev, IDirect3DStateBlock9** ppSB) {
-    g_cache.inStateBlock = false;
-    g_cache.Invalidate();
     HRESULT hr = g_origEndStateBlock(dev, ppSB);
+    g_materialEpoch.invalidate();
+    if (SUCCEEDED(hr)) g_materialEpoch.recording.store(false,std::memory_order_release);
     if (SUCCEEDED(hr) && ppSB && *ppSB) {
         HookStateBlock(*ppSB);
     }
@@ -1269,12 +1284,14 @@ static HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrim(IDirect3DDevice9* dev, D3D
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, UINT count, const void* data, UINT stride) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.draws, g_stats.draw_calls);
     g_cache.streamValid[0] = 0;
     return g_origDrawPrimitiveUP(dev, pt, count, data, stride);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrimUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, UINT minV, UINT numV, UINT primCount, const void* idxData, D3DFORMAT idxFmt, const void* vData, UINT stride) {
+    MaterialCommand command(dev);
     g_calls.add(g_calls.draws, g_stats.draw_calls);
     g_cache.streamValid[0] = 0;
     g_cache.ibValid = false;
@@ -1284,7 +1301,7 @@ static HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrimUP(IDirect3DDevice9* dev, D
 static void HookDeviceVTable(IDirect3DDevice9* dev, bool isEx) {
     if (!dev) return;
     std::lock_guard<std::mutex> lk(g_vtableMutex);
-    g_cache.Invalidate();
+    g_materialEpoch.invalidate();
 
     bool ok = false;
     ok |= PatchVTableSlot(dev, 16,  Hook_Reset,             &g_origReset);

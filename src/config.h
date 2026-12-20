@@ -40,6 +40,7 @@ struct TurboConfig {
     bool enable_lua_ent_cache = true;   // v4.1: Client 1-frame snapshot cache for ents.GetAll() / player.GetAll() + Lua Hook Profiler
 
     // CPU & Threading
+    bool native_prop_commands = true;
     bool parallel_scene = true;
     bool pin_visibility_workers = false; // restart only
     bool enable_threadpool_unlock = true;

@@ -56,7 +56,44 @@ template<unsigned N> void checkUpload(bool trim) {
         assert(set(first,count)==0);
     }
 }
+static void checkHandoff() {
+    material::CommandEpoch e;
+    uint64_t owner=0,worker=0;
+    using Use=material::CommandEpoch::Use;
+    { Use first(e,owner); assert(first.changed); }
+    { Use same(e,owner); assert(!same.changed); }
+    // Complete a material command from another thread inside this one.
+    {
+        Use held(e,owner);
+        assert(!held.changed);
+        std::thread other([&]{
+            { Use first(e,worker); assert(first.changed); }
+            { Use same(e,worker); assert(!same.changed); }
+        });
+        other.join();
+    }
+    { Use late(e,worker); assert(late.changed); }
+    { Use back(e,owner); assert(back.changed); }
+    e.invalidate();
+    { Use reset(e,owner); assert(reset.changed); }
+    // Alternating producers must always upload after ownership changes.
+    std::atomic<unsigned> turn{0};
+    auto drive=[&](unsigned id) {
+        uint64_t token=0;
+        for (unsigned i=id;i<20000;i+=2) {
+            while (turn.load(std::memory_order_acquire)!=i) std::this_thread::yield();
+            { Use change(e,token); assert(change.changed); }
+            { Use cached(e,token); assert(!cached.changed); }
+            turn.store(i+1,std::memory_order_release);
+        }
+    };
+    std::thread second(drive,1);
+    drive(0);
+    second.join();
+}
+
 int main() {
+    checkHandoff();
     assert(material::queueMode(true,true,6)==2);
     assert(material::queueMode(false,true,6)==-1);
     assert(material::queueMode(true,true,3)==-1);

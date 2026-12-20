@@ -51,6 +51,31 @@ inline int32_t upload(uint32_t (&cache)[N][4], uint8_t (&valid)[N],
     return hr;
 }
 
+// D3D state is shared, but cached copies must never be written by two
+// producers. Keep one snapshot per thread and a unique ownership epoch.
+// No locks or atomic writes on a stream of uncontended material commands.
+class CommandEpoch {
+    std::atomic<uint64_t> current{1};
+public:
+    std::atomic<bool> recording{false};
+    void invalidate() { current.fetch_add(1,std::memory_order_acq_rel); }
+    struct Use {
+        CommandEpoch& epoch;
+        uint64_t token;
+        bool changed;
+        Use(CommandEpoch& e,uint64_t& local) : epoch(e),token(local),
+            changed(!local || local!=e.current.load(std::memory_order_acquire)) {
+            if (changed) token=local=e.current.fetch_add(1,std::memory_order_acq_rel)+1;
+        }
+        Use(const Use&)=delete;
+        ~Use() {
+            // A foreign submit overlapped this driver call. Neither producer
+            // may rely on the order of completion for the next cache hit.
+            if (token!=epoch.current.load(std::memory_order_acquire)) epoch.invalidate();
+        }
+    };
+};
+
 // Only batch on the thread already observed presenting. Other producers
 // keep the original atomic path. No sharing of per-device state here.
 struct Counters {

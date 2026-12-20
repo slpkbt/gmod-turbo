@@ -1,5 +1,6 @@
 #include "config.h"
 #include "frame_profile.h"
+#include "prop_commands.h"
 
 #include <atomic>
 #include <algorithm>
@@ -1263,6 +1264,8 @@ struct StaticPropWorkItem {
     float distSq;
 };
 static std::vector<StaticPropWorkItem> g_spWork;
+static propdraw::Backend g_propBackend;
+static propdraw::Batch g_propBatch;
 // Workers copy opaque handles only. Source owns all pointees until
 // DrawStaticProps returns. Each range compacts within its own boundaries.
 static std::vector<void*> g_filteredStaticProps;
@@ -1275,9 +1278,11 @@ static size_t FinishPropCommands(unsigned slices) {
     size_t write = 0, culled = 0;
     for (unsigned i=0; i<slices; ++i) {
         const auto& range = g_drawRanges[i];
-        if (range.visible && write != range.first)
+        if (range.visible && write != range.first) {
+            if (g_propBatch.active) g_propBatch.compact(write,range.first,range.visible);
             std::memmove(g_filteredStaticProps.data()+write, g_filteredStaticProps.data()+range.first,
                          range.visible*sizeof(void*));
+        }
         write += range.visible;
         culled += range.culled;
     }
@@ -1320,7 +1325,16 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
         bool cull = it.distSq >= kNearSq && (IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
                     (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq)));
         if (cull) ++range.culled;
-        else g_filteredStaticProps[i0 + range.visible++] = g_filteredStaticProps[i];
+        else {
+            const auto out=i0+range.visible++;
+            auto* prop=g_filteredStaticProps[i];
+            if (g_propBatch.active)
+                g_propBatch.emit(out,prop,g_propBatch.snapshots[i]);
+            g_filteredStaticProps[out]=prop;
+        }
+    }
+    if (g_propBatch.active && sliceIdx && GetCurrentThreadId()!=frame::owner.load(std::memory_order_relaxed)) {
+        frame::workerCommands.fetch_add(unsigned(range.visible),std::memory_order_relaxed);
     }
 }
 
@@ -1497,6 +1511,33 @@ private:
 };
 
 static RenderJobPool g_jobPool;
+static inline bool SmallForPreset(const Vec3& bmin, const Vec3& bmax, float distSq, TurboPreset preset) {
+    float minDistSq = 1400.0f * 1400.0f;
+    float maxRadSq  = 42.0f * 42.0f;
+    float ratioSq   = 0.0028f * 0.0028f; // Quality: < ~3px @ 1080p, tiny props only
+    if (preset == TurboPreset::Balanced) {
+        minDistSq = 1000.0f * 1000.0f;
+        maxRadSq  = 56.0f * 56.0f;
+        ratioSq   = 0.0055f * 0.0055f;   // Balanced: < ~6px
+    } else if (preset == TurboPreset::MaxFPS) {
+        minDistSq = 800.0f * 800.0f;
+        maxRadSq  = 68.0f * 68.0f;
+        ratioSq   = 0.0095f * 0.0095f;   // MaxFPS: < ~10px
+    } else if (preset == TurboPreset::Extreme) {
+        minDistSq = 550.0f * 550.0f;
+        maxRadSq  = 96.0f * 96.0f;
+        ratioSq   = 0.0170f * 0.0170f;   // Extreme: < ~18px
+    }
+
+    if (distSq < minDistSq) return false;
+    float sx = (bmax.x - bmin.x) * 0.5f;
+    float sy = (bmax.y - bmin.y) * 0.5f;
+    float sz = (bmax.z - bmin.z) * 0.5f;
+    float radSq = sx * sx + sy * sy + sz * sz;
+    if (radSq <= 0.1f || radSq > maxRadSq) return false;
+    return radSq < (ratioSq * distSq);
+}
+#include "prop_prepass.h"
 #include "depth_worker.h"
 static DepthWorker g_depth;
 
@@ -1604,31 +1645,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
 
 // Projected Screen-Size Culler (3 cycles, zero sqrt!): skips tiny distant debris/props
 // that project smaller than N pixels on screen (never culls players/vehicles in Quality/Balanced/MaxFPS!)
-static inline bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float distSq) {
-    float minDistSq = 1400.0f * 1400.0f;
-    float maxRadSq  = 42.0f * 42.0f;
-    float ratioSq   = 0.0028f * 0.0028f; // Quality: < ~3px @ 1080p, tiny props only
-    if (g_cfg.preset == TurboPreset::Balanced) {
-        minDistSq = 1000.0f * 1000.0f;
-        maxRadSq  = 56.0f * 56.0f;
-        ratioSq   = 0.0055f * 0.0055f;   // Balanced: < ~6px
-    } else if (g_cfg.preset == TurboPreset::MaxFPS) {
-        minDistSq = 800.0f * 800.0f;
-        maxRadSq  = 68.0f * 68.0f;
-        ratioSq   = 0.0095f * 0.0095f;   // MaxFPS: < ~10px
-    } else if (g_cfg.preset == TurboPreset::Extreme) {
-        minDistSq = 550.0f * 550.0f;
-        maxRadSq  = 96.0f * 96.0f;
-        ratioSq   = 0.0170f * 0.0170f;   // Extreme: < ~18px
-    }
-
-    if (distSq < minDistSq) return false;
-    float sx = (bmax.x - bmin.x) * 0.5f;
-    float sy = (bmax.y - bmin.y) * 0.5f;
-    float sz = (bmax.z - bmin.z) * 0.5f;
-    float radSq = sx * sx + sy * sy + sz * sz;
-    if (radSq <= 0.1f || radSq > maxRadSq) return false;
-    return radSq < (ratioSq * distSq);
+static inline bool IsSmallModelCulled(const Vec3& bmin,const Vec3& bmax,float distSq) {
+    return SmallForPreset(bmin,bmax,distSq,g_cfg.preset);
 }
 
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
@@ -1761,11 +1779,20 @@ static FnDrawStaticProps g_origDrawStaticProps = nullptr;
 static std::atomic<bool> g_staticPropHooked{false};
 
 static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe) {
-    if (!g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
+    static thread_local bool drawing=false;
+    const auto owner=frame::owner.load(std::memory_order_relaxed);
+    if (drawing || (owner && GetCurrentThreadId()!=owner) ||
+        !g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
         frame::PassTimer timing(frame::StaticDraw);
         g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
         return;
     }
+
+    drawing=true;
+    struct ResetBatch {
+        bool& flag;
+        ~ResetBatch() { g_propBatch.active=false; flag=false; }
+    } reset{drawing};
 
     if (g_hiz.needsRaster) {
         g_hiz.needsRaster = false;
@@ -1795,6 +1822,42 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     uint64_t culled = 0;
     const bool doHiZ = g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
     const bool prepare = g_cfg.parallel_scene && frame::mode();
+    // Only replace the native array builder, never the model renderer.
+    // Validate the full batch before publishing any work to the pool.
+    if (prepare && owner && g_cfg.native_prop_commands && g_propBackend.eligible(count)) {
+        g_propBatch.active=true;
+        for (int i=0;i<count;++i) {
+            if (!g_propBackend.accepts(pProps[i])) {
+                g_propBatch.active=false;
+                break;
+            }
+        }
+    }
+    // The client submits groups in chunks of at most 512. Do not wake
+    // and join a pool for the usual smaller batches. The depth job can
+    // have the exact command list ready by the time this call arrives.
+    PropPrepass::Packet* packet=nullptr;
+    if (g_propBatch.active && doHiZ && frame::mode()==1 && count>=32 && count<=512) {
+        packet=g_depth.remember(pProps,unsigned(count),g_renderFrame.load(std::memory_order_relaxed));
+        if (packet) {
+            if (auto* ready=g_depth.commands(*packet,g_hiz,g_mapGeneration,g_jobPool.WorkerCount())) {
+                const unsigned n=ready->visible;
+                g_stats.staticprops_culled.fetch_add(unsigned(count)-n,std::memory_order_relaxed);
+                frame::packetHits.fetch_add(1,std::memory_order_relaxed);
+                frame::nativeCommands.fetch_add(n,std::memory_order_relaxed);
+                frame::workerCommands.fetch_add(n,std::memory_order_relaxed);
+                props.finish();
+                if (n) {
+                    // Keep the published result immutable even if the renderer
+                    // writes back scratch values or starts a nested view.
+                    std::memcpy(g_propBatch.commands,ready->output,n*sizeof(propdraw::Command));
+                    frame::PassTimer timing(frame::StaticDraw);
+                    g_propBackend.submit(g_propBackend.renderer,g_propBatch.commands,int(n),false);
+                }
+                return;
+            }
+        }
+    }
     const int threshold = doHiZ ? 512 : 1024;
     if (prepare && count >= threshold && g_jobPool.WorkerCount() > 0) {
         // Extract origin/bounds on Main Thread (0 engine.dll calls from workers!), cull across P-cores in parallel!
@@ -1808,6 +1871,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
                     g_spWork[i].distSq = -1.0f;
                     continue;
                 }
+                if (g_propBatch.active) g_propBatch.snapshots[i]=packet ? packet->items[i].material : propdraw::capture(prop);
                 const Vec3& org = RenderableGetOrigin(prop);
                 float dx = org.x - g_camOrigin.x;
                 float dy = org.y - g_camOrigin.y;
@@ -1819,22 +1883,28 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
             }
         });
     } else {
+        auto append=[&](void* prop,int i) {
+            if (g_propBatch.active)
+                g_propBatch.emit(g_filteredStaticProps.size(),prop,packet ? packet->items[i].material : propdraw::capture(prop));
+            g_filteredStaticProps.push_back(prop);
+        };
         for (int i = 0; i < count; ++i) {
             void* prop = pProps[i];
             if (!prop) continue;
 
-            const Vec3& org = RenderableGetOrigin(prop);
+            const Vec3& org = packet ? packet->items[i].origin : RenderableGetOrigin(prop);
             float dx = org.x - g_camOrigin.x;
             float dy = org.y - g_camOrigin.y;
             float dz = org.z - g_camOrigin.z;
             float distSq = dx * dx + dy * dy + dz * dz;
 
             if (distSq < kNearSq) {
-                g_filteredStaticProps.push_back(prop);
+                append(prop,i);
                 continue;
             }
             Vec3 bmin{}, bmax{};
-            RenderableGetBounds(prop, bmin, bmax);
+            if (packet) { bmin=packet->items[i].lo; bmax=packet->items[i].hi; }
+            else RenderableGetBounds(prop, bmin, bmax);
 
             bool reject = IsSmallModelCulled(bmin,bmax,distSq);
             if (!reject && doHiZ && prepare && g_propModels.collect) {
@@ -1848,7 +1918,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
                 ++culled;
                 continue;
             }
-            g_filteredStaticProps.push_back(prop);
+            append(prop,i);
         }
     }
 
@@ -1859,6 +1929,18 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
 
     props.finish();
     frame::PassTimer timing(frame::StaticDraw);
+    if (g_propBatch.active) {
+        // Null model records are omitted by Source. Leave the entire call
+        // to the manager if any slot is still waiting for a model.
+        const auto n=g_filteredStaticProps.size();
+        size_t i=0;
+        while (i<n && g_propBatch.commands[i].model) ++i;
+        if (i==n) {
+            frame::nativeCommands.fetch_add(unsigned(n),std::memory_order_relaxed);
+            g_propBackend.submit(g_propBackend.renderer,g_propBatch.commands,int(n),false);
+            return;
+        }
+    }
     g_origDrawStaticProps(self, g_filteredStaticProps.data(),
                           static_cast<int>(g_filteredStaticProps.size()),
                           bShadowDepth, bWireframe);
@@ -2485,6 +2567,10 @@ void RenderTurbo_TryHook() {
                         DWORD oldProt = 0;
                         if (VirtualProtect(&spVt[13], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
                             g_origDrawStaticProps = reinterpret_cast<FnDrawStaticProps>(spVt[13]);
+                            if (g_cfg.native_prop_commands) {
+                                const bool supported=g_propBackend.bind(hEng,ci("VEngineModel016",nullptr),spVt[13]);
+                                TurboLog("Static model array | ABI=%s",supported ? "verified" : "fallback");
+                            }
                             spVt[13] = reinterpret_cast<void*>(&Hook_DrawStaticProps);
                             VirtualProtect(&spVt[13], sizeof(void*), oldProt, &oldProt);
                             g_staticPropHooked.store(true, std::memory_order_release);

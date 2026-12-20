@@ -71,3 +71,13 @@ Boot reads use up to six threads. Local model, material, sound and icon reads us
 The optional ParallelScene checksum path verifies the client implementation on text and binary data first. ASSETS reports large checksum calls, input bytes, worker blocks and total elapsed time. The caller must receive the checksum before returning to Lua.
 
 Build the C++ tests with assertions enabled on x64 Windows. Pass the game root to read_ahead, optional uncompressed GMAD files with trailing CRC to asset_crc, and one or more local cache/lua files under 64 KiB to lua_ahead. Link lua_ahead with the same LzmaDec object used in the DLL. These tests read local fixtures without modifying them.
+
+### 8.0-dev.6 model arrays and material producers
+
+Build render_bench with assertions enabled. Run `scene_checks.exe engine-image <engine.dll>` on the supported local Win64 image. This reads the PE as data, checks the binding and rejects altered copies in memory. It never loads the DLL. The game falls back to its own static prop manager on unknown versions. Set `NativePropCommands=0` under `[DeepTurbo]` to force that path.
+
+Run `scene_checks.exe <map.bsp> 4 check-props` and repeat the correctness checks with `check-sse`. Tests check command order, skin, instance, lighting and transform pointers, stale snapshots, camera and preset changes, shadow passes and unsupported material or debug modes. Worker input includes opaque numeric identities. Only the owner can dereference live objects or submit to the renderer. The timing fixture compares a simulated fixed-size array setup with already prepared results. It excludes the asynchronous cost and actual model rendering.
+
+Run `scene_checks.exe <map.bsp> 4 depth-ab` to compare background depth readiness with one worker (0), adaptive projection assistance (1), and adaptive projection and raster assistance (2). The test includes wakeup and synchronization. Run material_commands separately for multithreaded cache handoff, overlap and shader constant equivalence.
+
+Check the in-game log for `Static model array | ABI=verified` and then inspect SOURCE. `nativeCommands` counts static records sent through the verified array path. `workerCommands` counts records prepared by pool threads and accepted prepass records, including repeated uses. `packetHits` counts exact packet reuse. `splitRaster` counts jobs where a helper actually ran depth rows. An ABI match alone does not show use or a frame rate improvement. Compare frame times and images in the same scene with and without the feature, including motion, alternate skins, shadows, mirrors and material overrides.

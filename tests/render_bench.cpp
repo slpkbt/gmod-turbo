@@ -112,6 +112,7 @@ static void checkCorners() {
     }
 }
 
+#include "prop_commands.h"
 static void checkPropHook() {
     checkCorners();
     owner=GetCurrentThreadId();
@@ -184,6 +185,7 @@ static void checkPropHook() {
     frame::beginPass(0);
     assert(!frame::sampling);
     frame::enabled=wasEnabled;
+    checkNativeProps();
     g_pEngineClient=nullptr;
     g_origDrawStaticProps=nullptr;
 }
@@ -312,6 +314,7 @@ static void checkBoneHook() {
 }
 
 int main(int argc, char** argv) {
+    if (argc==3 && !strcmp(argv[1],"engine-image")) {checkEngineImage(argv[2]); return 0;}
     checkPoses();
     checkBoneHook();
     frame::Benchmark ab;
@@ -365,9 +368,10 @@ int main(int argc, char** argv) {
     frame::enabled=true;
     // Measure submission to full result readiness, including OS wakeups.
     if (argc>3 && !strcmp(argv[3],"depth-ab") && workers==4) {
-        frame::Distribution dt[2];
-        for (int parallel:{0,1,1,0}) {
-            assert(g_depth.start(parallel!=0));
+        frame::Distribution dt[3];
+        for (int parallel:{0,1,2,2,1,0}) {
+            const auto before=frame::depthRasterSplit.load();
+            assert(g_depth.start(parallel!=0,parallel==2));
             for(int i=0;i<1980;++i) {
                 g_hiz.hasRasterMat=false;
                 g_hiz.mat=view(i%180);
@@ -381,8 +385,11 @@ int main(int argc, char** argv) {
                 assert(g_depth.consume(g_hiz,g_mapGeneration,workers));
             }
             g_depth.shutdown();
+            const auto assisted=frame::depthRasterSplit.load()-before;
+            if (parallel!=2) assert(!assisted);
+            else printf("assisted raster jobs=%u\n",assisted);
         }
-        for(int i=0;i<=1;++i) {
+        for(int i=0;i<=2;++i) {
             dt[i].summarize(0);
             printf("adaptive=%d n=%zu ready p50=%.2fus p95=%.2fus\n",i,dt[i].ms.size(),
                    dt[i].percentile(50)*1000,dt[i].percentile(95)*1000);
@@ -493,10 +500,10 @@ int main(int argc, char** argv) {
         }
         assert(g_depth.submit(g_hiz,view(2),g_mapGeneration,workers));
         g_depth.shutdown();
-        printf("assisted projections=%u\n",frame::depthSplit.load());
-        if (workers<4) assert(!frame::depthSplit.load());
+        printf("assisted projections=%u raster=%u\n",frame::depthSplit.load(),frame::depthRasterSplit.load());
+        if (workers<4) assert(!frame::depthSplit.load() && !frame::depthRasterSplit.load());
         assert(g_depth.start(false));
-        const auto splits=frame::depthSplit.load();
+        const auto splits=frame::depthSplit.load(), rasterSplits=frame::depthRasterSplit.load();
         for(int v=0;v<12;++v) {
             g_hiz.hasRasterMat=false;
             g_hiz.mat=view(v);
@@ -504,7 +511,7 @@ int main(int argc, char** argv) {
             waitReady();
             assert(g_depth.consume(g_hiz,g_mapGeneration,workers));
         }
-        assert(splits==frame::depthSplit.load());
+        assert(splits==frame::depthSplit.load() && rasterSplits==frame::depthRasterSplit.load());
         g_depth.shutdown();
         frame::parallel=2;
     }
@@ -584,6 +591,7 @@ int main(int argc, char** argv) {
         });
         assert(seen.load()==(1u<<(workers+1))-1);
     }
+    profileProps=argc>3 && !strcmp(argv[3],"check-props");
     checkPropHook();
     if (argc>3 && !strncmp(argv[3],"check",5)) {
         g_jobPool.Shutdown();

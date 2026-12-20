@@ -49,8 +49,9 @@ inline uint64_t now() {
 enum Pass { Model, Player, Scripted, Bones, Animation, Interpolation, Think,
             Shadows, StaticDraw, Particle, PassCount };
 inline std::atomic<uint64_t> passTicks[PassCount]{};
-inline std::atomic<unsigned> depthSplit{0},depthStarts{0},depthHits{0},depthOverlap{0},projectionHits{0},earlyBoxes{0};
+inline std::atomic<unsigned> depthRasterSplit{0},depthSplit{0},depthStarts{0},depthHits{0},depthOverlap{0},projectionHits{0},earlyBoxes{0};
 inline std::atomic<unsigned> poseQueued{0}, poseHits{0}, passes{0};
+inline std::atomic<unsigned> workerCommands{0}, nativeCommands{0}, packetHits{0};
 inline std::atomic<unsigned> measured{0}, workerBoxes{0};
 inline std::atomic<DWORD> owner{0};
 inline thread_local bool sampling = false;
@@ -116,9 +117,9 @@ inline void report(const Distribution& samples, double frequency, DWORD mainId, 
         if (windows) pass[i] = ticks * 1000.0 / frequency / windows;
     }
     if (windows && enabled.load(std::memory_order_relaxed))
-        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u earlyDepth=%u depthUsed=%u projectUsed=%u earlyBoxes=%u overlappingDepth=%u splitDepth=%u",
+        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u earlyDepth=%u depthUsed=%u projectUsed=%u earlyBoxes=%u overlappingDepth=%u splitDepth=%u splitRaster=%u nativeCommands=%u workerCommands=%u packetHits=%u",
             windows,pass[Model],pass[Player],pass[Scripted],pass[Bones],pass[Animation],
-            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,depthStarts.exchange(0),depthHits.exchange(0),projectionHits.exchange(0),earlyBoxes.exchange(0),depthOverlap.exchange(0),depthSplit.exchange(0));
+            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,depthStarts.exchange(0),depthHits.exchange(0),projectionHits.exchange(0),earlyBoxes.exchange(0),depthOverlap.exchange(0),depthSplit.exchange(0),depthRasterSplit.exchange(0),nativeCommands.exchange(0),workerCommands.exchange(0),packetHits.exchange(0));
     double avg[Count]{};
     for (int i = 0; i < Count; ++i) {
         auto ticks = totals[i].exchange(0, std::memory_order_relaxed);
