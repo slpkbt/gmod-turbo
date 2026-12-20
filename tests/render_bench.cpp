@@ -317,6 +317,46 @@ int main(int argc, char** argv) {
             assert(!memcmp(depth.data(),g_hiz.invW,sizeof(g_hiz.invW)));
             assert(!memcmp(mip.data(),g_hiz.mipMin,sizeof(g_hiz.mipMin)));
         }
+        for (int v=1;v<=32;++v) {
+            auto mat=view(v);
+            Vec3 lo{-15,-15,0},hi{15,15,72};
+            g_models.collect=g_propModels.collect=true;
+            for (unsigned i=0;i<128;++i) {
+                Vec3 pos{800+float(i),float(i)-70,45};
+                TestCandidate(g_models,i,pos,lo,hi);
+                TestCandidate(g_propModels,i,pos,lo,hi);
+            }
+            g_hiz.hasRasterMat=false;
+            assert(g_depth.submit(g_hiz,mat,g_mapGeneration,workers));
+            // A slot can change even if its key does not.
+            TestCandidate(g_models,1,Vec3{900,901,903},lo,hi);
+            waitReady();
+            ProjectedRange copied,expected;
+            g_hiz.mat=mat;
+            assert(!g_depth.copyProjection(g_hiz,g_mapGeneration+1,workers,copied));
+            assert(g_depth.copyProjection(g_hiz,g_mapGeneration,workers,copied));
+            assert(!g_depth.copyProjection(g_hiz,g_mapGeneration,workers,copied));
+            ProjectGeometry(g_hiz,expected,0,1);
+            assert(copied.pixels==expected.pixels && copied.tris.size()==expected.tris.size());
+            if (!copied.tris.empty()) assert(!memcmp(copied.tris.data(),expected.tris.data(),
+                copied.tris.size()*sizeof(ScreenTri)));
+            auto before=frame::earlyBoxes.load();
+            RasterizeHiZFrame(mat);
+            assert(frame::earlyBoxes.load()==before+255);
+            assert(g_models.items[1].matrixId!=g_models.matrixId);
+            for (unsigned i=0;i<128;++i) {
+                Vec3 pos{800+float(i),float(i)-70,45};
+                bool expectedHidden=IsRenderableOccludedByHiZ_Inner(pos,lo,hi,500000);
+                assert(g_propModels.items[i].tested);
+                assert(TestCandidate(g_models,i,pos,lo,hi)==expectedHidden);
+                assert(TestCandidate(g_propModels,i,pos,lo,hi)==expectedHidden);
+                pos.y+=v;
+                assert(TestCandidate(g_models,i,pos,lo,hi)==
+                    IsRenderableOccludedByHiZ_Inner(pos,lo,hi,500000));
+            }
+        }
+        g_models.clear();
+        g_propModels.clear();
         for(int mismatch=0;mismatch<4;++mismatch) {
             g_hiz.hasRasterMat=false;
             auto mat=view(1);

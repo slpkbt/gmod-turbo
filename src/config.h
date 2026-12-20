@@ -240,7 +240,8 @@ bool      EnginePatch_HasAVX2();
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_OnDisconnect();
 void WorkshopTurbo_StartPreLoadPrewarm();
-void WorkshopTurbo_StartPostSpawnPrewarm();
+void WorkshopTurbo_StartLocalPrewarm();
+void WorkshopTurbo_StopPrewarm();
 void WorkshopTurbo_Shutdown();
 
 // Parallel FastDL Pre-Downloader module (v4.4)

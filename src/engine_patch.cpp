@@ -1,6 +1,9 @@
 #include "config.h"
 #include "frame_profile.h"
 #include "gc_pacing.h"
+#include "read_ahead.h"
+#include "asset_crc.h"
+#include "lua_ahead.h"
 #include "material_commands.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
@@ -125,23 +128,6 @@ void FastBoot_InjectCommandLine() {
     }
 }
 
-static uint64_t PrewarmSingleFile(const std::wstring& fullPath, uint64_t maxBytes = 0) {
-    HANDLE h = CreateFileW(fullPath.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-
-    constexpr DWORD kChunk = 512 * 1024; // 512 KB sequential reads
-    std::vector<uint8_t> buf(kChunk);
-    uint64_t total = 0;
-    DWORD got = 0;
-    while (ReadFile(h, buf.data(), kChunk, &got, nullptr) && got > 0) {
-        total += got;
-        if (maxBytes > 0 && total >= maxBytes) break;
-    }
-    CloseHandle(h);
-    return total;
-}
-
 static DWORD_PTR g_prewarmECoreMask = 0;
 
 void FastBoot_StartPrewarmAsync() {
@@ -167,63 +153,21 @@ void FastBoot_StartPrewarmAsync() {
             if (pos != std::wstring::npos) steamAppsDir.resize(pos);
         }
 
-        struct PrewarmJob { std::wstring path; uint64_t maxBytes; };
-        std::vector<PrewarmJob> wave1Jobs;
-        wave1Jobs.reserve(32);
-
-        // FastBoot v3.1 Wave 1 (~300 MB): critical-path boot binaries, CEF, and VPK directories loaded in 0.05s..2.0s.
-        const std::wstring wave1[] = {
-            win64Dir + L"\\libcef.dll",
-            win64Dir + L"\\v8_context_snapshot.bin",
-            win64Dir + L"\\icudtl.dat",
-            win64Dir + L"\\html_chromium.dll",
-            win64Dir + L"\\menusystem.dll",
-            win64Dir + L"\\engine.dll",
-            win64Dir + L"\\materialsystem.dll",
-            win64Dir + L"\\shaderapidx9.dll",
-            win64Dir + L"\\studiorender.dll",
-            win64Dir + L"\\filesystem_stdio.dll",
-            win64Dir + L"\\datacache.dll",
-            win64Dir + L"\\vphysics.dll",
-            win64Dir + L"\\stdshader_dx9.dll",
-            win64Dir + L"\\client.dll",
-            win64Dir + L"\\server.dll",
-            win64Dir + L"\\lua_shared.dll",
-            win64Dir + L"\\resources.dll",
-            win64Dir + L"\\GameUI.dll",
-            win64Dir + L"\\vguimatsurface.dll",
-            win64Dir + L"\\vgui2.dll",
-            win64Dir + L"\\d3dcompiler_47.dll",
-            win64Dir + L"\\chrome_elf.dll",
-            rootDir  + L"\\garrysmod\\garrysmod_dir.vpk",
-            rootDir  + L"\\garrysmod\\scripts\\game_sounds_manifest.txt",
-            rootDir  + L"\\sourceengine\\hl2_misc_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_textures_dir.vpk",
-            rootDir  + L"\\sourceengine\\hl2_sound_misc_dir.vpk",
-        };
-        for (const auto& p : wave1) {
-            wave1Jobs.push_back(PrewarmJob{ p, 0 });
-        }
-
+        const auto jobs=ahead::bootPlan(rootDir);
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalBytes{0};
-        constexpr int kWorkers = 6;
-        std::vector<std::thread> workers;
-        workers.reserve(kWorkers);
-        for (int w = 0; w < kWorkers; ++w) {
-            workers.emplace_back([&]() {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                if (eMask != 0) {
-                    SetThreadAffinityMask(GetCurrentThread(), eMask);
-                }
-                for (;;) {
-                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= wave1Jobs.size()) break;
-                    totalBytes.fetch_add(PrewarmSingleFile(wave1Jobs[idx].path, wave1Jobs[idx].maxBytes), std::memory_order_relaxed);
-                }
-            });
-        }
-        for (auto& t : workers) t.join();
+        const int kWorkers=ahead::workers(6,[&]() {
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+            if (eMask) SetThreadAffinityMask(GetCurrentThread(),eMask);
+            ahead::Reader reader;
+            auto active=[] { return !FastJoin_IsInProgress(); };
+            while (active()) {
+                size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);
+                if (i>=jobs.size()) break;
+                const auto& job=jobs[i];
+                totalBytes.fetch_add(reader.read(job.path,job.offset,job.bytes,active),std::memory_order_relaxed);
+            }
+        });
 
         QueryPerformanceCounter(&t1);
         double ms = (double)(t1.QuadPart - t0.QuadPart) * 1000.0 / (double)freq.QuadPart;
@@ -237,6 +181,7 @@ void FastBoot_StartPrewarmAsync() {
         if (!g_cfg.enable_skip_startup_workshop) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
             if (eMask != 0) SetThreadAffinityMask(GetCurrentThread(), eMask);
+            ahead::Reader headerReader;
             uint32_t gmaCount = 0;
             std::wstring wsDir = steamAppsDir + L"\\workshop\\content\\4000";
             WIN32_FIND_DATAW fd{};
@@ -252,7 +197,7 @@ void FastBoot_StartPrewarmAsync() {
                             if (fd2.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
                             const wchar_t* dot = wcsrchr(fd2.cFileName, L'.');
                             if (dot && (_wcsicmp(dot, L".gma") == 0 || _wcsicmp(dot, L".bin") == 0)) {
-                                PrewarmSingleFile(sub + L"\\" + fd2.cFileName, 65536);
+                                headerReader.read(sub + L"\\" + fd2.cFileName,0,65536,[] {return !FastJoin_IsInProgress();});
                                 ++gmaCount;
                                 break;
                             }
@@ -1672,7 +1617,7 @@ void FastJoin_OnConnectStart() {
     uint64_t now = GetTickCount64();
     uint64_t prev = g_fastJoinLastPrewarmTick.load(std::memory_order_relaxed);
     // Debounce: don't re-arm connect session more than once every 12s
-    if (now - prev < 12000ULL) return;
+    if (prev && now - prev < 12000ULL) return;
     if (!g_fastJoinLastPrewarmTick.compare_exchange_strong(prev, now)) return;
 
     g_fastJoinConnectTick.store(now, std::memory_order_release);
@@ -1693,9 +1638,11 @@ void FastJoin_OnConnectStart() {
     // Ensure latest cl_downloadfilter / fps_max_menu CVars are active before connect!
     EnginePatch_RequestApplyCVars();
 
-    // Spawn 4-thread BELOW_NORMAL NVMe OS page-cache pre-warmer for top 2,500 most-recent cache/lua/*.lua files
-    // (keeps foreground BSP/GMA I/O unstarved while still warming RAM cache before RequestFiles!)
-    std::thread([]() {
+    WorkshopTurbo_StartLocalPrewarm();
+    // Read recent Lua pages concurrently with the initial connection handshake.
+    const auto epoch=g_luaAhead.reset();
+    const bool decode=g_cfg.enable_parallel_lua_unpack;
+    std::thread([epoch,decode]() {
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
@@ -1712,56 +1659,55 @@ void FastJoin_OnConnectStart() {
         files.reserve(4096);
 
         WIN32_FIND_DATAW fd{};
-        HANDLE hFind = FindFirstFileW((luaDir + L"\\*.lua").c_str(), &fd);
-        if (hFind != INVALID_HANDLE_VALUE) {
+        auto active=[&]{ return g_luaAhead.gen.load()==epoch && FastJoin_IsInProgress() &&
+                                !g_fastJoinLuaInitTick.load(std::memory_order_acquire); };
+        HANDLE hFind=FindFirstFileExW((luaDir+L"\\*.lua").c_str(),FindExInfoBasic,&fd,
+                                    FindExSearchNameMatch,nullptr,FIND_FIRST_EX_LARGE_FETCH);
+        if (hFind!=INVALID_HANDLE_VALUE) {
             do {
-                if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-                uint64_t mt = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
-                files.push_back(LuaFileEntry{ fd.cFileName, mt });
-            } while (FindNextFileW(hFind, &fd));
+                if (!active()) break;
+                if (fd.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) continue;
+                const auto mt=(uint64_t(fd.ftLastWriteTime.dwHighDateTime)<<32)|fd.ftLastWriteTime.dwLowDateTime;
+                files.push_back({fd.cFileName,mt});
+            } while (FindNextFileW(hFind,&fd));
             FindClose(hFind);
         }
-        if (files.empty()) return;
-
-        constexpr size_t kMaxPrewarm = 5000;
-        if (files.size() > kMaxPrewarm) {
-            std::nth_element(files.begin(), files.begin() + kMaxPrewarm, files.end(),
-                             [](const LuaFileEntry& a, const LuaFileEntry& b) { return a.mtime > b.mtime; });
-            files.resize(kMaxPrewarm);
-        }
-
+        if (!active() || files.empty()) return;
+        const auto n=std::min<size_t>(5000,files.size());
+        std::partial_sort(files.begin(),files.begin()+n,files.end(),
+            [](const auto& a,const auto& b){ return a.mtime>b.mtime; });
         std::atomic<size_t> nextIdx{0};
-        std::atomic<uint64_t> warmedCount{0};
-        constexpr int kThreads = 6;
-        std::vector<std::thread> workers;
-        workers.reserve(kThreads);
-        for (int t = 0; t < kThreads; ++t) {
-            workers.emplace_back([&]() {
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                uint8_t buf[65536];
-                for (;;) {
-                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= files.size()) break;
-                    std::wstring full = luaDir + L"\\" + files[idx].name;
-                    HANDLE h = CreateFileW(full.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-                    if (h != INVALID_HANDLE_VALUE) {
-                        DWORD rd = 0;
-                        while (ReadFile(h, buf, sizeof(buf), &rd, nullptr) && rd > 0) {}
-                        CloseHandle(h);
-                        warmedCount.fetch_add(1, std::memory_order_relaxed);
-                    }
+        std::atomic<uint64_t> warmedCount{0},decoded{0};
+        const auto mask=EnginePatch_GetBgMask();
+        auto threads=ahead::workers(6,[&] {
+            if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+            uint8_t buf[65536];
+            while (active()) {
+                auto i=nextIdx.fetch_add(1,std::memory_order_relaxed);
+                if (i>=n) break;
+                auto full=luaDir+L"\\"+files[i].name;
+                HANDLE h=CreateFileW(full.c_str(),GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                                     nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                if (h==INVALID_HANDLE_VALUE) continue;
+                DWORD rd=0;
+                const bool ok=ReadFile(h,buf,sizeof(buf),&rd,nullptr) && rd;
+                CloseHandle(h);
+                if (!ok) continue;
+                ++warmedCount;
+                if (decode && rd<sizeof(buf) && active()) {
+                    try { if (g_luaAhead.stage(epoch,buf,rd)) ++decoded; } catch (...) {}
                 }
-            });
-        }
-        for (auto& w : workers) if (w.joinable()) w.join();
+            }
+        });
+        if (g_luaAhead.gen.load()!=epoch) return;
 
         QueryPerformanceCounter(&t1);
         double ms = double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart);
         uint64_t cnt = warmedCount.load(std::memory_order_relaxed);
         g_stats.fastjoin_lua_prewarmed.store(cnt, std::memory_order_relaxed);
-        TurboLog("FastJoin v6.0: Pre-warmed %llu recent cache/lua files into OS RAM cache in %.0f ms (6 threads).",
-                 (unsigned long long)cnt, ms);
+        TurboLog("FastJoin | cache/lua files=%llu decoded=%llu time=%.0f ms workers=%u",
+                 (unsigned long long)cnt, decoded.load(), ms, threads);
     }).detach();
 }
 
@@ -1769,7 +1715,8 @@ void FastJoin_OnWorkshopDone() {
     FileSystemTurbo_Invalidate();
     if (!g_fastJoinInProgress.load(std::memory_order_relaxed)) return;
     uint64_t expected = 0;
-    g_fastJoinWorkshopDoneTick.compare_exchange_strong(expected, GetTickCount64(), std::memory_order_relaxed);
+    if (g_fastJoinWorkshopDoneTick.compare_exchange_strong(expected, GetTickCount64(), std::memory_order_relaxed))
+        WorkshopTurbo_StartPreLoadPrewarm();
 }
 
 void FastJoin_OnFirstWorldFrame() {
@@ -1810,8 +1757,7 @@ void FastJoin_OnFirstWorldFrame() {
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
     }
-    // v4.4: Gently pre-warm mounted server GMAs, FastDL audio & spawnicons on E-cores after spawn
-    WorkshopTurbo_StartPostSpawnPrewarm();
+    WorkshopTurbo_StopPrewarm();
 }
 
 // ---------------------------------------------------------------------------
@@ -2023,9 +1969,72 @@ static void TryInstallAndSyncHudRtCompositor(void* L) {
     }
 }
 
+using FnPushClosure=void (*)(void*,int (*)(void*),int);
+using FnPushString=void (*)(void*,const char*);
+static FnPushClosure g_pushClosure=nullptr;
+static FnPushString g_pushString=nullptr;
+static std::atomic<void*> g_crcChecked{nullptr};
+static std::atomic<uint64_t> g_crcBytes{0},g_crcBlocks{0},g_crcCalls{0},g_crcTicks{0};
+
+static int AssetChecksum(void* L) {
+    if (GetCurrentThreadId()!=g_mainThreadId || g_lua_gettop(L)!=1) return 0;
+    size_t bytes=0;
+    const char* s=g_lua_tolstring(L,1,&bytes);
+    if (!s || bytes>asset_crc::limit) return 0;
+    const auto start=frame::now();
+    unsigned offloaded=0;
+    const auto crc=asset_crc::checksum(reinterpret_cast<const unsigned char*>(s),bytes,
+        EnginePatch_GetHiZWorkerCount(),offloaded);
+    if (bytes>=4*asset_crc::block) {
+        g_crcTicks.fetch_add(frame::now()-start,std::memory_order_relaxed);
+        g_crcBytes.fetch_add(bytes,std::memory_order_relaxed);
+        g_crcBlocks.fetch_add(offloaded,std::memory_order_relaxed);
+        g_crcCalls.fetch_add(1,std::memory_order_relaxed);
+    }
+    char result[16];
+    std::snprintf(result,sizeof(result),"%u",crc);
+    g_pushString(L,result);
+    return 1;
+}
+
+static void TryInstallAssetChecksum(void* L) {
+    if (!g_cfg.parallel_scene || !g_pushClosure || !g_pushString || !g_lua_tolstring ||
+        GetCurrentThreadId()!=g_mainThreadId || g_crcChecked.load()==L) return;
+    static const char* kAssetChecksum =
+        "local native = ... "
+        "if not (util and util.CRC and string and string.char) then return 'wait' end "
+        "local orig,kind,select = util.CRC,type,select "
+        "local probe = 'GMAD' .. string.char(3,0,1,255,0,42) "
+        "if orig('a')~='3904355907' or orig(probe)~=native(probe) then return 'stock' end "
+        "util.CRC = function(...) "
+        "  local s=... "
+        "  if kind(s)=='string' and #s>=1048576 and #s<=67108864 and select('#',...)==1 then "
+        "    local v=native(s) if v then return v end "
+        "  end "
+        "  return orig(...) "
+        "end "
+        "return 'active'";
+    const int top=g_lua_gettop(L);
+    bool retry=false,ok=false;
+    if (!g_luaL_loadstring(L,kAssetChecksum)) {
+        g_pushClosure(L,AssetChecksum,0);
+        if (!g_lua_pcall(L,1,1,0)) {
+            auto status=g_lua_tolstring(L,-1,nullptr);
+            retry=status && !std::strcmp(status,"wait");
+            ok=status && !std::strcmp(status,"active");
+        }
+    }
+    g_lua_settop(L,top);
+    if (!retry) {
+        g_crcChecked.store(L);
+        TurboLog("FastJoin | Asset CRC: %s",ok?"active":"stock");
+    }
+}
+
 static void TryInstallClientLuaExtras(void* L) {
     if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
 
+    TryInstallAssetChecksum(L);
     // 1. surface.CreateFont deduplicator + LuaJIT surface.GetTextSize L1 cache + static Material() cache
     //    Live DarkRP profiling showed 500,000+ surface.GetTextSize calls/sec burning 6.7% Main Thread
     //    in Lua->C++ FFI + UTF-8->UTF-16 conversion + CFontAmalgam scans!
@@ -3071,6 +3080,10 @@ static void TryRunPostSpawnExtras(void* L) {
     static uint64_t lastCosts = 0;
     if (frame::enabled.load(std::memory_order_relaxed) && nowTick-lastCosts >= 10000ULL) {
         lastCosts = nowTick;
+        if (auto n=g_crcCalls.exchange(0))
+            TurboLog("ASSETS | crcCalls=%llu bytes=%llu workerBlocks=%llu elapsedMs=%.3f",n,
+                g_crcBytes.exchange(0),g_crcBlocks.exchange(0),
+                g_crcTicks.exchange(0)*1000.0/double(g_qpcFreq.QuadPart));
         int top = g_lua_gettop(L);
         if (g_luaL_loadstring(L, "return surface and surface.__gt_mat_stats and surface.__gt_mat_stats() or ''") == 0 &&
             g_lua_pcall(L,0,1,0)==0) {
@@ -3748,6 +3761,7 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     if (isClient) {
         g_clientLuaIface.store(nullptr, std::memory_order_release);
         g_clientEntCacheInstalledL.store(nullptr, std::memory_order_release);
+        g_crcChecked.store(nullptr);
         g_clientFontDedupInstalledL.store(nullptr, std::memory_order_release);
         g_clientSpawnIconInstalledL.store(nullptr, std::memory_order_release);
         g_sqliteWalClientL.store(nullptr, std::memory_order_release);
@@ -3767,6 +3781,13 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
             RestoreChromiumPriorityNow();
             void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
             FastDisconnect_PrepareClientLuaClose(L);
+        }
+        // A real disconnect ends debouncing even for joins under 12 seconds.
+        if (g_fastJoinLuaInitTick.exchange(0)) {
+            g_fastJoinInProgress.store(false);
+            g_fastJoinConnectTick.store(0);
+            g_fastJoinSpawnedTick.store(0);
+            g_fastJoinLastPrewarmTick.store(0);
         }
         FileSystemTurbo_Invalidate();
         WorkshopTurbo_OnDisconnect();
@@ -3840,6 +3861,8 @@ static void TryHookLuaShared() {
     g_lua_settop      = reinterpret_cast<FnLuaSetTop>(GetProcAddress(hLua, "lua_settop"));
     g_luaL_loadstring = reinterpret_cast<FnLuaLoadString>(GetProcAddress(hLua, "luaL_loadstring"));
     g_lua_pcall       = reinterpret_cast<FnLuaPCall>(GetProcAddress(hLua, "lua_pcall"));
+    g_pushClosure     = reinterpret_cast<FnPushClosure>(GetProcAddress(hLua,"lua_pushcclosure"));
+    g_pushString      = reinterpret_cast<FnPushString>(GetProcAddress(hLua,"lua_pushstring"));
     g_lua_tolstring   = reinterpret_cast<FnLuaToLString>(GetProcAddress(hLua, "lua_tolstring"));
     g_lua_gc          = reinterpret_cast<FnLuaGC>(GetProcAddress(hLua, "lua_gc"));
     g_luaJIT_setmode  = reinterpret_cast<FnLuaJITSetMode>(GetProcAddress(hLua, "luaJIT_setmode"));

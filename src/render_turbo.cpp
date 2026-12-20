@@ -770,7 +770,7 @@ struct ProjectedBox {
     float threshold;
 };
 
-static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax, ProjectedBox& box) {
+static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax, ProjectedBox& box, const HiZState& view=g_hiz) {
     // Conservative +24 unit AABB padding on every axis so peeking limbs/weapons NEVER pop
     float x0 = org.x + bmin.x - 24.0f, x1 = org.x + bmax.x + 24.0f;
     float y0 = org.y + bmin.y - 24.0f, y1 = org.y + bmax.y + 24.0f;
@@ -785,7 +785,7 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
     };
     for (int i = 0; i < 8; ++i) {
         float sx, sy, iw;
-        if (!ProjectPointInvW(g_hiz.mat, corners[i], sx, sy, iw)) {
+        if (!ProjectPointInvW(view.mat, corners[i], sx, sy, iw,view)) {
             return false; // Straddles near plane -> never cull
         }
         if (sx < minSX) minSX = sx;
@@ -795,8 +795,8 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
         if (iw > maxBoxInvW) maxBoxInvW = iw;
     }
 
-    const int W    = g_hiz.w;
-    const int H    = g_hiz.h;
+    const int W    = view.w;
+    const int H    = view.h;
 
     int ix0 = std::max(0, static_cast<int>(std::floor(minSX)));
     int ix1 = std::min(W - 1, static_cast<int>(std::ceil(maxSX)));
@@ -808,6 +808,36 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
     const float thresholdInvW = maxBoxInvW * 1.03f;
 
     box = {ix0, ix1, iy0, iy1, thresholdInvW};
+    return true;
+}
+
+static bool TestModelBox(const ProjectedBox& box, const HiZState& view=g_hiz) {
+    const auto [ix0,ix1,iy0,iy1,thresholdInvW] = box;
+    const int W = view.w, mipW = view.mipW;
+    // Fast Level-1 4x4 Conservative Min-Z Mip Check (1-4 reads for 90% of occluded entities!)
+    const int mx0 = ix0 >> 2, mx1 = ix1 >> 2;
+    const int my0 = iy0 >> 2, my1 = iy1 >> 2;
+    bool allCoarseOccluded = true;
+    for (int my = my0; my <= my1 && allCoarseOccluded; ++my) {
+        const float* mrow = view.mipMin + my * mipW;
+        for (int mx = mx0; mx <= mx1; ++mx) {
+            if (mrow[mx] <= thresholdInvW) {
+                allCoarseOccluded = false;
+                break;
+            }
+        }
+    }
+    if (allCoarseOccluded) return true;
+
+    // Refine on fine grid only when straddling an occluder edge
+    for (int py = iy0; py <= iy1; ++py) {
+        const float* row = view.invW + py * W;
+        for (int px = ix0; px <= ix1; ++px) {
+            if (row[px] <= thresholdInvW) {
+                return false; // At least one pixel potentially visible!
+            }
+        }
+    }
     return true;
 }
 
@@ -1463,15 +1493,18 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
-        if (g_cfg.parallel_scene && frame::mode()==1 &&
-            GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed) &&
-            g_depth.consume(g_hiz,g_mapGeneration,g_jobPool.WorkerCount())) {
+        const bool early = g_cfg.parallel_scene && frame::mode()==1 &&
+            GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed);
+        if (early && g_depth.consume(g_hiz,g_mapGeneration,g_jobPool.WorkerCount())) {
             g_hiz.frameValid=true;
             return;
         }
         frame::Scope project(frame::Project);
         const auto mode = frame::mode();
-        const bool eligible = mode && g_jobPool.WorkerCount() && g_hiz.tris.size() >= 2048;
+        // During a late raster we can still reuse the immutable projection.
+        const bool projected = early && g_depth.copyProjection(g_hiz,g_mapGeneration,
+            g_jobPool.WorkerCount(),g_projected[0]);
+        const bool eligible = !projected && mode && g_jobPool.WorkerCount() && g_hiz.tris.size() >= 2048;
         const bool usePool = eligible && (mode == 2 || g_projectionPolicy.choose());
         const auto start = eligible && mode == 1 ? frame::now() : 0;
         g_projectedCount = usePool ? g_jobPool.WorkerCount() + 1 : 1;
@@ -1480,7 +1513,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         const bool propsReady = g_propModels.collect && g_propModels.size >= 48;
         g_propModels.prepared = usePool && propsReady;
         if (usePool) g_jobPool.RunParallel(RenderJobPool::kProject);
-        else ProjectSlice(0, 1);
+        else if (!projected) ProjectSlice(0, 1);
         if (start) g_projectionPolicy.record(usePool, frame::now() - start);
         size_t visible = 0;
         uint64_t pixels = 0;
@@ -1545,36 +1578,6 @@ static inline bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float 
     float radSq = sx * sx + sy * sy + sz * sz;
     if (radSq <= 0.1f || radSq > maxRadSq) return false;
     return radSq < (ratioSq * distSq);
-}
-
-static bool TestModelBox(const ProjectedBox& box) {
-    const auto [ix0,ix1,iy0,iy1,thresholdInvW] = box;
-    const int W = g_hiz.w, mipW = g_hiz.mipW;
-    // Fast Level-1 4x4 Conservative Min-Z Mip Check (1-4 reads for 90% of occluded entities!)
-    const int mx0 = ix0 >> 2, mx1 = ix1 >> 2;
-    const int my0 = iy0 >> 2, my1 = iy1 >> 2;
-    bool allCoarseOccluded = true;
-    for (int my = my0; my <= my1 && allCoarseOccluded; ++my) {
-        const float* mrow = g_hiz.mipMin + my * mipW;
-        for (int mx = mx0; mx <= mx1; ++mx) {
-            if (mrow[mx] <= thresholdInvW) {
-                allCoarseOccluded = false;
-                break;
-            }
-        }
-    }
-    if (allCoarseOccluded) return true;
-
-    // Refine on fine grid only when straddling an occluder edge
-    for (int py = iy0; py <= iy1; ++py) {
-        const float* row = g_hiz.invW + py * W;
-        for (int px = ix0; px <= ix1; ++px) {
-            if (row[px] <= thresholdInvW) {
-                return false; // At least one pixel potentially visible!
-            }
-        }
-    }
-    return true;
 }
 
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {

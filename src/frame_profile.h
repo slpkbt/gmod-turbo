@@ -49,7 +49,7 @@ inline uint64_t now() {
 enum Pass { Model, Player, Scripted, Bones, Animation, Interpolation, Think,
             Shadows, StaticDraw, Particle, PassCount };
 inline std::atomic<uint64_t> passTicks[PassCount]{};
-inline std::atomic<unsigned> depthStarts{0},depthHits{0};
+inline std::atomic<unsigned> depthStarts{0},depthHits{0},projectionHits{0},earlyBoxes{0};
 inline std::atomic<unsigned> poseQueued{0}, poseHits{0}, passes{0};
 inline std::atomic<unsigned> measured{0}, workerBoxes{0};
 inline std::atomic<DWORD> owner{0};
@@ -116,9 +116,9 @@ inline void report(const Distribution& samples, double frequency, DWORD mainId, 
         if (windows) pass[i] = ticks * 1000.0 / frequency / windows;
     }
     if (windows && enabled.load(std::memory_order_relaxed))
-        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u earlyDepth=%u depthUsed=%u",
+        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u earlyDepth=%u depthUsed=%u projectUsed=%u earlyBoxes=%u",
             windows,pass[Model],pass[Player],pass[Scripted],pass[Bones],pass[Animation],
-            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,depthStarts.exchange(0),depthHits.exchange(0));
+            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,depthStarts.exchange(0),depthHits.exchange(0),projectionHits.exchange(0),earlyBoxes.exchange(0));
     double avg[Count]{};
     for (int i = 0; i < Count; ++i) {
         auto ticks = totals[i].exchange(0, std::memory_order_relaxed);

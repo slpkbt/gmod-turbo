@@ -61,3 +61,13 @@ SOURCE reports the actual pass count, poseJobs submitted and poseHits consumed. 
 If no timed event reached the hook dispatcher, the client samples registered handlers for one interval and restores each unchanged entry. Some custom hook implementations expose copies, so an empty report does not rule out Lua cost. MAIN uses the existing spike sampler for a short window of ordinary frames. Module shares include blocked samples and cannot be added to SOURCE time.
 
 The scene checks exercise the real cache hook with a fake renderable, compare matrix bytes, and cover stale inputs, queue saturation, storage rotation, new masks and shutdown. Run the Lua fixtures with python tests/darkrp_hotpath.py using lupa with LuaJIT 2.1.
+
+### 7.0-dev.8 scene and loading checks
+
+The shadow callback can submit one private software depth pass. In SOURCE, earlyDepth counts launches, depthUsed counts completed depth buffers imported, and projectUsed counts intermediate projections reused when rasterization is still running. earlyBoxes counts imported bounds results. Each later draw still validates current origin and bounds. No engine handles are passed to that worker. Check both maps with moving cameras, a changed key, and the original serial fallback.
+
+Boot reads use up to six threads. Local model, material, sound and icon reads use up to three background threads during connection and stop on spawn. The cache/lua workers also decompress recent files during connection. Disk hits require identical compressed bytes. The staging budget is 64 MiB and no script is executed by the reader. Compare connection intervals using FastJoin and keep them separate from playing time.
+
+The optional ParallelScene checksum path verifies the client implementation on text and binary data first. ASSETS reports large checksum calls, input bytes, worker blocks and total elapsed time. The caller must receive the checksum before returning to Lua.
+
+Build the C++ tests with assertions enabled on x64 Windows. Pass the game root to read_ahead, optional uncompressed GMAD files with trailing CRC to asset_crc, and one or more local cache/lua files under 64 KiB to lua_ahead. Link lua_ahead with the same LzmaDec object used in the DLL. These tests read local fixtures without modifying them.

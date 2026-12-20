@@ -164,3 +164,34 @@ assert(surface.__gt_mat_stats():find('peakMs=3.000',1,true))
 assert(surface.__gt_mat_stats():find('loads=0',1,true))
 """)
 print("Material eviction, distinct flags, mutable paths and failures passed")
+
+crc=LuaRuntime()
+chunk=script("kAssetChecksum")
+assert crc.execute(chunk)=="wait"
+crc.execute("""
+function native(s)
+    if s:sub(1,4)=='GMAD' then return 'probe' end
+    if s:sub(1,1)=='!' then return nil end
+    return 'parallel'
+end
+util={CRC=function(...) return 'unknown' end}
+""")
+assert crc.execute(chunk,crc.globals().native)=="stock"
+crc.execute("""
+function util.CRC(s,...)
+    if s=='a' then return '3904355907' end
+    if type(s)=='string' and s:sub(1,4)=='GMAD' then return 'probe' end
+    return 'original',select('#',...)
+end
+""")
+assert crc.execute(chunk,crc.globals().native)=="active"
+crc.execute("""
+local big=string.rep('X',1048576)
+assert(util.CRC(big)=='parallel')
+assert(util.CRC('!'..big)=='original')
+assert(util.CRC(big:sub(2))=='original')
+assert(util.CRC({})=='original')
+local v,n=util.CRC(big,nil)
+assert(v=='original' and n==1)
+""")
+print("Large asset routing, unavailable native worker and incompatible checksum passed")
