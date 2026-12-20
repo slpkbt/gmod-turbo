@@ -21,7 +21,24 @@ For a client comparison, launch with `-turboab +map gm_construct`, use a repeata
 - `Telemetry.FrameProfile` adds frame percentiles and average CPU stage wall times to the existing stats log. Requires LogStats. Join time overlaps other stages. Cycle measures the wrapped Lua interface cycle only. Present measures the CPU call, not GPU execution.
 - `DeepTurbo.ParallelProjection` selects baseline (0), automatic (1) or forced parallel for eligible work (2). Existing large-batch parallelism remains available in baseline. Automatic mode evaluates wakeup and wait costs every 512 eligible jobs per workload class. It requires at least a 10% measured reduction.
 - `CPU.PinVisibilityWorkers` defaults to 0 for OS scheduling of visibility workers. Set to 1 and restart to restore the previous fixed affinity.
-- `DeepTurbo.PipelineStaticProps` controls overlap for batches of at least 1024 entries with workers available. Mode 0 disables overlap.
+- `DeepTurbo.PipelineStaticProps` controls overlap for large batches with workers available. Mode 0 uses the serial prop path. With Hi-Z active, the parallel threshold is 512 handles.
 - `scripts/sample_game.py` uses Python with psutil, PowerShell 7 and optional nvidia-smi. Windows 3D counters are process-specific. NVIDIA utilization and power cover the device. Missing counters do not imply zero load.
 
 The preview does not replace the engine material system or submit concurrent D3D9 draw calls. Check water, mirrors, shadows, dynamic props and scene transitions in the target game mode before a public release.
+
+## 7.0-dev scene preparation
+
+- ParallelScene uses the persistent pool for BSP material classification, mesh preparation, current-view model box projection and ordered compaction of the array supplied to DrawStaticProps. The model cache validates exact origin, bounds and camera identity. It never caches the decision to hide a model.
+- QueuedMaterials requests mat_queue_mode 2 on DXVK with at least four fast cores through EnableMulticoreCVars. Disabling it restores automatic mode. It also controls the choice between scheduling hints and the older fixed worker mask at startup.
+- TrimMaterialUploads removes identical prefixes and suffixes from contiguous shader constant writes on DXVK with EnableShaderConstCache. State blocks bypass this optimization. Draw order, shader selection, sampler settings and texture resolution are unchanged.
+- The Source material system retains shader binding and draw execution. Workers only read copied geometry and opaque handle values. They do not invoke Lua, Source object methods or D3D9.
+
+Correctness checks without timing runs, after building the project and setting $map to a local gm_construct.bsp file
+
+~~~powershell
+zig c++ -target x86_64-windows-gnu -O3 -UNDEBUG -std=c++20 tests/render_bench.cpp -o dist/scene_checks.exe
+foreach ($workers in 0,1,2,4) { dist/scene_checks.exe $map $workers check }
+dist/scene_checks.exe $map 4 check-sse
+zig c++ -target x86_64-windows-gnu -O3 -UNDEBUG -std=c++20 tests/material_commands.cpp -o dist/material_checks.exe
+dist/material_checks.exe
+~~~

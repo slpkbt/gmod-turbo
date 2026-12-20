@@ -22,6 +22,8 @@ struct TurboConfig {
     bool use_dxvk = true;
     bool enable_borderless_fullscreen = true; // v4.1: Native-res borderless windowed (zero black-screen mode switch & instant Alt-Tab)
     bool enable_state_cache = true;
+    bool queued_materials = true;
+    bool trim_material_uploads = true;
     bool enable_shader_const_cache = true;
     bool enable_resource_cache = true; // v3.2: SetTexture/VS/PS/Decl/Stream/Indices/ConstB cache
 
@@ -38,6 +40,7 @@ struct TurboConfig {
     bool enable_lua_ent_cache = true;   // v4.1: Client 1-frame snapshot cache for ents.GetAll() / player.GetAll() + Lua Hook Profiler
 
     // CPU & Threading
+    bool parallel_scene = true;
     bool pin_visibility_workers = false; // restart only
     bool enable_threadpool_unlock = true;
     int  threadpool_max_threads = 0; // 0 = auto (all P-cores / min(logical-2, 12))

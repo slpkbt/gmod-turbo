@@ -1,5 +1,6 @@
 #include "config.h"
 #include "frame_profile.h"
+#include "material_commands.h"
 #include <d3d9.h>
 #include <algorithm>
 #include <cctype>
@@ -183,7 +184,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
     if (!f) return;
     fputs(
         "; ============================================================================\n"
-        "; GModTurbo x64 v6.3 Configuration (auto-generated)\n"
+        "; GModTurbo x64 7.0-dev Configuration (auto-generated)\n"
         "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
         "; ============================================================================\n\n"
         "[General]\n"
@@ -209,12 +210,14 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "BorderlessFullscreen=1\n"
         "EnableStateCache=1\n"
         "EnableShaderConstCache=1\n"
+        "TrimMaterialUploads=1\n"
         "EnableResourceCache=1\n\n"
         "[DeepTurbo]\n"
         "EnableSlabAllocator=1\n"
         "EnableBoneCache=1\n"
         "EnableSmartShadows=1\n"
         "EnableHiZOcclusion=1\n"
+        "ParallelScene=1\n"
         "EnableStaticPropCull=1\n"
         "EnableSurfaceTurbo=1\n"
         "EnableFileSystemCache=1\n"
@@ -247,6 +250,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "GCBudgetUs=450\n\n"
         "[Engine]\n"
         "EnableMulticoreCVars=1\n"
+        "QueuedMaterials=1\n"
         "Disable3DSky=0\n"
         "FpsMax=-1\n\n"
         "[Workshop]\n"
@@ -302,6 +306,8 @@ void TurboLoadConfig() {
     g_cfg.use_dxvk                    = ini.GetBool("Render",    "UseDXVK", true);
     g_cfg.enable_borderless_fullscreen= ini.GetBool("Render",    "BorderlessFullscreen", true);
     g_cfg.enable_state_cache          = ini.GetBool("Render",    "EnableStateCache", true);
+    g_cfg.trim_material_uploads       = ini.GetBool("Render", "TrimMaterialUploads", true);
+    g_cfg.queued_materials            = ini.GetBool("Engine", "QueuedMaterials", true);
     g_cfg.enable_shader_const_cache   = ini.GetBool("Render",    "EnableShaderConstCache", true);
     g_cfg.enable_resource_cache       = ini.GetBool("Render",    "EnableResourceCache", true);
 
@@ -325,6 +331,7 @@ void TurboLoadConfig() {
     g_cfg.skip_skybox_lua_pass        = ini.GetBool("DeepTurbo", "SkipSkyboxLuaPass", true);
     g_cfg.enable_model_prewarm        = ini.GetBool("DeepTurbo", "EnableModelPrewarm", true);
 
+    g_cfg.parallel_scene              = ini.GetBool("DeepTurbo", "ParallelScene", true);
     g_cfg.pin_visibility_workers      = ini.GetBool("CPU", "PinVisibilityWorkers", false);
     g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
     g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
@@ -517,7 +524,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 v6.3 Native Optimizer initializing...");
+    TurboLog("GModTurbo x64 7.0-dev | Parallel scene preparation");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -727,6 +734,7 @@ struct D3D9StateCache {
 };
 
 static D3D9StateCache g_cache;
+static thread_local material::Counters g_calls;
 
 // ---------------------------------------------------------------------------
 // IDirect3DStateBlock9::Apply Hook
@@ -909,6 +917,7 @@ static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESEN
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
+    g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
@@ -918,6 +927,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags) {
+    g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
@@ -935,10 +945,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWO
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetViewport(IDirect3DDevice9* dev, const D3DVIEWPORT9* vp) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (vp && g_cache.CheckOwnerState(dev)) {
         if (g_cache.viewportValid && std::memcmp(&g_cache.viewportVal, vp, sizeof(D3DVIEWPORT9)) == 0) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetViewport(dev, vp);
@@ -952,10 +962,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetViewport(IDirect3DDevice9* dev, const D
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetScissorRect(IDirect3DDevice9* dev, const RECT* rect) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (rect && g_cache.CheckOwnerState(dev)) {
         if (g_cache.scissorValid && std::memcmp(&g_cache.scissorVal, rect, sizeof(RECT)) == 0) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetScissorRect(dev, rect);
@@ -969,11 +979,11 @@ static HRESULT STDMETHODCALLTYPE Hook_SetScissorRect(IDirect3DDevice9* dev, cons
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DRENDERSTATETYPE state, DWORD val) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t idx = static_cast<uint32_t>(state);
     if (idx < 256 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.rsValid[idx] && g_cache.rsVal[idx] == val) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetRenderState(dev, state, val);
@@ -987,11 +997,11 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderState(IDirect3DDevice9* dev, D3DR
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWORD sampler, D3DSAMPLERSTATETYPE type, DWORD val) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t t = static_cast<uint32_t>(type);
     if (sampler < 16 && t < 16 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.ssValid[sampler][t] && g_cache.ssVal[sampler][t] == val) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetSamplerState(dev, sampler, type, val);
@@ -1005,11 +1015,11 @@ static HRESULT STDMETHODCALLTYPE Hook_SetSamplerState(IDirect3DDevice9* dev, DWO
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DWORD stage, D3DTEXTURESTAGESTATETYPE type, DWORD val) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     uint32_t t = static_cast<uint32_t>(type);
     if (stage < 8 && t < 36 && g_cache.CheckOwnerState(dev)) {
         if (g_cache.tssValid[stage][t] && g_cache.tssVal[stage][t] == val) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetTexStageState(dev, stage, type, val);
@@ -1023,16 +1033,17 @@ static HRESULT STDMETHODCALLTYPE Hook_SetTexStageState(IDirect3DDevice9* dev, DW
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
-    g_stats.state_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.states, g_stats.state_calls_total);
     if (g_cache.CheckOwnerState(dev)) {
         if (g_cache.fvfValid && g_cache.fvfVal == fvf) {
-            g_stats.state_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedStates, g_stats.state_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetFVF(dev, fvf);
         if (SUCCEEDED(hr)) {
             g_cache.fvfVal   = fvf;
             g_cache.fvfValid = true;
+            g_cache.vdeclValid = false;
         }
         return hr;
     }
@@ -1040,52 +1051,36 @@ static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
-    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
-    if (data && count > 0 && startReg + count <= 256 && g_cache.CheckOwnerConst(dev)) {
-        bool allMatch = true;
-        for (UINT i = 0; i < count; ++i) {
-            if (!g_cache.vsConstValid[startReg + i]) { allMatch = false; break; }
-        }
-        if (allMatch && std::memcmp(g_cache.vsConstF[startReg], data, count * 16) == 0) {
-            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
-            return D3D_OK;
-        }
-        HRESULT hr = g_origSetVSConstF(dev, startReg, data, count);
-        if (SUCCEEDED(hr)) {
-            std::memcpy(g_cache.vsConstF[startReg], data, count * 16);
-            std::memset(&g_cache.vsConstValid[startReg], 1, count);
-        }
-        return hr;
-    }
-    return g_origSetVSConstF(dev, startReg, data, count);
+    g_calls.add(g_calls.constants, g_stats.const_calls_total);
+    if (!g_cache.CheckOwnerConst(dev)) return g_origSetVSConstF(dev,startReg,data,count);
+    bool skipped;
+    const HRESULT hr = material::upload(g_cache.vsConstF, g_cache.vsConstValid,
+        startReg, data, count, g_cfg.trim_material_uploads && g_stats.dxvk_active.load(std::memory_order_relaxed),
+        skipped, [&](UINT first, const float* src, UINT n) {
+            return g_origSetVSConstF(dev,first,src,n);
+        });
+    if (skipped) g_calls.add(g_calls.skippedConstants, g_stats.const_calls_filtered);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPSConstF(IDirect3DDevice9* dev, UINT startReg, const float* data, UINT count) {
-    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
-    if (data && count > 0 && startReg + count <= 224 && g_cache.CheckOwnerConst(dev)) {
-        bool allMatch = true;
-        for (UINT i = 0; i < count; ++i) {
-            if (!g_cache.psConstValid[startReg + i]) { allMatch = false; break; }
-        }
-        if (allMatch && std::memcmp(g_cache.psConstF[startReg], data, count * 16) == 0) {
-            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
-            return D3D_OK;
-        }
-        HRESULT hr = g_origSetPSConstF(dev, startReg, data, count);
-        if (SUCCEEDED(hr)) {
-            std::memcpy(g_cache.psConstF[startReg], data, count * 16);
-            std::memset(&g_cache.psConstValid[startReg], 1, count);
-        }
-        return hr;
-    }
-    return g_origSetPSConstF(dev, startReg, data, count);
+    g_calls.add(g_calls.constants, g_stats.const_calls_total);
+    if (!g_cache.CheckOwnerConst(dev)) return g_origSetPSConstF(dev,startReg,data,count);
+    bool skipped;
+    const HRESULT hr = material::upload(g_cache.psConstF, g_cache.psConstValid,
+        startReg, data, count, g_cfg.trim_material_uploads && g_stats.dxvk_active.load(std::memory_order_relaxed),
+        skipped, [&](UINT first, const float* src, UINT n) {
+            return g_origSetPSConstF(dev,first,src,n);
+        });
+    if (skipped) g_calls.add(g_calls.skippedConstants, g_stats.const_calls_filtered);
+    return hr;
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetTexture(IDirect3DDevice9* dev, DWORD stage, IDirect3DBaseTexture9* tex) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (stage < 16 && g_cache.CheckOwnerRes(dev)) {
         if (g_cache.texValid[stage] && g_cache.textures[stage] == tex) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetTexture(dev, stage, tex);
@@ -1099,10 +1094,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetTexture(IDirect3DDevice9* dev, DWORD st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVertexDecl(IDirect3DDevice9* dev, IDirect3DVertexDeclaration9* decl) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.vdeclValid && g_cache.vdecl == decl) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetVertexDecl(dev, decl);
@@ -1117,10 +1112,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVertexDecl(IDirect3DDevice9* dev, IDire
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVertexShader(IDirect3DDevice9* dev, IDirect3DVertexShader9* shader) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.vsValid && g_cache.vs == shader) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetVertexShader(dev, shader);
@@ -1134,10 +1129,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVertexShader(IDirect3DDevice9* dev, IDi
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPixelShader(IDirect3DDevice9* dev, IDirect3DPixelShader9* shader) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.psValid && g_cache.ps == shader) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetPixelShader(dev, shader);
@@ -1151,13 +1146,13 @@ static HRESULT STDMETHODCALLTYPE Hook_SetPixelShader(IDirect3DDevice9* dev, IDir
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetStreamSource(IDirect3DDevice9* dev, UINT stream, IDirect3DVertexBuffer9* vb, UINT off, UINT stride) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (stream < 4 && g_cache.CheckOwnerRes(dev)) {
         if (g_cache.streamValid[stream] &&
             g_cache.streams[stream].vb == vb &&
             g_cache.streams[stream].off == off &&
             g_cache.streams[stream].stride == stride) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetStreamSource(dev, stream, vb, off, stride);
@@ -1171,10 +1166,10 @@ static HRESULT STDMETHODCALLTYPE Hook_SetStreamSource(IDirect3DDevice9* dev, UIN
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetIndices(IDirect3DDevice9* dev, IDirect3DIndexBuffer9* ib) {
-    g_stats.res_calls_total.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.resources, g_stats.res_calls_total);
     if (g_cache.CheckOwnerRes(dev)) {
         if (g_cache.ibValid && g_cache.ib == ib) {
-            g_stats.res_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedResources, g_stats.res_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetIndices(dev, ib);
@@ -1188,8 +1183,8 @@ static HRESULT STDMETHODCALLTYPE Hook_SetIndices(IDirect3DDevice9* dev, IDirect3
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetVSConstB(IDirect3DDevice9* dev, UINT startReg, const BOOL* data, UINT count) {
-    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
-    if (data && count > 0 && startReg + count <= 16 && g_cache.CheckOwnerConst(dev)) {
+    g_calls.add(g_calls.constants, g_stats.const_calls_total);
+    if (data && count > 0 && startReg < 16 && count <= 16-startReg && g_cache.CheckOwnerConst(dev)) {
         bool allMatch = true;
         for (UINT i = 0; i < count; ++i) {
             if (!g_cache.vsConstBValid[startReg + i] || ((g_cache.vsConstB[startReg + i] != 0) != (data[i] != 0))) {
@@ -1198,7 +1193,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVSConstB(IDirect3DDevice9* dev, UINT st
             }
         }
         if (allMatch) {
-            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedConstants, g_stats.const_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetVSConstB(dev, startReg, data, count);
@@ -1214,8 +1209,8 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVSConstB(IDirect3DDevice9* dev, UINT st
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetPSConstB(IDirect3DDevice9* dev, UINT startReg, const BOOL* data, UINT count) {
-    g_stats.const_calls_total.fetch_add(1, std::memory_order_relaxed);
-    if (data && count > 0 && startReg + count <= 16 && g_cache.CheckOwnerConst(dev)) {
+    g_calls.add(g_calls.constants, g_stats.const_calls_total);
+    if (data && count > 0 && startReg < 16 && count <= 16-startReg && g_cache.CheckOwnerConst(dev)) {
         bool allMatch = true;
         for (UINT i = 0; i < count; ++i) {
             if (!g_cache.psConstBValid[startReg + i] || ((g_cache.psConstB[startReg + i] != 0) != (data[i] != 0))) {
@@ -1224,7 +1219,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetPSConstB(IDirect3DDevice9* dev, UINT st
             }
         }
         if (allMatch) {
-            g_stats.const_calls_filtered.fetch_add(1, std::memory_order_relaxed);
+            g_calls.add(g_calls.skippedConstants, g_stats.const_calls_filtered);
             return D3D_OK;
         }
         HRESULT hr = g_origSetPSConstB(dev, startReg, data, count);
@@ -1264,22 +1259,25 @@ static HRESULT STDMETHODCALLTYPE Hook_EndStateBlock(IDirect3DDevice9* dev, IDire
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawPrimitive(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, UINT start, UINT count) {
-    g_stats.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.draws, g_stats.draw_calls);
     return g_origDrawPrimitive(dev, pt, start, count);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrim(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, INT baseV, UINT minIdx, UINT numV, UINT startIdx, UINT primCount) {
-    g_stats.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.draws, g_stats.draw_calls);
     return g_origDrawIndexedPrim(dev, pt, baseV, minIdx, numV, startIdx, primCount);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawPrimitiveUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, UINT count, const void* data, UINT stride) {
-    g_stats.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.draws, g_stats.draw_calls);
+    g_cache.streamValid[0] = 0;
     return g_origDrawPrimitiveUP(dev, pt, count, data, stride);
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_DrawIndexedPrimUP(IDirect3DDevice9* dev, D3DPRIMITIVETYPE pt, UINT minV, UINT numV, UINT primCount, const void* idxData, D3DFORMAT idxFmt, const void* vData, UINT stride) {
-    g_stats.draw_calls.fetch_add(1, std::memory_order_relaxed);
+    g_calls.add(g_calls.draws, g_stats.draw_calls);
+    g_cache.streamValid[0] = 0;
+    g_cache.ibValid = false;
     return g_origDrawIndexedPrimUP(dev, pt, minV, numV, primCount, idxData, idxFmt, vData, stride);
 }
 

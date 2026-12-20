@@ -31,6 +31,68 @@ static VMatrix view(int i) {
     float a = i * .035f, s = sinf(a), c = cosf(a);
     return {{{-s,c,0,0},{0,0,1.6f,-180},{0,0,1,0},{c,s,0,200}}};
 }
+struct PropFixture { void** vt; Vec3 pos; };
+static DWORD owner;
+static VMatrix camera;
+static std::vector<void*> submitted;
+static unsigned calls;
+static const Vec3& propOrigin(void* ptr) {
+    assert(owner==GetCurrentThreadId());
+    return static_cast<PropFixture*>(ptr)->pos;
+}
+static void propBounds(void*,Vec3& lo,Vec3& hi) {
+    assert(owner==GetCurrentThreadId());
+    lo={-3,-2,-1}; hi={3,2,1};
+}
+static const VMatrix& currentView(void*) {
+    assert(owner==GetCurrentThreadId());
+    return camera;
+}
+static void submitProps(void*,void** handles,int n,bool,bool) {
+    assert(owner==GetCurrentThreadId());
+    ++calls;
+    submitted.assign(handles,handles+n);
+}
+static void checkPropHook() {
+    owner=GetCurrentThreadId();
+    void* engine[37]{};
+    engine[36]=(void*)currentView;
+    void** iface=engine;
+    g_pEngineClient=&iface;
+    void* vt[21]{};
+    vt[1]=(void*)propOrigin;
+    vt[20]=(void*)propBounds;
+    std::vector<PropFixture> props(2049);
+    std::vector<void*> handles;
+    for (size_t i=0;i<props.size();++i) {
+        props[i]={vt,{i%3==0?30000.0f:100.0f,float(i%9),10}};
+        handles.push_back(i%13 ? &props[i] : nullptr);
+    }
+    g_origDrawStaticProps=submitProps;
+    camera=view(47);
+    g_hiz.needsRaster=true;
+    auto run=[&](bool shadow=false,bool wire=false) {
+        submitted.clear();
+        calls=0;
+        Hook_DrawStaticProps(nullptr,handles.data(),int(handles.size()),shadow,wire);
+        assert(calls<=1);
+        return submitted;
+    };
+    frame::parallel=0;
+    const auto serial=run();
+    assert(!serial.empty() && serial.size()<handles.size());
+    frame::parallel=2;
+    assert(run()==serial);
+    assert(run(true)==handles);
+    assert(run(false,true)==handles);
+    camera=view(48);
+    assert(run()==handles);
+    camera=view(47);
+    for(auto& p:props) p.pos.x=30000.0f;
+    assert(run().empty() && calls==0);
+    g_pEngineClient=nullptr;
+    g_origDrawStaticProps=nullptr;
+}
 int main(int argc, char** argv) {
     frame::Benchmark ab;
     ab.advance(false);
@@ -48,7 +110,7 @@ int main(int argc, char** argv) {
     void* fs[]{nullptr,vt};
     g_pFileSystem = fs;
     g_hiz.w=256; g_hiz.h=144; g_hiz.mipW=64; g_hiz.mipH=36; g_hiz.maxTris=4096;
-    g_hiz.useAVX2=EnginePatch_HasAVX2() && (argc < 4 || strcmp(argv[3], "sse") != 0);
+    g_hiz.useAVX2=EnginePatch_HasAVX2() && (argc < 4 || !strstr(argv[3], "sse"));
     assert(!LoadBspOccluders(nullptr));
     if (argc < 2 || !LoadBspOccluders(argv[1])) return 2;
     unsigned workers = argc > 2 ? unsigned(atoi(argv[2])) : 4;
@@ -63,6 +125,21 @@ int main(int argc, char** argv) {
     if (delayUs > 0 && !timer) return 5;
     const int iterations = timer ? 360 : 1800;
     g_jobPool.Start(workers,mask);
+    // Repeat map preparation with permanent workers active.
+    auto reference=g_hiz.tris;
+    assert(LoadBspOccluders(argv[1]));
+    assert(reference.size()==g_hiz.tris.size());
+    assert(!memcmp(reference.data(),g_hiz.tris.data(),reference.size()*sizeof(OccluderTri)));
+    const char names[]="brick\0MeTaL/GLASS\0skybox\0rock\0missing";
+    std::vector<char> blob(names,names+sizeof(names)-1);
+    std::vector<int32_t> offsets;
+    for(int i=0;i<128;i++)
+        for(int offset:{0,6,18,25,30,-1,9999}) offsets.push_back(offset);
+    auto materials=ClassifyMaterials(offsets,blob,true);
+    assert(materials==ClassifyMaterials(offsets,blob,false));
+    for(size_t i=0;i<offsets.size();i++)
+        assert(bool(materials[i])==(offsets[i]==0 || offsets[i]==25));
+
     LARGE_INTEGER freq;
     QueryPerformanceFrequency(&freq);
     frame::enabled=true;
@@ -91,25 +168,63 @@ int main(int argc, char** argv) {
         RasterizeHiZFrame(mat);
         assert(frame::parallelFrames.load()==before);
     }
-    for (size_t n : {0u, 1u, 1024u, 1031u, 4096u}) {
+    for(int v=0;v<50;v++) {
+        RasterizeHiZFrame(view(v));
+        if(v && workers) {
+            assert(g_models.prepared);
+            for (unsigned k=0;k<401;k++) assert(g_models.items[k].matrixId==g_models.matrixId);
+        }
+        for(unsigned i=0;i<450;++i) {
+            // Repeated handles with changed bounds, moving players and hash collisions.
+            Vec3 origin{450+float(i),float(int(i)-225)*3,60};
+            if(i%7==0) origin.x+=v*8;
+            Vec3 lo{-15,-15,0},hi{15,15,72};
+            if(i%11==0) hi.z+=v;
+            ProjectedBox a{}, b{};
+            bool hit=g_models.lookup(i%401,origin,lo,hi,a);
+            bool expected=ProjectModelBox(origin,lo,hi,b);
+            assert(hit==expected);
+            if(hit) assert(!memcmp(&a,&b,sizeof(a)));
+            assert((hit && TestModelBox(a))==IsRenderableOccludedByHiZ_Inner(origin,lo,hi,500000));
+        }
+    }
+    g_models.clear();
+    assert(!g_models.size && !g_models.prepared);
+    for (size_t n : {0u, 1u, 511u, 512u, 513u, 1024u, 1031u, 4096u}) {
         const auto caller=GetCurrentThreadId();
         auto snapshot=[&](size_t lo, size_t hi) {
             assert(GetCurrentThreadId()==caller);
             for(size_t i=lo;i<hi;i++) {
                 float x=float(i)*3;
+                g_filteredStaticProps[i]=i%9 ? reinterpret_cast<void*>(1+i%251) : nullptr;
                 g_spWork[i]={{x,30,0},{-4,-4,-4},{4,4,4},i%9?x*x:-1.0f};
             }
         };
         for (bool depth : {false,true}) {
             g_spJobDoHiZ=depth;
-            g_jobPool.PrepareProps(n,false,snapshot);
-            auto orig=g_spKeep;
+            g_spWork.resize(n);
+            g_filteredStaticProps.resize(n);
+            snapshot(0,n);
+            std::vector<void*> expected;
+            size_t culled=0;
+            for(size_t i=0;i<n;++i) {
+                const auto& it=g_spWork[i];
+                if (!g_filteredStaticProps[i]) continue;
+                if (IsSmallModelCulled(it.bmin,it.bmax,it.distSq) ||
+                    (depth && IsRenderableOccludedByHiZ_Inner(it.org,it.bmin,it.bmax,it.distSq))) ++culled;
+                else expected.push_back(g_filteredStaticProps[i]);
+            }
             for(int repeat=0;repeat<50;repeat++) {
-                std::fill(g_spKeep.begin(),g_spKeep.end(),255);
-                g_jobPool.PrepareProps(n,true,snapshot);
-                assert(orig==g_spKeep);
+                auto rejected=g_jobPool.PrepareProps(n,repeat%2,snapshot);
+                assert(expected==g_filteredStaticProps && rejected==culled);
             }
         }
+    }
+    checkPropHook();
+    if (argc>3 && !strncmp(argv[3],"check",5)) {
+        g_jobPool.Shutdown();
+        printf("scene checks passed workers=%u\n",workers);
+        return 0;
     }
     for (int mode : {0,2,1}) {
         frame::parallel=mode;

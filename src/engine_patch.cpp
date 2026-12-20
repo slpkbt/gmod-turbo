@@ -1,5 +1,6 @@
 #include "config.h"
 #include "frame_profile.h"
+#include "material_commands.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
@@ -798,14 +799,16 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     int applied = 0;
 
     // 1. Pure zero-visual-loss multicore & rendering pipeline unlocks (ALL presets including Quality):
-    //    NOTE: gmod_mcore_test=1 + mat_queue_mode=-1 enables full multithreaded queued rendering
-    //    automatically on multi-core CPUs while staying 100% safe across server joins & map transitions.
+    // Use Source's own material call queue to keep shader binding, studio
+    // draws and resource lifetimes ordered on the engine's render thread.
     //    CRITICAL STABILITY (v6.0.1): NEVER enable r_queued_decals=1 (or r_queued_post_processing=1)!
     //    Source 1 R_DrawDecalsAllImmediate_Queued (CFunctor9<...decal_t**...> on vstdlib worker) races
     //    with Main Thread decal pool eviction -> NULL decal->material deref at engine.dll+0x1361A0!
     //    Explicitly force r_queued_decals=0 to heal configs previously touched by v6.0.0.
     SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_mcore_test",               1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode",               -1, applied);
+    const int queue = material::queueMode(g_cfg.queued_materials,
+        g_stats.dxvk_active.load(std::memory_order_relaxed), g_topo.pCorePhysicalCount);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode", queue, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "cl_threaded_bone_setup",        1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_threaded_particles",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_queued_ropes",                1, applied);
@@ -3712,8 +3715,24 @@ static void TryHookLuaShared() {
 // ---------------------------------------------------------------------------
 static std::unordered_set<DWORD> g_tunedWorkerTids;
 static std::unordered_set<DWORD> g_tunedCefTids;
-static uint32_t                  g_nextWorkerSlot = 2;
+static uint32_t                  g_nextWorkerSlot = 0;
+static uint32_t                  g_nextSubmitSlot = 0;
 static bool                      g_prevDemoteCefState = false;
+
+// Set a preference rather than starving a busy queue on a fixed mask.
+// The OS can borrow other cores if several Source workers become ready at once.
+static void ScheduleRenderWorker(HANDLE thread, bool submit) {
+    const unsigned cores = std::min(64u, g_topo.pCorePhysicalCount);
+    const unsigned index = submit ? g_nextSubmitSlot++ : g_nextWorkerSlot++;
+    if (material::queueMode(g_cfg.queued_materials && g_cfg.enable_cvar_enforcer,
+            g_stats.dxvk_active.load(std::memory_order_relaxed), cores) != 2) {
+        if (g_topo.workerPCoreMask) SetThreadAffinityMask(thread, g_topo.workerPCoreMask);
+    }
+    if (cores) {
+        const auto slot = material::workerSlot(cores, index, submit);
+        SetThreadIdealProcessor(thread, g_topo.pCorePrimaryCpus[slot]);
+    }
+}
 
 static void SweepThreadsAndSubprocesses() {
     DWORD myPid = GetCurrentProcessId();
@@ -3792,32 +3811,19 @@ static void SweepThreadsAndSubprocesses() {
                     SetThreadPriority(hTh, THREAD_PRIORITY_BELOW_NORMAL);
                     g_tunedCefTids.insert(tid);
                 } else if (AddressInModule(startAddr, "d3d9_dxvk.dll")) {
-                    // Smart DXVK split (universal across hybrid & non-hybrid CPUs!):
-                    //   - Active CS / Submit threads (prio >= NORMAL) pinned to workerPCoreMask (off Core 0/1!)
-                    //   - Background Vulkan shader compilers (prio < NORMAL) isolated on bgMask (E-cores or off Core 0!)
+                    // Keep background compilation away from latency-sensitive submission.
                     int curPrio = GetThreadPriority(hTh);
                     if (curPrio != THREAD_PRIORITY_ERROR_RETURN && curPrio < THREAD_PRIORITY_NORMAL) {
                         if (g_topo.bgMask != 0) SetThreadAffinityMask(hTh, g_topo.bgMask);
-                    } else if (g_topo.workerPCoreMask != 0) {
-                        SetThreadAffinityMask(hTh, g_topo.workerPCoreMask);
+                    } else {
+                        ScheduleRenderWorker(hTh, true);
                     }
                     g_tunedWorkerTids.insert(tid);
                 } else if (AddressInModule(startAddr, "materialsystem.dll") ||
                            AddressInModule(startAddr, "vstdlib.dll") ||
                            AddressInModule(startAddr, "studiorender.dll")) {
-                    // Pin Source Engine worker pool threads onto workerPCoreMask (P-cores 1..N-1, NEVER Main Thread's P-core 0!)
-                    // Keep ABOVE_NORMAL priority so ThreadedBoneSetup finishes immediately without stalling Main Thread (HIGHEST) in ZwWaitForAlertByThreadId!
-                    SetThreadAffinityMask(hTh, g_topo.workerPCoreMask ? g_topo.workerPCoreMask : g_topo.pCoreMask);
+                    ScheduleRenderWorker(hTh, false);
                     SetThreadPriority(hTh, THREAD_PRIORITY_ABOVE_NORMAL);
-                    if (g_topo.pCorePhysicalCount > 2) {
-                        uint32_t span = g_topo.pCorePhysicalCount - 2;
-                        uint32_t slot = 2 + (g_nextWorkerSlot % span);
-                        SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[slot]);
-                        ++g_nextWorkerSlot;
-                    } else if (g_topo.pCorePhysicalCount > 0) {
-                        SetThreadIdealProcessor(hTh, g_topo.pCorePrimaryCpus[g_nextWorkerSlot % g_topo.pCorePhysicalCount]);
-                        ++g_nextWorkerSlot;
-                    }
                     g_tunedWorkerTids.insert(tid);
                 }
             }
@@ -3888,7 +3894,7 @@ static frame::Distribution g_samples;
 void EnginePatch_Init() {
     frame::compare = std::wcsstr(GetCommandLineW(), L"-turboab") != nullptr;
     g_samples.ms.reserve(16384);
-    TurboLog("Parallel visibility preview | benchmark=%d", int(frame::compare));
+    TurboLog("Parallel scene 7.0-dev | benchmark=%d", int(frame::compare));
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_lastReportQpc);
     g_lastFrameQpc = g_lastReportQpc;

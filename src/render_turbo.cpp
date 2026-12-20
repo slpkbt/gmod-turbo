@@ -10,6 +10,7 @@
 #include <immintrin.h>
 #include <mutex>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <vector>
 
@@ -496,7 +497,7 @@ using FnFS_Open  = void* (*)(void* baseFs, const char* name, const char* opts, c
 using FnFS_Close = void  (*)(void* baseFs, void* handle);
 using FnFS_Seek  = void  (*)(void* baseFs, void* handle, int pos, int seekType);
 
-static bool ContainsIgnoreCase(const std::string& hay, const char* needle) {
+static bool ContainsIgnoreCase(std::string_view hay, const char* needle) {
     size_t nlen = std::strlen(needle);
     if (hay.size() < nlen) return false;
     for (size_t i = 0; i + nlen <= hay.size(); ++i) {
@@ -509,7 +510,7 @@ static bool ContainsIgnoreCase(const std::string& hay, const char* needle) {
     return false;
 }
 
-static bool IsMaterialConservativeOpaque(const std::string& mat) {
+static bool IsMaterialConservativeOpaque(std::string_view mat) {
     static const char* kBadTokens[] = {
         "glass", "window", "grate", "fence", "chain", "wire", "bars",
         "water", "nodraw", "clip", "invis", "trans", "decal", "sky",
@@ -520,6 +521,31 @@ static bool IsMaterialConservativeOpaque(const std::string& mat) {
         if (ContainsIgnoreCase(mat, tok)) return false;
     }
     return true;
+}
+
+// Used only while loading a map. Publish an immutable context for one
+// synchronous dispatch. All filesystem calls finish before jobs are published.
+using MapTask = void (*)(const void*, unsigned, unsigned);
+static MapTask g_mapTask = nullptr;
+static const void* g_mapContext = nullptr;
+template<class Task> static void RunMapTask(bool parallel, const Task& task);
+
+static std::vector<uint8_t> ClassifyMaterials(const std::vector<int32_t>& offsets,
+                                               const std::vector<char>& names,
+                                               bool parallel) {
+    std::vector<uint8_t> opaque(offsets.size());
+    RunMapTask(parallel && offsets.size() >= 128, [&](unsigned slice, unsigned total) {
+        for (size_t i = offsets.size()*slice/total; i < offsets.size()*(slice+1)/total; ++i) {
+            const size_t start = size_t(offsets[i]);
+            if (start >= names.size()) continue;
+            const char* name = names.data() + start;
+            const auto* end = static_cast<const char*>(std::memchr(name, 0,
+                std::min<size_t>(names.size()-start, 1024)));
+            if (end && end != name)
+                opaque[i] = IsMaterialConservativeOpaque(std::string_view(name, end-name));
+        }
+    });
+    return opaque;
 }
 
 static bool LoadBspOccluders(const char* levelName) {
@@ -584,71 +610,82 @@ static bool LoadBspOccluders(const char* levelName) {
 
     // Extract ONLY LUMP_MODELS[0] (permanent static worldspawn brushes — never doors/breakables!)
     const BspModel& world = models[0];
-    int firstFace = std::max(0, world.firstface);
-    int endFace   = std::min<int>(static_cast<int>(faces.size()), firstFace + world.numfaces);
+    if (world.firstface < 0 || world.numfaces <= 0 || size_t(world.firstface) >= faces.size()) return false;
+    const size_t firstFace = world.firstface;
+    const size_t faceCount = std::min<size_t>(faces.size()-firstFace, world.numfaces);
 
     // Exclude SURF_SKY(0x4) | SURF_WARP(0x8) | SURF_TRANS(0x10) | SURF_NOPORTAL(0x20) |
     //         SURF_TRIGGER(0x40) | SURF_NODRAW(0x80) | SURF_HINT(0x100) | SURF_SKIP(0x200) | SURF_SKY2D(0x2)
     constexpr int32_t kRejectSurfMask = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
 
-    std::vector<OccluderTri> candidates;
-    candidates.reserve(4096);
+    const bool parallel = g_cfg.parallel_scene && frame::mode();
+    const auto opaque = hasMatNames ? ClassifyMaterials(strTable, strData, parallel)
+                                    : std::vector<uint8_t>{};
+    std::vector<OccluderTri> ranges[5];
+    RunMapTask(parallel && faceCount >= 2048, [&](unsigned slice, unsigned total) {
+        auto& candidates = ranges[slice];
+        candidates.reserve(4096/total);
+        const size_t begin = firstFace + faceCount*slice/total;
+        const size_t end = firstFace + faceCount*(slice+1)/total;
+        for (size_t fi = begin; fi < end; ++fi) {
+            const BspFace& f = faces[fi];
+            if (f.dispinfo >= 0) continue;           // Skip displacements
+            if (f.numedges < 3 || f.numedges > 64) continue;
+            if (f.area < 8192.0f) continue;          // Only large solid walls/buildings (>= 90x90 units)
+            if (f.texinfo < 0 || size_t(f.texinfo) >= texInfos.size()) continue;
 
-    for (int fi = firstFace; fi < endFace; ++fi) {
-        const BspFace& f = faces[fi];
-        if (f.dispinfo >= 0) continue;           // Skip displacements
-        if (f.numedges < 3 || f.numedges > 64) continue;
-        if (f.area < 8192.0f) continue;          // Only large solid walls/buildings (>= 90x90 units)
-        if (f.texinfo < 0 || size_t(f.texinfo) >= texInfos.size()) continue;
+            const BspTexInfo& ti = texInfos[f.texinfo];
+            if (ti.flags & kRejectSurfMask) continue;
 
-        const BspTexInfo& ti = texInfos[f.texinfo];
-        if (ti.flags & kRejectSurfMask) continue;
+            if (hasMatNames) {
+                if (size_t(ti.texdata) >= texDatas.size()) continue;
+                const size_t id = size_t(texDatas[ti.texdata].nameStringTableID);
+                if (id >= opaque.size() || !opaque[id]) continue;
+            }
 
-        if (hasMatNames && ti.texdata >= 0 && size_t(ti.texdata) < texDatas.size()) {
-            int sid = texDatas[ti.texdata].nameStringTableID;
-            if (sid >= 0 && size_t(sid) < strTable.size()) {
-                int soff = strTable[sid];
-                if (soff >= 0 && size_t(soff) < strData.size()) {
-                    std::string mname(&strData[soff]);
-                    if (!IsMaterialConservativeOpaque(mname)) continue;
-                }
+            // Collect face polygon vertices
+            Vec3 poly[64];
+            int  polyN = 0;
+            for (int e = 0; e < f.numedges && polyN < 64; ++e) {
+                int64_t seIdx = int64_t(f.firstedge) + e;
+                if (seIdx < 0 || size_t(seIdx) >= surfEdges.size()) { polyN = 0; break; }
+                int32_t se = surfEdges[seIdx];
+                uint32_t edgeIdx = static_cast<uint32_t>(se >= 0 ? se : -int64_t(se));
+                if (edgeIdx >= edges.size()) { polyN = 0; break; }
+                uint16_t vIdx = (se >= 0) ? edges[edgeIdx].v[0] : edges[edgeIdx].v[1];
+                if (vIdx >= verts.size()) { polyN = 0; break; }
+                poly[polyN++] = verts[vIdx];
+            }
+            if (polyN < 3) continue;
+
+            // Compute face centroid and shrink polygon inward by 4% for 100% conservative corner safety
+            Vec3 cen{0, 0, 0};
+            for (int i = 0; i < polyN; ++i) {
+                cen.x += poly[i].x; cen.y += poly[i].y; cen.z += poly[i].z;
+            }
+            float invN = 1.0f / float(polyN);
+            cen.x *= invN; cen.y *= invN; cen.z *= invN;
+
+            for (int i = 0; i < polyN; ++i) {
+                poly[i].x = poly[i].x * 0.96f + cen.x * 0.04f;
+                poly[i].y = poly[i].y * 0.96f + cen.y * 0.04f;
+                poly[i].z = poly[i].z * 0.96f + cen.z * 0.04f;
+            }
+
+            // Fan triangulate convex BSP face
+            for (int i = 1; i + 1 < polyN; ++i) {
+                candidates.push_back(OccluderTri{ poly[0], poly[i], poly[i + 1], f.area });
             }
         }
-
-        // Collect face polygon vertices
-        Vec3 poly[64];
-        int  polyN = 0;
-        for (int e = 0; e < f.numedges && polyN < 64; ++e) {
-            int seIdx = f.firstedge + e;
-            if (seIdx < 0 || size_t(seIdx) >= surfEdges.size()) { polyN = 0; break; }
-            int32_t se = surfEdges[seIdx];
-            uint32_t edgeIdx = static_cast<uint32_t>(se >= 0 ? se : -se);
-            if (edgeIdx >= edges.size()) { polyN = 0; break; }
-            uint16_t vIdx = (se >= 0) ? edges[edgeIdx].v[0] : edges[edgeIdx].v[1];
-            if (vIdx >= verts.size()) { polyN = 0; break; }
-            poly[polyN++] = verts[vIdx];
-        }
-        if (polyN < 3) continue;
-
-        // Compute face centroid and shrink polygon inward by 4% for 100% conservative corner safety
-        Vec3 cen{0, 0, 0};
-        for (int i = 0; i < polyN; ++i) {
-            cen.x += poly[i].x; cen.y += poly[i].y; cen.z += poly[i].z;
-        }
-        float invN = 1.0f / float(polyN);
-        cen.x *= invN; cen.y *= invN; cen.z *= invN;
-
-        for (int i = 0; i < polyN; ++i) {
-            poly[i].x = poly[i].x * 0.96f + cen.x * 0.04f;
-            poly[i].y = poly[i].y * 0.96f + cen.y * 0.04f;
-            poly[i].z = poly[i].z * 0.96f + cen.z * 0.04f;
-        }
-
-        // Fan triangulate convex BSP face
-        for (int i = 1; i + 1 < polyN; ++i) {
-            candidates.push_back(OccluderTri{ poly[0], poly[i], poly[i + 1], f.area });
-        }
-    }
+    });
+    // Concatenate in original face order before nth_element. Equal-area
+    // triangles must receive the same tie breaking as in the serial path.
+    size_t count = 0;
+    for (auto& range : ranges) count += range.size();
+    auto candidates = std::move(ranges[0]);
+    candidates.reserve(count);
+    for (unsigned i=1; i<5; ++i)
+        candidates.insert(candidates.end(), ranges[i].begin(), ranges[i].end());
 
     // Keep largest solid world walls first (up to adaptive g_hiz.maxTris: 4096 on 4+ cores, 1536 on weak CPUs)
     const size_t maxTris = g_hiz.maxTris;
@@ -691,6 +728,121 @@ struct alignas(64) ProjectedRange {
 };
 static ProjectedRange g_projected[5]; // main + at most four pool threads
 static unsigned g_projectedCount = 1;
+struct ProjectedBox {
+    int x0, x1, y0, y1;
+    float threshold;
+};
+
+static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax, ProjectedBox& box) {
+    // Conservative +24 unit AABB padding on every axis so peeking limbs/weapons NEVER pop
+    float x0 = org.x + bmin.x - 24.0f, x1 = org.x + bmax.x + 24.0f;
+    float y0 = org.y + bmin.y - 24.0f, y1 = org.y + bmax.y + 24.0f;
+    float z0 = org.z + bmin.z - 24.0f, z1 = org.z + bmax.z + 24.0f;
+
+    float minSX = 1e9f, maxSX = -1e9f, minSY = 1e9f, maxSY = -1e9f;
+    float maxBoxInvW = 0.0f;
+
+    const Vec3 corners[8] = {
+        {x0,y0,z0}, {x1,y0,z0}, {x0,y1,z0}, {x1,y1,z0},
+        {x0,y0,z1}, {x1,y0,z1}, {x0,y1,z1}, {x1,y1,z1}
+    };
+    for (int i = 0; i < 8; ++i) {
+        float sx, sy, iw;
+        if (!ProjectPointInvW(g_hiz.mat, corners[i], sx, sy, iw)) {
+            return false; // Straddles near plane -> never cull
+        }
+        if (sx < minSX) minSX = sx;
+        if (sx > maxSX) maxSX = sx;
+        if (sy < minSY) minSY = sy;
+        if (sy > maxSY) maxSY = sy;
+        if (iw > maxBoxInvW) maxBoxInvW = iw;
+    }
+
+    const int W    = g_hiz.w;
+    const int H    = g_hiz.h;
+
+    int ix0 = std::max(0, static_cast<int>(std::floor(minSX)));
+    int ix1 = std::min(W - 1, static_cast<int>(std::ceil(maxSX)));
+    int iy0 = std::max(0, static_cast<int>(std::floor(minSY)));
+    int iy1 = std::min(H - 1, static_cast<int>(std::ceil(maxSY)));
+    if (ix0 > ix1 || iy0 > iy1) return false; // Completely off-screen (Source frustum handles it)
+
+    // Require solid wall to be strictly >= 3% closer across EVERY covered Hi-Z cell
+    const float thresholdInvW = maxBoxInvW * 1.03f;
+
+    box = {ix0, ix1, iy0, iy1, thresholdInvW};
+    return true;
+}
+
+// Only numeric inputs persist between views. Never reuse a visibility
+// decision, a model handle, a depth buffer or a previous camera transform.
+struct ModelCandidates {
+    static constexpr unsigned capacity = 4096;
+    struct Candidate {
+        Vec3 origin, mins, maxs;
+        ProjectedBox box;
+        bool onScreen;
+        uint64_t matrixId;
+    };
+    Candidate items[capacity]{};
+    uint16_t active[capacity]{};
+    bool touched[capacity]{};
+    uint32_t seen[capacity]{};
+    uint32_t view = 1;
+    uint64_t matrixId = 1;
+    unsigned size = 0;
+    void advance() {
+        unsigned live = 0;
+        for (unsigned i=0; i<size; ++i) {
+            const unsigned key = active[i];
+            if (seen[key] == view) active[live++] = uint16_t(key);
+            else touched[key] = false;
+        }
+        size = live;
+        ++view;
+    }
+    bool prepared = false;
+    bool collect = false;
+    bool projectInRaster = false;
+
+    void clear() {
+        for (unsigned i=0; i<size; ++i) touched[active[i]] = false;
+        size = 0;
+        prepared = collect = projectInRaster = false;
+    }
+    void project(unsigned slice, unsigned total) {
+        if (!prepared) return;
+        for (unsigned i=size*slice/total; i<size*(slice+1)/total; ++i) {
+            auto& item = items[active[i]];
+            item.onScreen = ProjectModelBox(item.origin, item.mins, item.maxs, item.box);
+            item.matrixId = matrixId;
+        }
+    }
+    bool lookup(unsigned key, const Vec3& org, const Vec3& lo, const Vec3& hi, ProjectedBox& out) {
+        seen[key] = view;
+        auto& item = items[key];
+        if (touched[key] && item.matrixId == matrixId &&
+            !std::memcmp(&org,&item.origin,sizeof(Vec3)) &&
+            !std::memcmp(&lo,&item.mins,sizeof(Vec3)) &&
+            !std::memcmp(&hi,&item.maxs,sizeof(Vec3))) {
+            if (item.onScreen) out = item.box;
+            return item.onScreen;
+        }
+        if (!touched[key]) {
+            active[size++] = uint16_t(key);
+            touched[key] = true;
+        }
+        item.origin = org;
+        item.mins = lo;
+        item.maxs = hi;
+        item.onScreen = ProjectModelBox(org,lo,hi,item.box);
+        item.matrixId = matrixId;
+        if (item.onScreen) out = item.box;
+        return item.onScreen;
+    }
+};
+static ModelCandidates g_models;
+
 static void ProjectSlice(unsigned slice, unsigned count) {
     const VMatrix& mat = g_hiz.mat;
     const size_t begin = g_hiz.tris.size() * slice / count;
@@ -734,7 +886,7 @@ static void ProjectSlice(unsigned slice, unsigned count) {
         pixels += uint64_t(maxX-minX+1) * (maxY-minY+1);
     }
     g_projected[slice].pixels = pixels;
-
+    g_models.project(slice,count);
 }
 
 // Interleave probes on changing views. Include worker wakeup and barrier
@@ -983,7 +1135,27 @@ struct StaticPropWorkItem {
     float distSq;
 };
 static std::vector<StaticPropWorkItem> g_spWork;
-static std::vector<uint8_t>            g_spKeep;
+// Workers copy opaque handles only. Source owns all pointees until
+// DrawStaticProps returns. Each range compacts within its own boundaries.
+static std::vector<void*> g_filteredStaticProps;
+struct alignas(64) PropDrawRange {
+    size_t first, visible, culled;
+};
+static PropDrawRange g_drawRanges[5];
+
+static size_t FinishPropCommands(unsigned slices) {
+    size_t write = 0, culled = 0;
+    for (unsigned i=0; i<slices; ++i) {
+        const auto& range = g_drawRanges[i];
+        if (range.visible && write != range.first)
+            std::memmove(g_filteredStaticProps.data()+write, g_filteredStaticProps.data()+range.first,
+                         range.visible*sizeof(void*));
+        write += range.visible;
+        culled += range.culled;
+    }
+    g_filteredStaticProps.resize(write);
+    return culled;
+}
 static bool                            g_spJobDoHiZ = false;
 static bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float distSq);
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq);
@@ -998,6 +1170,8 @@ static void ExecuteHiZSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     if (g_hiz.useAVX2) RasterizeBand_AVX2(y0, y1, sliceIdx, totalSlices>1);
     else               RasterizeBand_SSE2(y0, y1, sliceIdx, totalSlices>1);
     BuildMipBand(y0, y1);
+    // Projection uses the view matrix only. Depth is read after the join.
+    if (g_models.projectInRaster) g_models.project(sliceIdx,totalSlices);
 }
 
 static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
@@ -1005,19 +1179,22 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     size_t i0 = (n * size_t(sliceIdx)) / size_t(totalSlices);
     size_t i1 = (n * size_t(sliceIdx + 1)) / size_t(totalSlices);
     const bool doHiZ = g_spJobDoHiZ;
+    auto& range = g_drawRanges[sliceIdx];
+    range = {i0, 0, 0};
     for (size_t i = i0; i < i1; ++i) {
         const StaticPropWorkItem& it = g_spWork[i];
-        if (it.distSq < 0) { g_spKeep[i] = 0; continue; }
+        if (it.distSq < 0) continue;
         bool cull = IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
                     (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq));
-        g_spKeep[i] = cull ? 0u : 1u;
+        if (cull) ++range.culled;
+        else g_filteredStaticProps[i0 + range.visible++] = g_filteredStaticProps[i];
     }
 }
 
 // Persistent zero-alloc worker pool (0 workers on <=3 core CPUs, 2 on 4-5 cores, up to 4 on 6+ cores!)
 class RenderJobPool {
 public:
-    enum JobKind : uint32_t { kNone = 0, kHiZ = 1, kStaticProps = 2, kProject = 3 };
+    enum JobKind : uint32_t { kNone = 0, kHiZ = 1, kStaticProps = 2, kProject = 3, kMap = 4 };
 
     void Start(uint32_t numWorkers, DWORD_PTR affinityMask) {
         if (started_.exchange(true, std::memory_order_acq_rel)) return;
@@ -1062,6 +1239,7 @@ public:
                     if (k == kHiZ)              ExecuteHiZSlice(sliceIdx, tot);
                     else if (k == kStaticProps) ExecuteStaticPropSlice(sliceIdx, tot);
                     else if (k == kProject) ProjectSlice(sliceIdx, tot);
+                    else if (k == kMap) g_mapTask(g_mapContext, sliceIdx, tot);
 
                     doneCount_.fetch_add(1, std::memory_order_release);
                 }
@@ -1074,6 +1252,7 @@ public:
             if (k == kHiZ)              ExecuteHiZSlice(0, 1);
             else if (k == kStaticProps) ExecuteStaticPropSlice(0, 1);
             else if (k == kProject) ProjectSlice(0, 1);
+            else if (k == kMap) g_mapTask(g_mapContext, 0, 1);
             return;
         }
         Dispatch(k);
@@ -1082,21 +1261,22 @@ public:
         if (k == kHiZ)              ExecuteHiZSlice(0, tot);
         else if (k == kStaticProps) ExecuteStaticPropSlice(0, tot);
         else if (k == kProject) ProjectSlice(0, tot);
+        else if (k == kMap) g_mapTask(g_mapContext, 0, tot);
 
         Join();
     }
 
     // The main thread owns the first range. Publish the remaining
     // snapshots before fetching this range from Source, then join before
-    // consuming any worker output. No live entity pointers in the pool.
+    // consuming worker output. Only the caller can dereference handles.
     template<class Capture>
-    void PrepareProps(size_t n, bool pipeline, Capture capture) {
+    size_t PrepareProps(size_t n, bool pipeline, Capture capture) {
         g_spWork.resize(n);
-        g_spKeep.resize(n);
+        g_filteredStaticProps.resize(n);
         if (!pipeline || !workerCount_) {
             capture(0, n);
             RunParallel(kStaticProps);
-            return;
+            return FinishPropCommands(workerCount_ + 1);
         }
         const size_t first = n / (workerCount_ + 1);
         capture(first, n);
@@ -1105,6 +1285,7 @@ public:
         ExecuteStaticPropSlice(0, workerCount_ + 1);
         Join();
         frame::propBatches.fetch_add(1, std::memory_order_relaxed);
+        return FinishPropCommands(workerCount_ + 1);
     }
 
 private:
@@ -1160,6 +1341,21 @@ private:
 
 static RenderJobPool g_jobPool;
 
+template<class Task>
+static void RunMapTask(bool parallel, const Task& task) {
+    if (!parallel || !g_jobPool.WorkerCount()) {
+        task(0, 1);
+        return;
+    }
+    g_mapContext = &task;
+    g_mapTask = [](const void* context, unsigned slice, unsigned total) {
+        (*static_cast<const Task*>(context))(slice, total);
+    };
+    g_jobPool.RunParallel(RenderJobPool::kMap);
+    g_mapTask = nullptr;
+    g_mapContext = nullptr;
+}
+
 static void RasterizeHiZFrame(const VMatrix& mat) {
     g_hiz.mat = mat;
     g_camClipRowW[0] = mat.m[3][0];
@@ -1167,6 +1363,13 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
     g_camClipRowW[2] = mat.m[3][2];
     g_camClipRowW[3] = mat.m[3][3];
     g_camClipRowValid.store(true, std::memory_order_release);
+    if (g_cfg.parallel_scene && frame::mode() && g_jobPool.WorkerCount() &&
+        g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
+        g_models.advance();
+        g_models.collect = true;
+    } else {
+        g_models.clear();
+    }
 
     if (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
         // Skip full software rasterization when camera matrix is unchanged!
@@ -1174,6 +1377,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
             g_hiz.frameValid = true;
             return;
         }
+        ++g_models.matrixId;
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
@@ -1183,6 +1387,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         const bool usePool = eligible && (mode == 2 || g_projectionPolicy.choose());
         const auto start = eligible && mode == 1 ? frame::now() : 0;
         g_projectedCount = usePool ? g_jobPool.WorkerCount() + 1 : 1;
+        // Piggyback on projection: no additional wakeup or frame barrier.
+        g_models.prepared = usePool && g_models.collect && g_models.size >= 64;
         if (usePool) g_jobPool.RunParallel(RenderJobPool::kProject);
         else ProjectSlice(0, 1);
         if (start) g_projectionPolicy.record(usePool, frame::now() - start);
@@ -1202,6 +1408,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         const bool extra = candidate && (mode == 2 || policy.choose());
         const auto bandStart = candidate && mode == 1 ? frame::now() : 0;
         g_preserveSerialEdges = extra;
+        g_models.projectInRaster = !usePool && (legacy || extra) && g_models.collect && g_models.size >= 64;
+        if (g_models.projectInRaster) g_models.prepared = true;
         if (legacy || extra) {
             BinScreenTriangles(g_jobPool.WorkerCount()+1);
             g_jobPool.RunParallel(RenderJobPool::kHiZ);
@@ -1247,46 +1455,9 @@ static inline bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float 
     return radSq < (ratioSq * distSq);
 }
 
-static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
-    if (distSq < (360.0f * 360.0f)) return false;
-
-    // Conservative +24 unit AABB padding on every axis so peeking limbs/weapons NEVER pop
-    float x0 = org.x + bmin.x - 24.0f, x1 = org.x + bmax.x + 24.0f;
-    float y0 = org.y + bmin.y - 24.0f, y1 = org.y + bmax.y + 24.0f;
-    float z0 = org.z + bmin.z - 24.0f, z1 = org.z + bmax.z + 24.0f;
-
-    float minSX = 1e9f, maxSX = -1e9f, minSY = 1e9f, maxSY = -1e9f;
-    float maxBoxInvW = 0.0f;
-
-    const Vec3 corners[8] = {
-        {x0,y0,z0}, {x1,y0,z0}, {x0,y1,z0}, {x1,y1,z0},
-        {x0,y0,z1}, {x1,y0,z1}, {x0,y1,z1}, {x1,y1,z1}
-    };
-    for (int i = 0; i < 8; ++i) {
-        float sx, sy, iw;
-        if (!ProjectPointInvW(g_hiz.mat, corners[i], sx, sy, iw)) {
-            return false; // Straddles near plane -> never cull
-        }
-        if (sx < minSX) minSX = sx;
-        if (sx > maxSX) maxSX = sx;
-        if (sy < minSY) minSY = sy;
-        if (sy > maxSY) maxSY = sy;
-        if (iw > maxBoxInvW) maxBoxInvW = iw;
-    }
-
-    const int W    = g_hiz.w;
-    const int H    = g_hiz.h;
-    const int mipW = g_hiz.mipW;
-
-    int ix0 = std::max(0, static_cast<int>(std::floor(minSX)));
-    int ix1 = std::min(W - 1, static_cast<int>(std::ceil(maxSX)));
-    int iy0 = std::max(0, static_cast<int>(std::floor(minSY)));
-    int iy1 = std::min(H - 1, static_cast<int>(std::ceil(maxSY)));
-    if (ix0 > ix1 || iy0 > iy1) return false; // Completely off-screen (Source frustum handles it)
-
-    // Require solid wall to be strictly >= 3% closer across EVERY covered Hi-Z cell
-    const float thresholdInvW = maxBoxInvW * 1.03f;
-
+static bool TestModelBox(const ProjectedBox& box) {
+    const auto [ix0,ix1,iy0,iy1,thresholdInvW] = box;
+    const int W = g_hiz.w, mipW = g_hiz.mipW;
     // Fast Level-1 4x4 Conservative Min-Z Mip Check (1-4 reads for 90% of occluded entities!)
     const int mx0 = ix0 >> 2, mx1 = ix1 >> 2;
     const int my0 = iy0 >> 2, my1 = iy1 >> 2;
@@ -1312,6 +1483,12 @@ static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, c
         }
     }
     return true;
+}
+
+static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
+    if (distSq < (360.0f * 360.0f)) return false;
+    ProjectedBox box;
+    return ProjectModelBox(org,bmin,bmax,box) && TestModelBox(box);
 }
 
 static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& outSmallCulled) {
@@ -1340,6 +1517,12 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
     // Require valid non-degenerate bounds so custom Lua entities with empty bounds are NEVER falsely culled
     if (!allowSmallCull && (bmax.x - bmin.x) <= 1.0f && (bmax.y - bmin.y) <= 1.0f && (bmax.z - bmin.z) <= 1.0f) {
         return false;
+    }
+    if (g_models.collect && distSq >= 360.0f*360.0f) {
+        const size_t id = reinterpret_cast<uintptr_t>(renderable) >> 3;
+        const unsigned key = unsigned((id ^ (id >> 12)) & (ModelCandidates::capacity-1));
+        ProjectedBox box;
+        return g_models.lookup(key,org,bmin,bmax,box) && TestModelBox(box);
     }
     return IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq);
 }
@@ -1413,7 +1596,6 @@ static int Hook_PlayerDrawModel(void* renderable, int flags) {
 using FnDrawStaticProps = void (*)(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe);
 static FnDrawStaticProps g_origDrawStaticProps = nullptr;
 static std::atomic<bool> g_staticPropHooked{false};
-static std::vector<void*> g_filteredStaticProps;
 
 static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe) {
     if (!g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
@@ -1446,13 +1628,16 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
 
     uint64_t culled = 0;
     const bool doHiZ = g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
-    if (count >= 1024 && g_jobPool.WorkerCount() > 0) {
+    const bool prepare = g_cfg.parallel_scene && frame::mode();
+    const int threshold = doHiZ ? 512 : 1024;
+    if (prepare && count >= threshold && g_jobPool.WorkerCount() > 0) {
         // Extract origin/bounds on Main Thread (0 engine.dll calls from workers!), cull across P-cores in parallel!
         g_spJobDoHiZ = doHiZ;
-        const bool pipeline = frame::mode() && frame::pipeline.load(std::memory_order_relaxed);
-        g_jobPool.PrepareProps(count, pipeline, [&](size_t first, size_t last) {
+        const bool pipeline = frame::pipeline.load(std::memory_order_relaxed);
+        culled = g_jobPool.PrepareProps(count, pipeline, [&](size_t first, size_t last) {
             for (size_t i = first; i < last; ++i) {
                 void* prop = pProps[i];
+                g_filteredStaticProps[i] = prop;
                 if (!prop) {
                     g_spWork[i].distSq = -1.0f;
                     continue;
@@ -1467,12 +1652,6 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
                 RenderableGetBounds(prop, it.bmin, it.bmax);
             }
         });
-        for (int i = 0; i < count; ++i) {
-            void* prop = pProps[i];
-            if (!prop) continue;
-            if (g_spKeep[i]) g_filteredStaticProps.push_back(prop);
-            else             ++culled;
-        }
     } else {
         for (int i = 0; i < count; ++i) {
             void* prop = pProps[i];
@@ -1928,6 +2107,7 @@ static void Hook_ShadowPreRender(void* self) {
         if (g_cfg.enable_hiz_occlusion) {
             const char* lvl = EngGetLevelName();
             if (lvl && lvl[0] && g_hiz.loadedMap != lvl) {
+                g_models.clear();
                 g_projectionPolicy = {};
                 for (auto& policy : g_bandPolicy) policy = {};
                 LoadBspOccluders(lvl);
@@ -1941,6 +2121,7 @@ static void Hook_ShadowPreRender(void* self) {
                             g_cfg.enable_interp_throttle;
     } else {
         g_hud.in_world.store(false, std::memory_order_release);
+        g_models.clear();
         if (g_camValid.exchange(false, std::memory_order_relaxed)) {
             std::memset(g_thinkTrack, 0, sizeof(g_thinkTrack));
             g_thinkPassFrame = 0;
