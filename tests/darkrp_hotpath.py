@@ -30,7 +30,7 @@ assert(timers==2 and __gt_spk_take():find('Think'))
 frame=frame+5
 assert(__gt_frame_cost():find("Think=1.000",1,true))
 frame=frame+5
-assert(__gt_frame_cost():find("Think=0.000",1,true))
+assert(__gt_frame_cost():find("no observed calls",1,true))
 local n=calls
 hook.Call('PreDrawOpaqueRenderables',nil,false,true)
 assert(calls==n)
@@ -39,6 +39,26 @@ assert(calls==n+1)
 __gt_skysk=false
 hook.Call('PreDrawOpaqueRenderables',nil,false,true)
 assert(calls==n+2)
+""")
+
+lua.execute("""
+local orig=function(...) return ... end
+local events={Think={one=orig,two=orig,three=orig},Other={ignored=orig}}
+hook.GetTable=function() return events end
+timer={Simple=function(n,fn) cleanup=fn end}
+frame=frame+100
+__gt_frame_cost()
+frame=frame+100
+__gt_frame_cost()
+assert(cleanup and events.Think.one~=orig and events.Other.ignored==orig)
+assert(select('#',events.Think.one(1,nil,3,nil,5,nil,7,nil))==8)
+local replacement=function() return 1 end
+events.Think.two=replacement
+events.Think.three=nil
+frame=frame+100
+assert(__gt_frame_cost():find('Think/one=',1,true))
+cleanup()
+assert(events.Think.one==orig and events.Think.two==replacement and not events.Think.three)
 """)
 
 for preallocate in (False, True):

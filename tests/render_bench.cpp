@@ -1,6 +1,7 @@
 // Uses production kernels and a file-backed substitute for Source's BSP reader.
 #include "../src/render_turbo.cpp"
 #include <cassert>
+#include <memory>
 TurboConfig g_cfg;
 TurboStats g_stats;
 WorkshopHudState g_hud;
@@ -121,7 +122,101 @@ static void checkPropHook() {
     g_pEngineClient=nullptr;
     g_origDrawStaticProps=nullptr;
 }
+static void checkPoses() {
+    PoseWorker w;
+    BoneCacheSlot slot;
+    PoseTask job;
+    Matrix3x4 dst[128], ref[128];
+    Vec3 d{4.25f,-2.5f,1.0f};
+    for (int i=0;i<128;++i) for (int j=0;j<3;++j) for (int k=0;k<4;++k)
+        slot.bones[i].m[j][k]=float(i-j*k)/13.0f;
+    CopyAndTranslateBones(ref,slot.bones,128,d.x,d.y,d.z);
+    assert(!w.submit(job,slot.bones,128,d));
+    assert(w.start());
+    assert(!w.submit(job,slot.bones,129,d));
+    assert(w.submit(job,slot.bones,128,d));
+    assert(!job.copy(dst,128,d)); // Not published yet.
+    assert(!w.submit(job,slot.bones,128,d));
+    auto* original = slot.bones;
+    job.invalidate(slot.bones,slot.primary);
+    assert(original!=slot.bones);
+    std::memset(slot.bones,0,128*sizeof(*dst));
+    w.shutdown();
+    assert(!job.copy(dst,128,d));
+    assert(!memcmp(job.output,ref,sizeof(ref)));
+    assert(w.start());
+    std::memcpy(slot.bones,original,sizeof(ref));
+    for (int i=0; i<600; ++i) {
+        int n=1+i%128;
+        d.x+=.125f;
+        assert(w.submit(job,slot.bones,n,d));
+        w.flush();
+        auto limit=GetTickCount64()+2000;
+        while(job.busy.load()) { assert(GetTickCount64()<limit); YieldProcessor(); }
+        assert(job.copy(dst,n,d));
+        CopyAndTranslateBones(ref,slot.bones,n,d.x,d.y,d.z);
+        assert(!memcmp(dst,ref,n*sizeof(*dst)));
+        assert(!job.copy(dst,n+1,d));
+        assert(!job.copy(dst,n,{0,0,0}));
+    }
+    auto batch=std::make_unique<PoseTask[]>(257);
+    for(int i=0;i<256;++i) assert(w.submit(batch[i],slot.bones,128,d));
+    assert(!w.submit(batch[256],slot.bones,128,d));
+    w.shutdown();
+    for(int i=0;i<256;++i) assert(batch[i].copy(dst,128,d));
+}
+
+static int setups=0;
+static bool makePose(void*,Matrix3x4* dst,int n,int,float) {
+    ++setups;
+    for(int i=0;i<n;++i) for(int j=0;j<3;++j) for(int k=0;k<4;++k)
+        dst[i].m[j][k]=float(i+j+k+setups);
+    return true;
+}
+static void checkBoneHook() {
+    owner=GetCurrentThreadId();
+    frame::owner=owner;
+    g_camValid=true;
+    void* vt[2]{nullptr,(void*)propOrigin};
+    PropFixture ent{vt,{1700,0,0}};
+    auto storage=std::make_unique<PoseTask[]>(kBoneCacheSlots);
+    auto slots=std::make_unique<BoneCacheSlot[]>(kBoneCacheSlots);
+    g_poseStorage=storage.get();
+    g_boneCache=slots.get();
+    g_origSetupBones=makePose;
+    assert(g_poses.start());
+    Matrix3x4 pose[128], serial[128], parallel[128];
+    assert(Hook_SetupBones(&ent,pose,128,1,0));
+    assert(setups==1);
+    ent.pos.y=7.25f;
+    frame::parallel=0;
+    assert(Hook_SetupBones(&ent,serial,128,1,0));
+    frame::parallel=1;
+    PreparePose(&ent,ent.pos,g_renderFrame.load());
+    auto& job=storage[HashPtr(&ent)];
+    assert(job.busy.load());
+    assert(Hook_SetupBones(&ent,parallel,128,1,0));
+    assert(!memcmp(serial,parallel,sizeof(serial)) && !frame::poseHits.load());
+    g_poses.flush();
+    auto deadline=GetTickCount64()+2000;
+    while(job.busy.load()) { assert(GetTickCount64()<deadline); YieldProcessor(); }
+    assert(Hook_SetupBones(&ent,parallel,128,1,0));
+    assert(frame::poseHits.load()==1 && !memcmp(serial,parallel,sizeof(serial)));
+    ent.pos.y=9;
+    assert(Hook_SetupBones(&ent,parallel,128,1,0));
+    assert(frame::poseHits.load()==1 && memcmp(serial,parallel,sizeof(serial)));
+    assert(Hook_SetupBones(&ent,parallel,128,3,0));
+    assert(setups==2 && !job.valid);
+    g_poses.shutdown();
+    g_poseStorage=nullptr;
+    g_boneCache=nullptr;
+    g_origSetupBones=nullptr;
+    g_camValid=false;
+}
+
 int main(int argc, char** argv) {
+    checkPoses();
+    checkBoneHook();
     frame::Benchmark ab;
     ab.advance(false);
     assert(frame::experiment == -1);
@@ -209,6 +304,9 @@ int main(int argc, char** argv) {
             Vec3 lo{-15,-15,0},hi{15,15,72};
             if(i%11==0) hi.z+=v;
             ProjectedBox a{}, b{};
+            bool actual=TestCandidate(g_models,i%401,origin,lo,hi);
+            assert(actual==TestCandidate(g_models,i%401,origin,lo,hi));
+            assert(actual==IsRenderableOccludedByHiZ_Inner(origin,lo,hi,500000));
             bool hit=g_models.lookup(i%401,origin,lo,hi,a);
             bool expected=ProjectModelBox(origin,lo,hi,b);
             assert(hit==expected);

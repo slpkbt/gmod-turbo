@@ -49,10 +49,12 @@ inline uint64_t now() {
 enum Pass { Model, Player, Scripted, Bones, Animation, Interpolation, Think,
             Shadows, StaticDraw, Particle, PassCount };
 inline std::atomic<uint64_t> passTicks[PassCount]{};
+inline std::atomic<unsigned> poseQueued{0}, poseHits{0}, passes{0};
 inline std::atomic<unsigned> measured{0}, workerBoxes{0};
 inline std::atomic<DWORD> owner{0};
 inline thread_local bool sampling = false;
 inline void beginPass(uint64_t frameId) {
+    if (enabled.load(std::memory_order_relaxed)) passes.fetch_add(1,std::memory_order_relaxed);
     sampling = enabled.load(std::memory_order_relaxed) &&
                GetCurrentThreadId() == owner.load(std::memory_order_relaxed) &&
                ((frameId * 0x9E3779B97F4A7C15ULL) >> 60) == 0;
@@ -106,15 +108,16 @@ struct Distribution {
 inline void report(const Distribution& samples, double frequency, DWORD mainId, DWORD presentId) {
     const unsigned windows = measured.exchange(0);
     const auto boxes = workerBoxes.exchange(0);
+    const auto count = passes.exchange(0), queued = poseQueued.exchange(0), hits = poseHits.exchange(0);
     double pass[PassCount]{};
     for (int i=0; i<PassCount; ++i) {
         const auto ticks = passTicks[i].exchange(0, std::memory_order_relaxed);
         if (windows) pass[i] = ticks * 1000.0 / frequency / windows;
     }
     if (windows && enabled.load(std::memory_order_relaxed))
-        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u",
+        TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u",
             windows,pass[Model],pass[Player],pass[Scripted],pass[Bones],pass[Animation],
-            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes);
+            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits);
     double avg[Count]{};
     for (int i = 0; i < Count; ++i) {
         auto ticks = totals[i].exchange(0, std::memory_order_relaxed);

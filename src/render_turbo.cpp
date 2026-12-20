@@ -276,6 +276,7 @@ static inline bool WasRecentlyHiZCulled(void* rend, uint64_t curFrame) {
 static constexpr size_t kBoneCacheSlots = 2048; // power of 2
 static constexpr int    kMaxCachedBones = 128;
 
+struct PoseTask;
 struct BoneCacheSlot {
     std::atomic_flag lock = ATOMIC_FLAG_INIT;
     void*     renderable  = nullptr;
@@ -283,7 +284,9 @@ struct BoneCacheSlot {
     int       numBones    = 0;
     int       boneMask    = 0;
     Vec3      lastOrigin  = {};
-    Matrix3x4 bones[kMaxCachedBones];
+    Matrix3x4 primary[kMaxCachedBones];
+    Matrix3x4* bones = primary;
+    PoseTask* pose = nullptr;
 };
 
 static BoneCacheSlot* g_boneCache = nullptr;
@@ -316,6 +319,31 @@ static inline size_t HashPtr(const void* p) {
     x *= 0x45d9f3bU;
     x ^= x >> 16;
     return static_cast<size_t>(x) & (kBoneCacheSlots - 1);
+}
+
+#include "pose_worker.h"
+static PoseWorker g_poses;
+static PoseTask* g_poseStorage = nullptr;
+
+// On the main thread we already have the entity origin during animation.
+// Queue only previously cached moving poses. SetupBones retains all original
+// distance, mask, age, local player, and visibility checks.
+static void PreparePose(void* rend, const Vec3& org, uint64_t pass) {
+    if (!g_poseStorage || !g_cfg.enable_bone_cache || !g_cfg.parallel_scene || !frame::mode() ||
+        GetCurrentThreadId()!=frame::owner.load(std::memory_order_relaxed)) return;
+    const auto key = HashPtr(rend);
+    auto& slot = g_boneCache[key];
+    if (slot.lock.test_and_set(std::memory_order_acquire)) return;
+    if (slot.renderable == rend && slot.numBones >= 32 && pass-slot.lastFrame < 4) {
+        Vec3 d{org.x-slot.lastOrigin.x,org.y-slot.lastOrigin.y,org.z-slot.lastOrigin.z};
+        const float sq = d.x*d.x + d.y*d.y + d.z*d.z;
+        if (sq>=1 && sq<4096) {
+            slot.pose = &g_poseStorage[key];
+            if (g_poses.submit(*slot.pose,slot.bones,slot.numBones,d))
+                frame::poseQueued.fetch_add(1,std::memory_order_relaxed);
+        }
+    }
+    slot.lock.clear(std::memory_order_release);
 }
 
 static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nMaxBones, int boneMask, float currentTime) {
@@ -392,7 +420,12 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
                 g_stats.bones_cached_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
             } else if (movedSq < (64.0f * 64.0f)) {
-                CopyAndTranslateBones(pBoneToWorldOut, slot.bones, nMaxBones, mx, my, mz);
+                if (slot.pose && g_cfg.parallel_scene && frame::mode() &&
+                    slot.pose->copy(pBoneToWorldOut,nMaxBones,{mx,my,mz})) {
+                    frame::poseHits.fetch_add(1,std::memory_order_relaxed);
+                } else {
+                    CopyAndTranslateBones(pBoneToWorldOut, slot.bones, nMaxBones, mx, my, mz);
+                }
                 slot.lock.clear(std::memory_order_release);
                 g_stats.bones_cached_hits.fetch_add(1, std::memory_order_relaxed);
                 return true;
@@ -404,6 +437,7 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
     bool ok = g_origSetupBones(renderable, pBoneToWorldOut, nMaxBones, boneMask, currentTime);
     if (ok) {
         if (!slot.lock.test_and_set(std::memory_order_acquire)) {
+            if (slot.pose) slot.pose->invalidate(slot.bones,slot.primary);
             slot.renderable = renderable;
             slot.lastFrame  = curFrame;
             slot.numBones   = nMaxBones;
@@ -775,14 +809,15 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
     return true;
 }
 
-// Only numeric inputs persist between views. Never reuse a visibility
-// decision, a model handle, a depth buffer or a previous camera transform.
+// Numeric projections and depth-test results expire with the exact raster
+// generation or a change of bounds. No engine handles persist here.
 struct ModelCandidates {
     static constexpr unsigned capacity = 4096;
     struct Candidate {
         Vec3 origin, mins, maxs;
         ProjectedBox box;
         bool onScreen;
+        bool tested, hidden;
         uint64_t matrixId;
     };
     Candidate items[capacity]{};
@@ -816,6 +851,7 @@ struct ModelCandidates {
         for (unsigned i=size*slice/total; i<size*(slice+1)/total; ++i) {
             auto& item = items[active[i]];
             item.onScreen = ProjectModelBox(item.origin, item.mins, item.maxs, item.box);
+            item.tested = false;
             item.matrixId = matrixId;
         }
     }
@@ -833,6 +869,7 @@ struct ModelCandidates {
             active[size++] = uint16_t(key);
             touched[key] = true;
         }
+        item.tested = false;
         item.origin = org;
         item.mins = lo;
         item.maxs = hi;
@@ -1513,6 +1550,18 @@ static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, c
     return ProjectModelBox(org,bmin,bmax,box) && TestModelBox(box);
 }
 
+static bool TestCandidate(ModelCandidates& list, unsigned key, const Vec3& org,
+                          const Vec3& lo, const Vec3& hi) {
+    ProjectedBox box;
+    if (!list.lookup(key,org,lo,hi,box)) return false;
+    auto& item = list.items[key];
+    if (!item.tested) {
+        item.hidden = TestModelBox(box);
+        item.tested = true;
+    }
+    return item.hidden;
+}
+
 static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& outSmallCulled) {
     outSmallCulled = false;
     if (!g_hiz.frameValid || !g_pEngineClient) return false;
@@ -1543,8 +1592,7 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
     if (g_models.collect && distSq >= 360.0f*360.0f) {
         const size_t id = reinterpret_cast<uintptr_t>(renderable) >> 3;
         const unsigned key = unsigned((id ^ (id >> 12)) & (ModelCandidates::capacity-1));
-        ProjectedBox box;
-        return g_models.lookup(key,org,bmin,bmax,box) && TestModelBox(box);
+        return TestCandidate(g_models,key,org,bmin,bmax);
     }
     return IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq);
 }
@@ -1700,10 +1748,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
             if (!reject && doHiZ && prepare && g_propModels.collect && distSq >= 360.0f*360.0f) {
                 const auto id = reinterpret_cast<uintptr_t>(prop) >> 3;
                 const unsigned key = (id ^ (id >> 12)) & (ModelCandidates::capacity-1);
-                ProjectedBox box;
-                // Verify all current bounds and the exact matrix generation.
-                // Always use the current depth, even on a projection hit.
-                reject = g_propModels.lookup(key,org,bmin,bmax,box) && TestModelBox(box);
+                reject = TestCandidate(g_propModels,key,org,bmin,bmax);
             } else if (!reject && doHiZ) {
                 reject = IsRenderableOccludedByHiZ_Inner(org,bmin,bmax,distSq);
             }
@@ -1903,6 +1948,7 @@ static inline bool ShouldThrottleClientAnim(void* ent) {
     }
 
     uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
+    if (distSq >= 450.0f*450.0f) PreparePose(rend,org,curFrame);
     bool behindWall = WasRecentlyHiZCulled(rend, curFrame);
 
     bool behindCam = false;
@@ -2135,6 +2181,8 @@ static void Hook_ShadowPreRender(void* self) {
         g_hiz.maxTris = 1536;
     }
     g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
+    if (g_poseStorage && GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed))
+        g_poses.flush();
     frame::beginPass(g_renderFrame.fetch_add(1, std::memory_order_relaxed)+1);
 
     if (EngIsInGame()) {
@@ -2254,6 +2302,10 @@ void RenderTurbo_TryHook() {
     if (animRendVt) {
         if (g_cfg.enable_bone_cache && !g_origSetupBones) {
             g_boneCache = new BoneCacheSlot[kBoneCacheSlots]();
+            if (hizWorkers >= 2 && g_cfg.parallel_scene && g_poses.start()) {
+                g_poseStorage = new (std::nothrow) PoseTask[kBoneCacheSlots];
+                if (!g_poseStorage) g_poses.shutdown();
+            }
             g_origSetupBones = reinterpret_cast<FnSetupBones>(animRendVt[16]);
             int nBones = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origSetupBones),
                                                    reinterpret_cast<void*>(&Hook_SetupBones));
@@ -2435,11 +2487,12 @@ void RenderTurbo_TryHook() {
 }
 
 void RenderTurbo_OnPresent() {
-    // Frame counter is ticked strictly once per game frame inside Hook_ShadowPreRender.
+    // ShadowPreRender counts view passes. A single Present can include multiple views.
 }
 
 void RenderTurbo_Shutdown() {
     g_hiz.frameValid = false;
     g_camValid.store(false, std::memory_order_relaxed);
+    g_poses.shutdown();
     g_jobPool.Shutdown();
 }

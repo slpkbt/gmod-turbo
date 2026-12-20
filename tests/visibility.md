@@ -28,7 +28,7 @@ The preview does not replace the engine material system or submit concurrent D3D
 
 ## 7.0-dev scene preparation
 
-- ParallelScene uses the persistent pool for BSP material classification, mesh preparation, current-view model box projection and ordered compaction of the array supplied to DrawStaticProps. The model cache validates exact origin, bounds and camera identity. It never caches the decision to hide a model.
+- ParallelScene uses the persistent pool for BSP material classification, mesh preparation, current-view model box projection and ordered compaction of the array supplied to DrawStaticProps. The model cache validates exact origin, bounds and camera identity. A depth test may be reused only within the same software depth generation and with identical geometric inputs.
 - QueuedMaterials requests mat_queue_mode 2 on DXVK with at least four fast cores through EnableMulticoreCVars. Disabling it restores automatic mode. It also controls the choice between scheduling hints and the older fixed worker mask at startup.
 - TrimMaterialUploads removes identical prefixes and suffixes from contiguous shader constant writes on DXVK with EnableShaderConstCache. State blocks bypass this optimization. Draw order, shader selection, sampler settings and texture resolution are unchanged.
 - The Source material system retains shader binding and draw execution. Workers only read copied geometry and opaque handle values. They do not invoke Lua, Source object methods or D3D9.
@@ -47,6 +47,17 @@ dist/material_checks.exe
 
 With FrameProfile and stats enabled, SOURCE samples approximately one in sixteen main-thread passes. The numbers include blocking time within intercepted calls. Nested measured stages are subtracted from their parents. Unhooked work is absent. LUA reports inclusive event durations over its own frame interval and can overlap SOURCE. Do not sum the two rows.
 
-workerPropBoxes counts speculative projections performed on worker threads during the reporting interval. It excludes main-thread slices. A stationary view can reuse projections and report zero. Each small batch still validates the current origin, bounds and matrix generation before reading current depth. The renderer owns draw order, materials, callbacks and submission.
+workerPropBoxes counts speculative projections performed on worker threads during the reporting interval. It excludes main-thread slices. A stationary view can reuse projections and report zero. Each small batch still validates the current origin, bounds and matrix generation before using a projection or a depth-test result. The renderer owns draw order, materials, callbacks and submission.
 
 The scene fixture exercises a 319-entry batch with camera movement, repeated views, changed positions, null handles, shadow and wireframe bypasses. Compare with the serial path on the same BSP. A visibility benchmark measures only the software depth pass, not whole-game FPS.
+
+
+### 7.0-dev.4 pose preparation
+
+For cached moving skeletons, ParallelScene can translate matrices on a dedicated CPU worker. It processes a bounded queue with at most one outstanding request per slot. The animation hook supplies numeric offsets. Workers never call an entity or Lua method. A pose refresh invalidates the result and rotates storage if the previous input is still in use. SetupBones checks the existing cache policy and exact displacement before consuming output. Late results use the original synchronous calculation. The additional banks reserve about 24 MiB on supported machines.
+
+SOURCE reports the actual pass count, poseJobs submitted and poseHits consumed. One result can serve several draws. Convert a sampled ms/pass estimate to ms/frame by multiplying by passes and dividing by the corresponding FRAME n. With earlier builds, sampled times 16 approximates passes. Compare only corresponding windows and omit map loading.
+
+If no timed event reached the hook dispatcher, the client samples registered handlers for one interval and restores each unchanged entry. Some custom hook implementations expose copies, so an empty report does not rule out Lua cost. MAIN uses the existing spike sampler for a short window of ordinary frames. Module shares include blocked samples and cannot be added to SOURCE time.
+
+The scene checks exercise the real cache hook with a fake renderable, compare matrix bytes, and cover stale inputs, queue saturation, storage rotation, new masks and shutdown. Run the Lua fixtures with python tests/darkrp_hotpath.py using lupa with LuaJIT 2.1.

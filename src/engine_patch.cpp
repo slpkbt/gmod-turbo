@@ -2613,6 +2613,11 @@ static void SpikeCatcher_ThreadProc() {
     std::vector<Sample> samples;
     samples.reserve(kMaxSamples);
 
+    // One bounded sample window per join. Include short frames, otherwise
+    // the spike-only distribution systematically overstates slow paths.
+    uint64_t profEpoch = 0, nextProbe = 0;
+    unsigned probeCount = 0;
+    std::unordered_map<std::string,unsigned> byModule;
     uint64_t curSeq = 0;
     int64_t  curStart = 0;
     uint64_t lastLogTick = 0;
@@ -2700,7 +2705,29 @@ static void SpikeCatcher_ThreadProc() {
         QueryPerformanceCounter(&now);
         double ageMs = double(now.QuadPart - curStart) * 1000.0 / double(freq.QuadPart);
         double armMs = std::max(6.0, double(g_cfg.spike_threshold_ms) * 0.4);
-        if (ageMs < armMs) {
+        const uint64_t epoch = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
+        const uint64_t tick = GetTickCount64();
+        if (profEpoch != epoch) {
+            profEpoch = epoch;
+            nextProbe = epoch + 18000;
+            probeCount = 0;
+            byModule.clear();
+        }
+        bool probe = frame::enabled.load(std::memory_order_relaxed) && tick >= nextProbe &&
+                     epoch && tick-epoch < 33000;
+        if (probeCount && tick-epoch >= 33000) {
+            std::vector<std::pair<std::string,unsigned>> ranked(byModule.begin(),byModule.end());
+            std::sort(ranked.begin(),ranked.end(),[](const auto& a,const auto& b){return a.second>b.second;});
+            std::string line;
+            for (size_t i=0;i<ranked.size() && i<12;++i) {
+                char buf[160];
+                snprintf(buf,sizeof(buf)," %s=%.1f%%",ranked[i].first.c_str(),100.0*ranked[i].second/probeCount);
+                line += buf;
+            }
+            TurboLog("MAIN | all frames samples=%u%s",probeCount,line.c_str());
+            probeCount=0;
+        }
+        if (!probe && ageMs < armMs) {
             // Idle path: refresh module list occasionally while nothing is being sampled
             uint64_t t = GetTickCount64();
             if (t - modsTick >= 30000ULL) { refreshMods(); modsTick = t; }
@@ -2748,7 +2775,15 @@ static void SpikeCatcher_ThreadProc() {
             }
         }
         ResumeThread(hMain);
-        samples.push_back(s);
+        if (probe) {
+            nextProbe = tick + 8 + (now.QuadPart % 7);
+            if (ctx.Rip) {
+                const auto* m = findMod(static_cast<uintptr_t>(ctx.Rip));
+                ++byModule[m ? m->name : "unmapped"];
+                ++probeCount;
+            }
+        }
+        if (ageMs >= armMs) samples.push_back(s);
     }
     CloseHandle(hMain);
 }
@@ -2792,13 +2827,52 @@ static const char* kSpawnExtrasScript =
     "local select = select "
     "local timed = {Think=true, Tick=true, HUDPaint=true, PreRender=true, PostRender=true, RenderScene=true, PreDrawEffects=true, PostDrawEffects=true} "
     "local totals, since = {}, FrameNumber() "
+    "local attempted, restore, probe = false, nil, {} "
+    "local function sampleHandlers() "
+    "  if not (hook.GetTable and timer and timer.Simple and rawget and rawset) then return end "
+    "  local tbl = hook.GetTable() "
+    "  if type(tbl) ~= 'table' then return end "
+    "  local entries = {} "
+    "  local function undo() "
+    "    for _,e in ipairs(entries) do "
+    "      if rawget(e[1],e[2]) == e[4] then rawset(e[1],e[2],e[3]) end "
+    "    end "
+    "    entries = {} restore = nil "
+    "  end "
+    "  timer.Simple(10,undo) restore = undo "
+    "  local function measure(key,fn) "
+    "    local function done(t,...) probe[key] = (probe[key] or 0) + (SysTime()-t) return ... end "
+    "    return function(...) return done(SysTime(),fn(...)) end "
+    "  end "
+    "  for ev,et in pairs(tbl) do "
+    "    if (timed[ev] or skyEv[ev] or ev=='RenderScreenspaceEffects' or ev=='PreDrawHalos') "
+    "       and type(et)=='table' and not getmetatable(et) then "
+    "      for id,fn in pairs(et) do "
+    "        if type(id)=='string' and type(fn)=='function' and rawget(et,id)==fn then "
+    "          local wrapper=measure(ev..'/'..string.sub(id,1,64),fn) "
+    "          entries[#entries+1]={et,id,fn,wrapper} rawset(et,id,wrapper) "
+    "        end "
+    "      end "
+    "    end "
+    "  end "
+    "end "
     "_G.__gt_frame_cost = function() "
     "  local f = FrameNumber() "
     "  local n = f - since "
-    "  if n <= 0 then since = f totals = {} return '' end "
+    "  if restore then restore() end "
+    "  if n <= 0 then since = f totals = {} probe = {} return '' end "
     "  local lines = {} "
-    "  for name, t in pairs(totals) do lines[#lines+1] = fmt('%s=%.3f',name,t*1000/n) totals[name] = 0 end "
+    "  for name, t in pairs(totals) do lines[#lines+1] = fmt('%s=%.3f',name,t*1000/n) totals[name] = nil end "
+    "  if next(probe) then "
+    "    local order = {} for name in pairs(probe) do order[#order+1]=name end "
+    "    tsort(order,function(a,b) return probe[a]>probe[b] end) "
+    "    for i=1,math.min(6,#order) do local k=order[i] lines[#lines+1]=fmt('%s=%.3f',k,probe[k]*1000/n) end "
+    "    probe={} "
+    "  elseif #lines==0 and not attempted and n>=60 then "
+    "    attempted=true pcall(sampleHandlers) "
+    "  end "
     "  since = f "
+    "  if #lines==0 then return fmt('frames=%d no observed calls',n) end "
     "  return fmt('frames=%d ',n) .. tconcat(lines,' ') "
     "end "
     "local function finish(ev, t0, ...) "
