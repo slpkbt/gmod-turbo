@@ -2093,7 +2093,7 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
             sizes.push_back((uint64_t(attr.nFileSizeHigh)<<32) | attr.nFileSizeLow);
             paths.push_back(std::move(wide));
         }
-        const auto ranges=prewarm::plan(sizes,totalBudget);
+        auto ranges=prewarm::plan(sizes,totalBudget);
         if (ranges.empty()) return;
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalRead{0};
@@ -2101,13 +2101,16 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
         unsigned slots=0;
         for (auto mask=bgMask;mask;mask&=mask-1) ++slots;
         const int kWorkers=static_cast<int>(std::min<size_t>(ranges.size(),std::clamp(slots,2u,8u)));
+        std::vector<prewarm::Priority> hints(paths.size());
+        size_t limit=0;
+        while (limit<ranges.size() && !ranges[limit].offset) ++limit;
         auto readRanges=[&]() {
             if (bgMask) SetThreadAffinityMask(GetCurrentThread(),bgMask);
             SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
             std::vector<uint8_t> buf(512*1024);
             while (g_preLoadPrewarmGen.load(std::memory_order_relaxed)==gen) {
                 size_t idx=nextIdx.fetch_add(1,std::memory_order_relaxed);
-                if (idx>=ranges.size()) break;
+                if (idx>=limit) break;
                 const auto& r=ranges[idx];
                 HANDLE h=CreateFileW(paths[r.index].c_str(),GENERIC_READ,
                     FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
@@ -2121,6 +2124,8 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
                         DWORD got=0;
                         DWORD n=static_cast<DWORD>(std::min<uint64_t>(buf.size(),left));
                         if (!ReadFile(h,buf.data(),n,&got,nullptr) || !got) break;
+                        if (!r.offset && left==r.bytes)
+                            hints[r.index]=prewarm::inspect(buf.data(),got,sizes[r.index],r.bytes);
                         left-=got;
                     }
                 }
@@ -2128,22 +2133,24 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
                 totalRead.fetch_add(r.bytes-left,std::memory_order_relaxed);
             }
         };
-        std::vector<std::thread> workers;
-        workers.reserve(kWorkers);
-        for (int i=1;i<kWorkers;++i) {
-            try { workers.emplace_back(readRanges); }
-            catch (...) { break; }
+        // Both joins run on the background coordinator, never the render thread.
+        auto actual=ahead::workers(kWorkers,readRanges);
+        if (g_preLoadPrewarmGen.load()!=gen) return;
+        size_t changed=0;
+        if (limit<ranges.size()) {
+            changed=prewarm::prioritize(ranges,sizes,hints);
+            nextIdx.store(limit);
+            limit=ranges.size();
+            actual=std::max(actual,ahead::workers(kWorkers,readRanges));
         }
-        readRanges();
-        for (auto& t : workers) t.join();
 
         if (g_preLoadPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead.load() > 0) {
             QueryPerformanceCounter(&t1);
             double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
             uint64_t mb = totalRead.load() / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
-            TurboLog("PreLoad Prewarm v6.1: Warmed %llu MB (%zu server GMAs) into OS RAM cache during loading in %.0f ms (%d BG threads).",
-                     (unsigned long long)mb, paths.size(), ms, static_cast<int>(workers.size()+1));
+            TurboLog("PreLoad Prewarm v6.1: Warmed %llu MB (%zu server GMAs) into OS RAM cache during loading in %.0f ms (%u BG threads, material blocks=%zu).",
+                     (unsigned long long)mb, paths.size(), ms, actual, changed);
         }
     }).detach();
 }
