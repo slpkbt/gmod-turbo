@@ -36,13 +36,14 @@ struct PropFixture { void** vt; Vec3 pos; };
 static DWORD owner;
 static VMatrix camera;
 static std::vector<void*> submitted;
-static unsigned calls;
+static unsigned calls, boundsCalls;
 static const Vec3& propOrigin(void* ptr) {
     assert(owner==GetCurrentThreadId());
     return static_cast<PropFixture*>(ptr)->pos;
 }
 static void propBounds(void*,Vec3& lo,Vec3& hi) {
     assert(owner==GetCurrentThreadId());
+    ++boundsCalls;
     lo={-3,-2,-1}; hi={3,2,1};
 }
 static const VMatrix& currentView(void*) {
@@ -54,7 +55,65 @@ static void submitProps(void*,void** handles,int n,bool,bool) {
     ++calls;
     submitted.assign(handles,handles+n);
 }
+static bool ScalarBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax, ProjectedBox& box, const HiZState& view=g_hiz) {
+    // Conservative +24 unit AABB padding on every axis so peeking limbs/weapons NEVER pop
+    float x0 = org.x + bmin.x - 24.0f, x1 = org.x + bmax.x + 24.0f;
+    float y0 = org.y + bmin.y - 24.0f, y1 = org.y + bmax.y + 24.0f;
+    float z0 = org.z + bmin.z - 24.0f, z1 = org.z + bmax.z + 24.0f;
+
+    float minSX = 1e9f, maxSX = -1e9f, minSY = 1e9f, maxSY = -1e9f;
+    float maxBoxInvW = 0.0f;
+
+    const Vec3 corners[8] = {
+        {x0,y0,z0}, {x1,y0,z0}, {x0,y1,z0}, {x1,y1,z0},
+        {x0,y0,z1}, {x1,y0,z1}, {x0,y1,z1}, {x1,y1,z1}
+    };
+    for (int i = 0; i < 8; ++i) {
+        float sx, sy, iw;
+        if (!ProjectPointInvW(view.mat, corners[i], sx, sy, iw,view)) {
+            return false; // Straddles near plane -> never cull
+        }
+        if (sx < minSX) minSX = sx;
+        if (sx > maxSX) maxSX = sx;
+        if (sy < minSY) minSY = sy;
+        if (sy > maxSY) maxSY = sy;
+        if (iw > maxBoxInvW) maxBoxInvW = iw;
+    }
+
+    const int W    = view.w;
+    const int H    = view.h;
+
+    int ix0 = std::max(0, static_cast<int>(std::floor(minSX)));
+    int ix1 = std::min(W - 1, static_cast<int>(std::ceil(maxSX)));
+    int iy0 = std::max(0, static_cast<int>(std::floor(minSY)));
+    int iy1 = std::min(H - 1, static_cast<int>(std::ceil(maxSY)));
+    if (ix0 > ix1 || iy0 > iy1) return false; // Completely off-screen (Source frustum handles it)
+
+    // Require solid wall to be strictly >= 3% closer across EVERY covered Hi-Z cell
+    const float thresholdInvW = maxBoxInvW * 1.03f;
+
+    box = {ix0, ix1, iy0, iy1, thresholdInvW};
+    return true;
+}
+
+static void checkCorners() {
+    HiZState scene{};
+    scene.w=320; scene.h=180;
+    for (int j=0;j<180;++j) {
+        scene.mat=view(j);
+        scene.mat.m[3][2]=0.125f;
+        for (int i=0;i<1024;++i) {
+            Vec3 pos{float(i*43%3001-1500),float(i*73%2901-1450),float(i%450)};
+            Vec3 lo{-16,-11,-5}, hi{12,21,64};
+            ProjectedBox a{}, b{};
+            assert(ScalarBox(pos,lo,hi,a,scene)==ProjectModelBox(pos,lo,hi,b,scene));
+            assert(!memcmp(&a,&b,sizeof(a)));
+        }
+    }
+}
+
 static void checkPropHook() {
+    checkCorners();
     owner=GetCurrentThreadId();
     void* engine[37]{};
     engine[36]=(void*)currentView;
@@ -80,10 +139,16 @@ static void checkPropHook() {
         return submitted;
     };
     frame::parallel=0;
+    unsigned expectedBounds=0;
+    for (size_t i=0;i<handles.size();++i) expectedBounds+=handles[i] && i%3==0;
+    boundsCalls=0;
     const auto serial=run();
+    assert(boundsCalls==expectedBounds);
+    boundsCalls=0;
     assert(!serial.empty() && serial.size()<handles.size());
     frame::parallel=2;
     assert(run()==serial);
+    assert(boundsCalls==expectedBounds);
     assert(run(true)==handles);
     assert(run(false,true)==handles);
     camera=view(48);
@@ -392,16 +457,25 @@ int main(int argc, char** argv) {
         g_depth.shutdown();
         frame::parallel=2;
     }
+    unsigned pretested=0;
     for(int v=0;v<50;v++) {
         RasterizeHiZFrame(view(v));
         if(v && workers) {
             assert(g_models.prepared);
-            for (unsigned k=0;k<401;k++) assert(g_models.items[k].matrixId==g_models.matrixId);
+            for (unsigned k=0;k<401;k++) {
+                const auto& item=g_models.items[k];
+                assert(item.matrixId==g_models.matrixId);
+                if (item.tested) {
+                    assert(item.onScreen && item.hidden==TestModelBox(item.box));
+                    ++pretested;
+                }
+            }
         }
         for(unsigned i=0;i<450;++i) {
             // Repeated handles with changed bounds, moving players and hash collisions.
             Vec3 origin{450+float(i),float(int(i)-225)*3,60};
             if(i%7==0) origin.x+=v*8;
+            if(i%5==0) { origin.x+=3500; origin.z+=300; }
             Vec3 lo{-15,-15,0},hi{15,15,72};
             if(i%11==0) hi.z+=v;
             ProjectedBox a{}, b{};
@@ -415,6 +489,7 @@ int main(int argc, char** argv) {
             assert((hit && TestModelBox(a))==IsRenderableOccludedByHiZ_Inner(origin,lo,hi,500000));
         }
     }
+    if(workers) assert(pretested>0);
     g_models.clear();
     assert(!g_models.size && !g_models.prepared);
     for (size_t n : {0u, 1u, 511u, 512u, 513u, 1024u, 1031u, 4096u}) {

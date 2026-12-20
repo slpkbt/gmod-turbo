@@ -69,7 +69,7 @@ for preallocate in (False, True):
     hook = {Add=function(k, id, fn) hook[k] = fn end}
     function scan() scans=scans+1 return {42,43} end
     function query(v,r) spatial=spatial+1 return {v.x,spatial} end
-    ents={GetAll=scan,FindByClass=scan,FindInSphere=query,FindInBox=query}
+    ents={GetAll=scan,FindByClass=scan,FindByName=scan,FindByModel=scan,FindInSphere=query,FindInBox=query}
     player={GetAll=scan}
     """)
     if preallocate:
@@ -85,6 +85,20 @@ for preallocate in (False, True):
     assert(scans==3)
     hook.EntityRemoved(42)
     assert(ents.GetAll()[1]==42 and scans==4)
+    for _,fn in ipairs({ents.FindByClass,ents.FindByName,ents.FindByModel}) do
+        local n=scans
+        frame=20 fn("first")
+        frame=39 fn("second")[1]=0
+        frame=40 fn("first")
+        assert(fn("second")[1]==42 and scans==n+3)
+        frame=1 fn("second")
+        hook.EntityRemoved(42) fn("second")
+        fn(1) fn(1)
+        assert(scans==n+7)
+        for i=1,257 do fn(tostring(i)) end
+        fn("257") fn("1")
+        assert(scans==n+265)
+    end
     for _,fn in ipairs({ents.FindInSphere,ents.FindInBox}) do
         local v={x=.001,y=2,z=3}
         local r=fn==ents.FindInSphere and 4 or {x=4,y=5,z=6}

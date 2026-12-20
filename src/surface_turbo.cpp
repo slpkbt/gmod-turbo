@@ -20,7 +20,7 @@
 //      ([self+0x2b]) in DrawPrintText! Skips full _alloca + glyph pass when
 //      DarkRP fading HUD/3D2D labels draw with alpha=0.
 //   3. 64-bit FNV-1a RGBA Texture Upload Skip Cache (vt[35] & vt[124]):
-//      Protected by SRWLOCK (shared readers, exclusive writer) for minimal
+//      Fixed slots protected by SRWLOCK for minimal
 //      lock contention. Skips redundant CPU->GPU uploads on identical frames.
 // ---------------------------------------------------------------------------
 
@@ -219,20 +219,26 @@ struct RgbaTexState {
     int      wide = 0;
     int      tall = 0;
     int      fmt  = -1;
+    int      id = 0, option = 0;
+    bool     extended = false;
     uint32_t gen  = 0;
 };
 
 static SRWLOCK g_rgbaLock = SRWLOCK_INIT;
-static std::unordered_map<int, RgbaTexState> g_rgbaCache;
+// A collision costs one upload. No allocation or bulk purge on the draw path.
+static RgbaTexState g_rgbaCache[4096]{};
+static RgbaTexState& TextureSlot(int id) { return g_rgbaCache[unsigned(id)&4095]; }
 static std::atomic<uint32_t> g_rgbaGen{1};
 
 // Fast 64-bit word-stride hash (~12 GB/s on modern x64, 100KB in ~8us vs 300-1500us GPU upload)
 static inline uint64_t HashRgbaBytes(const uint8_t* data, size_t byteLen) {
     uint64_t h = 0xCBF29CE484222325ULL ^ byteLen;
     size_t qwords = byteLen >> 3;
-    const auto* p64 = reinterpret_cast<const uint64_t*>(data);
+
     for (size_t i = 0; i < qwords; ++i) {
-        h ^= p64[i];
+        uint64_t word;
+        std::memcpy(&word,data+i*8,8);
+        h ^= word;
         h *= 0x100000001B3ULL;
     }
     const uint8_t* tail = data + (qwords << 3);
@@ -243,46 +249,31 @@ static inline uint64_t HashRgbaBytes(const uint8_t* data, size_t byteLen) {
     return h ^ (h >> 33);
 }
 
-static bool ShouldSkipRgbaUpload(int id, const uint8_t* rgba, int wide, int tall, int fmt, bool forceReload) {
-    if (!g_cfg.enable_surface_turbo || forceReload || !rgba || wide <= 0 || tall <= 0) return false;
-    // Only cache standard 4-byte-per-pixel formats (RGBA8888=0, BGRA8888=12) up to 1024x1024
-    if (fmt != 0 && fmt != 12) return false;
-    uint64_t pixels = static_cast<uint64_t>(wide) * static_cast<uint64_t>(tall);
-    if (pixels == 0 || pixels > (1024ULL * 1024ULL)) return false;
-
-    size_t byteLen = static_cast<size_t>(pixels * 4ULL);
-    uint64_t h = HashRgbaBytes(rgba, byteLen);
-    uint32_t gen = g_rgbaGen.load(std::memory_order_relaxed);
-
-    // Shared-read fast path first (zero exclusive lock contention when unchanged!)
-    AcquireSRWLockShared(&g_rgbaLock);
-    auto it = g_rgbaCache.find(id);
-    if (it != g_rgbaCache.end()) {
-        const RgbaTexState& st = it->second;
-        if (st.gen == gen && st.wide == wide && st.tall == tall && st.fmt == fmt && st.hash == h) {
-            ReleaseSRWLockShared(&g_rgbaLock);
-            g_stats.surface_rgba_skipped.fetch_add(1, std::memory_order_relaxed);
-            return true;
-        }
-    }
-    ReleaseSRWLockShared(&g_rgbaLock);
-
-    AcquireSRWLockExclusive(&g_rgbaLock);
-    auto itW = g_rgbaCache.find(id);
-    if (itW != g_rgbaCache.end()) {
-        itW->second = RgbaTexState{ h, wide, tall, fmt, gen };
-    } else {
-        if (g_rgbaCache.size() > 4096) g_rgbaCache.clear();
-        g_rgbaCache.emplace(id, RgbaTexState{ h, wide, tall, fmt, gen });
-    }
-    ReleaseSRWLockExclusive(&g_rgbaLock);
-    return false;
-}
-
 static void InvalidateRgbaId(int id) {
     AcquireSRWLockExclusive(&g_rgbaLock);
-    g_rgbaCache.erase(id);
+    auto& slot = TextureSlot(id);
+    if (slot.id == id) slot = {};
     ReleaseSRWLockExclusive(&g_rgbaLock);
+}
+
+static bool ShouldSkipRgbaUpload(int id, const uint8_t* rgba, int wide, int tall, int fmt,
+                                 bool forceReload, int option, bool extended) {
+    const uint64_t pixels = uint64_t(wide)*uint64_t(tall);
+    if (!g_cfg.enable_surface_turbo || forceReload || !rgba || wide<=0 || tall<=0 ||
+        (fmt!=0 && fmt!=12) || pixels>1024*1024) {
+        InvalidateRgbaId(id);
+        return false;
+    }
+    const auto gen = g_rgbaGen.load(std::memory_order_relaxed);
+    const auto h = HashRgbaBytes(rgba,size_t(pixels*4));
+    AcquireSRWLockExclusive(&g_rgbaLock);
+    auto& st = TextureSlot(id);
+    const bool same = st.gen==gen && st.id==id && st.wide==wide && st.tall==tall &&
+                      st.fmt==fmt && st.option==option && st.extended==extended && st.hash==h;
+    if (!same) st = {h,wide,tall,fmt,id,option,extended,gen};
+    ReleaseSRWLockExclusive(&g_rgbaLock);
+    if (same) g_stats.surface_rgba_skipped.fetch_add(1,std::memory_order_relaxed);
+    return same;
 }
 
 static void Hook_DrawSetTextureFile(void* self, int id, const char* filename, int hwFilter, bool forceReload) {
@@ -297,7 +288,7 @@ static void Hook_DeleteTextureByID(void* self, int id) {
 
 static void Hook_DrawSetTextureRGBA(void* self, int id, const uint8_t* rgba, int wide, int tall,
                                     int hwFilter, bool forceReload) {
-    if (ShouldSkipRgbaUpload(id, rgba, wide, tall, 0, forceReload)) {
+    if (ShouldSkipRgbaUpload(id, rgba, wide, tall, 0, forceReload, hwFilter, false)) {
         return;
     }
     g_origDrawSetTextureRGBA(self, id, rgba, wide, tall, hwFilter, forceReload);
@@ -305,7 +296,7 @@ static void Hook_DrawSetTextureRGBA(void* self, int id, const uint8_t* rgba, int
 
 static void Hook_DrawSetTextureRGBAEx(void* self, int id, const uint8_t* rgba, int wide, int tall,
                                       int format, int unk) {
-    if (ShouldSkipRgbaUpload(id, rgba, wide, tall, format, false)) {
+    if (ShouldSkipRgbaUpload(id, rgba, wide, tall, format, false, unk, true)) {
         return;
     }
     g_origDrawSetTextureRGBAEx(self, id, rgba, wide, tall, format, unk);
@@ -402,6 +393,6 @@ void SurfaceTurbo_Shutdown() {
     g_fontGlyphCache.clear();
     ReleaseSRWLockExclusive(&g_fontDedupLock);
     AcquireSRWLockExclusive(&g_rgbaLock);
-    g_rgbaCache.clear();
+    for (auto& slot : g_rgbaCache) slot = {};
     ReleaseSRWLockExclusive(&g_rgbaLock);
 }

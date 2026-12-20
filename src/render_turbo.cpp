@@ -783,24 +783,36 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
     float y0 = org.y + bmin.y - 24.0f, y1 = org.y + bmax.y + 24.0f;
     float z0 = org.z + bmin.z - 24.0f, z1 = org.z + bmax.z + 24.0f;
 
-    float minSX = 1e9f, maxSX = -1e9f, minSY = 1e9f, maxSY = -1e9f;
-    float maxBoxInvW = 0.0f;
-
-    const Vec3 corners[8] = {
-        {x0,y0,z0}, {x1,y0,z0}, {x0,y1,z0}, {x1,y1,z0},
-        {x0,y0,z1}, {x1,y0,z1}, {x0,y1,z1}, {x1,y1,z1}
-    };
-    for (int i = 0; i < 8; ++i) {
-        float sx, sy, iw;
-        if (!ProjectPointInvW(view.mat, corners[i], sx, sy, iw,view)) {
-            return false; // Straddles near plane -> never cull
-        }
-        if (sx < minSX) minSX = sx;
-        if (sx > maxSX) maxSX = sx;
-        if (sy < minSY) minSY = sy;
-        if (sy > maxSY) maxSY = sy;
-        if (iw > maxBoxInvW) maxBoxInvW = iw;
+    // Two faces, four independent corners each. Keep the scalar order of
+    // operations and full precision division, including at pixel boundaries.
+    const __m128 x = _mm_setr_ps(x0,x1,x0,x1);
+    const __m128 y = _mm_setr_ps(y0,y0,y1,y1);
+    const __m128 half = _mm_set1_ps(0.5f);
+    __m128 sx[2], sy[2], iw[2];
+    for (int i=0; i<2; ++i) {
+        const __m128 z = _mm_set1_ps(i ? z1 : z0);
+        auto dot = [&](int row) {
+            const auto& r = view.mat.m[row];
+            auto xy = _mm_add_ps(_mm_mul_ps(x,_mm_set1_ps(r[0])),_mm_mul_ps(y,_mm_set1_ps(r[1])));
+            return _mm_add_ps(_mm_add_ps(xy,_mm_mul_ps(z,_mm_set1_ps(r[2]))),_mm_set1_ps(r[3]));
+        };
+        const __m128 w = dot(3);
+        if (_mm_movemask_ps(_mm_cmpgt_ps(w,_mm_set1_ps(12))) != 15) return false;
+        iw[i] = _mm_div_ps(_mm_set1_ps(1),w);
+        sx[i] = _mm_mul_ps(_mm_add_ps(_mm_mul_ps(_mm_mul_ps(dot(0),iw[i]),half),half),_mm_set1_ps(float(view.w)));
+        sy[i] = _mm_mul_ps(_mm_sub_ps(half,_mm_mul_ps(_mm_mul_ps(dot(1),iw[i]),half)),_mm_set1_ps(float(view.h)));
     }
+    auto reduce = []<bool Min>(__m128 a, __m128 b) {
+        auto pair = [](__m128 u,__m128 v) { return Min ? _mm_min_ps(u,v) : _mm_max_ps(u,v); };
+        auto v = pair(a,b);
+        v = pair(v,_mm_movehl_ps(v,v));
+        return _mm_cvtss_f32(pair(v,_mm_shuffle_ps(v,v,0x55)));
+    };
+    const float minSX = reduce.operator()<true>(sx[0],sx[1]);
+    const float minSY = reduce.operator()<true>(sy[0],sy[1]);
+    const float maxSX = reduce.operator()<false>(sx[0],sx[1]);
+    const float maxSY = reduce.operator()<false>(sy[0],sy[1]);
+    const float maxBoxInvW = reduce.operator()<false>(iw[0],iw[1]);
 
     const int W    = view.w;
     const int H    = view.h;
@@ -892,6 +904,20 @@ struct ModelCandidates {
             item.onScreen = ProjectModelBox(item.origin, item.mins, item.maxs, item.box);
             item.tested = false;
             item.matrixId = matrixId;
+        }
+    }
+    // A band owns whole 4-row mip cells. Boxes crossing a boundary
+    // fall back to the draw thread after Join. Fused projection may
+    // inspect only its own slice until the other projections finish.
+    void testBand(unsigned slice, unsigned total, int y0, int y1) {
+        if (!prepared || total<2) return;
+        const unsigned first = projectInRaster ? size*slice/total : 0;
+        const unsigned last = projectInRaster ? size*(slice+1)/total : size;
+        for (unsigned i=first; i<last; ++i) {
+            auto& item = items[active[i]];
+            if (!item.onScreen || item.box.y0<y0 || item.box.y1>=y1) continue;
+            item.hidden = TestModelBox(item.box);
+            item.tested = true;
         }
     }
     bool lookup(unsigned key, const Vec3& org, const Vec3& lo, const Vec3& hi, ProjectedBox& out) {
@@ -1267,11 +1293,15 @@ static void ExecuteHiZSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     if (g_hiz.useAVX2) RasterizeBand_AVX2(y0, y1, sliceIdx, totalSlices>1);
     else               RasterizeBand_SSE2(y0, y1, sliceIdx, totalSlices>1);
     BuildMipBand(y0, y1);
-    // Projection uses the view matrix only. Depth is read after the join.
+    // Only this band is complete until the join.
     if (g_models.projectInRaster) g_models.project(sliceIdx,totalSlices);
     if (g_propModels.projectInRaster) ProjectPropSlice(sliceIdx,totalSlices);
+    g_models.testBand(sliceIdx,totalSlices,y0,y1);
+    g_propModels.testBand(sliceIdx,totalSlices,y0,y1);
 }
 
+// Both visibility tests keep everything inside this radius in every preset.
+static constexpr float kNearSq = 360.0f*360.0f;
 static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     size_t n = g_spWork.size();
     size_t i0 = (n * size_t(sliceIdx)) / size_t(totalSlices);
@@ -1282,8 +1312,8 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     for (size_t i = i0; i < i1; ++i) {
         const StaticPropWorkItem& it = g_spWork[i];
         if (it.distSq < 0) continue;
-        bool cull = IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
-                    (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq));
+        bool cull = it.distSq >= kNearSq && (IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
+                    (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq)));
         if (cull) ++range.culled;
         else g_filteredStaticProps[i0 + range.visible++] = g_filteredStaticProps[i];
     }
@@ -1332,7 +1362,15 @@ public:
                     if (curGen == seenGen) continue;
                     seenGen = curGen;
 
-                    TrySlice(curGen,sliceIdx);
+                    if (!TrySlice(curGen,sliceIdx)) continue;
+                    // Pick up ranges assigned to late workers. Never touch
+                    // their snapshots unless we claimed this exact generation.
+                    uint32_t next = sliceIdx;
+                    for (unsigned n=1; n<workerCount_; ++n) {
+                        next = next==workerCount_ ? 1 : next+1;
+                        if (pending_[next].load(std::memory_order_relaxed)==curGen)
+                            TrySlice(curGen,next);
+                    }
                 }
             });
         }
@@ -1383,9 +1421,9 @@ private:
     // A sleeping worker may wake multiple dispatches late. It can claim
     // only its own generation. No reads of job inputs before a successful CAS.
     std::atomic<uint64_t> pending_[5]{};
-    void TrySlice(uint64_t gen, uint32_t index) {
+    bool TrySlice(uint64_t gen, uint32_t index) {
         if (!pending_[index].compare_exchange_strong(gen,0,std::memory_order_acquire,
-                                                     std::memory_order_relaxed)) return;
+                                                     std::memory_order_relaxed)) return false;
         const uint32_t total = workerCount_ + 1;
         const auto kind = static_cast<JobKind>(jobKind_.load(std::memory_order_relaxed));
         if (kind == kHiZ) ExecuteHiZSlice(index,total);
@@ -1393,6 +1431,7 @@ private:
         else if (kind == kProject) ProjectSlice(index,total);
         else if (kind == kMap) g_mapTask(g_mapContext,index,total);
         doneCount_.fetch_add(1,std::memory_order_release);
+        return kind==kStaticProps || kind==kMap;
     }
     void Dispatch(JobKind k) {
         jobKind_.store(static_cast<uint32_t>(k), std::memory_order_relaxed);
@@ -1588,7 +1627,7 @@ static inline bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float 
 }
 
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
-    if (distSq < (360.0f * 360.0f)) return false;
+    if (distSq < kNearSq) return false;
     ProjectedBox box;
     return ProjectModelBox(org,bmin,bmax,box) && TestModelBox(box);
 }
@@ -1619,6 +1658,7 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
     float dz = org.z - g_camOrigin.z;
     float distSq = dx * dx + dy * dy + dz * dz;
 
+    if (distSq < kNearSq) return false;
     Vec3 bmin{}, bmax{};
     RenderableGetBounds(renderable, bmin, bmax);
 
@@ -1632,7 +1672,7 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
     if (!allowSmallCull && (bmax.x - bmin.x) <= 1.0f && (bmax.y - bmin.y) <= 1.0f && (bmax.z - bmin.z) <= 1.0f) {
         return false;
     }
-    if (g_models.collect && distSq >= 360.0f*360.0f) {
+    if (g_models.collect) {
         const size_t id = reinterpret_cast<uintptr_t>(renderable) >> 3;
         const unsigned key = unsigned((id ^ (id >> 12)) & (ModelCandidates::capacity-1));
         return TestCandidate(g_models,key,org,bmin,bmax);
@@ -1770,7 +1810,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
                 StaticPropWorkItem& it = g_spWork[i];
                 it.org    = org;
                 it.distSq = dx * dx + dy * dy + dz * dz;
-                RenderableGetBounds(prop, it.bmin, it.bmax);
+                if (it.distSq >= kNearSq) RenderableGetBounds(prop, it.bmin, it.bmax);
             }
         });
     } else {
@@ -1784,11 +1824,15 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
             float dz = org.z - g_camOrigin.z;
             float distSq = dx * dx + dy * dy + dz * dz;
 
+            if (distSq < kNearSq) {
+                g_filteredStaticProps.push_back(prop);
+                continue;
+            }
             Vec3 bmin{}, bmax{};
             RenderableGetBounds(prop, bmin, bmax);
 
             bool reject = IsSmallModelCulled(bmin,bmax,distSq);
-            if (!reject && doHiZ && prepare && g_propModels.collect && distSq >= 360.0f*360.0f) {
+            if (!reject && doHiZ && prepare && g_propModels.collect) {
                 const auto id = reinterpret_cast<uintptr_t>(prop) >> 3;
                 const unsigned key = (id ^ (id >> 12)) & (ModelCandidates::capacity-1);
                 reject = TestCandidate(g_propModels,key,org,bmin,bmax);
