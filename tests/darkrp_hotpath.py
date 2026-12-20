@@ -138,3 +138,29 @@ assert(applied==34 and panels[4].Icon.model=='new' and panels[4].Icon.skin==2)
 assert(panels[4].Icon.body=='123456789' and panels[35].Icon.model=='m35')
 """)
 print("SpawnIcon budget, FIFO, removal and replacement passed")
+
+materials=LuaRuntime()
+materials.execute("""
+surface={CreateFont=function() end}
+local t=0
+SysTime=function() return t end
+Material=function(path,params)
+    t=t+.003
+    return {IsError=function() return path=='bad' end},3
+end
+""")
+assert materials.execute(script("kFontDedupScript"))=="1"
+materials.execute("""
+local first=Material('first')
+local second=Material('second')
+for i=3,2049 do Material('m'..i) end
+assert(Material('second')==second)
+assert(Material('first')~=first)
+assert(Material('first','smooth')~=Material('first'))
+for _,p in ipairs({'bad','data/avatar.png','../data/chat.png','!dynamic'}) do
+    assert(Material(p)~=Material(p))
+end
+assert(surface.__gt_mat_stats():find('peakMs=3.000',1,true))
+assert(surface.__gt_mat_stats():find('loads=0',1,true))
+""")
+print("Material eviction, distinct flags, mutable paths and failures passed")

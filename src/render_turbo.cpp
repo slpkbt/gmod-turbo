@@ -495,6 +495,7 @@ struct HiZState {
 };
 
 static HiZState g_hiz;
+static uint64_t g_mapGeneration = 0;
 
 // Source BSP v19-21 minimal structures
 #pragma pack(push, 1)
@@ -584,6 +585,7 @@ static std::vector<uint8_t> ClassifyMaterials(const std::vector<int32_t>& offset
 }
 
 static bool LoadBspOccluders(const char* levelName) {
+    ++g_mapGeneration;
     g_hiz.tris.clear();
     g_hiz.mapLoaded    = false;
     g_hiz.frameValid   = false;
@@ -740,14 +742,14 @@ static bool LoadBspOccluders(const char* levelName) {
     return g_hiz.mapLoaded;
 }
 
-static inline bool ProjectPointInvW(const VMatrix& M, const Vec3& p, float& sx, float& sy, float& invW) {
+static inline bool ProjectPointInvW(const VMatrix& M, const Vec3& p, float& sx, float& sy, float& invW, const HiZState& view=g_hiz) {
     float w = M.m[3][0] * p.x + M.m[3][1] * p.y + M.m[3][2] * p.z + M.m[3][3];
     if (w <= 12.0f) return false;
     invW = 1.0f / w;
     float nx = (M.m[0][0] * p.x + M.m[0][1] * p.y + M.m[0][2] * p.z + M.m[0][3]) * invW;
     float ny = (M.m[1][0] * p.x + M.m[1][1] * p.y + M.m[1][2] * p.z + M.m[1][3]) * invW;
-    sx = (nx * 0.5f + 0.5f) * float(g_hiz.w);
-    sy = (0.5f - ny * 0.5f) * float(g_hiz.h);
+    sx = (nx * 0.5f + 0.5f) * float(view.w);
+    sy = (0.5f - ny * 0.5f) * float(view.h);
     return true;
 }
 
@@ -892,22 +894,22 @@ static void ProjectPropSlice(unsigned slice, unsigned count) {
     }
 }
 
-static void ProjectSlice(unsigned slice, unsigned count) {
-    const VMatrix& mat = g_hiz.mat;
-    const size_t begin = g_hiz.tris.size() * slice / count;
-    const size_t end = g_hiz.tris.size() * (slice + 1) / count;
-    auto& out = g_projected[slice].tris;
+static void ProjectGeometry(const HiZState& view, ProjectedRange& range, unsigned slice, unsigned count) {
+    const VMatrix& mat = view.mat;
+    const size_t begin = view.tris.size() * slice / count;
+    const size_t end = view.tris.size() * (slice + 1) / count;
+    auto& out = range.tris;
     out.clear();
     uint64_t pixels = 0;
     out.reserve(end - begin);
-    const int maxWm1 = g_hiz.w - 1;
-    const int maxHm1 = g_hiz.h - 1;
+    const int maxWm1 = view.w - 1;
+    const int maxHm1 = view.h - 1;
     for (size_t i = begin; i < end; ++i) {
-        const OccluderTri& t = g_hiz.tris[i];
+        const OccluderTri& t = view.tris[i];
         float x0, y0, iw0, x1, y1, iw1, x2, y2, iw2;
-        if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0)) continue;
-        if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1)) continue;
-        if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2)) continue;
+        if (!ProjectPointInvW(mat, t.v0, x0, y0, iw0,view)) continue;
+        if (!ProjectPointInvW(mat, t.v1, x1, y1, iw1,view)) continue;
+        if (!ProjectPointInvW(mat, t.v2, x2, y2, iw2,view)) continue;
 
         float area = EdgeFn(x0, y0, x1, y1, x2, y2);
         if (std::fabs(area) < 6.0f) continue;
@@ -934,7 +936,11 @@ static void ProjectSlice(unsigned slice, unsigned count) {
         out.push_back(st);
         pixels += uint64_t(maxX-minX+1) * (maxY-minY+1);
     }
-    g_projected[slice].pixels = pixels;
+    range.pixels = pixels;
+}
+
+static void ProjectSlice(unsigned slice, unsigned count) {
+    ProjectGeometry(g_hiz,g_projected[slice],slice,count);
     g_models.project(slice,count);
     ProjectPropSlice(slice,count);
 }
@@ -979,20 +985,22 @@ static void BinScreenTriangles(unsigned count) {
 
 // Runtime-dispatched 8-wide AVX2 rasterizer band kernel (NEVER called on CPUs without AVX2!)
 __attribute__((target("avx2,fma")))
-static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binned) {
-    const int W = g_hiz.w;
-    std::memset(g_hiz.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
+static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binned,
+    HiZState& view=g_hiz, const ProjectedRange* ranges=g_projected,
+    unsigned rangeCount=g_projectedCount, bool preserve=g_preserveSerialEdges) {
+    const int W = view.w;
+    std::memset(view.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
 
     const __m256 vZero = _mm256_setzero_ps();
     const __m256 vOff  = _mm256_setr_ps(0.0f, 1.0f, 2.0f, 3.0f, 4.0f, 5.0f, 6.0f, 7.0f);
 
-    const unsigned parts = binned ? 1u : g_projectedCount;
+    const unsigned parts = binned ? 1u : rangeCount;
     for (unsigned part = 0; part < parts; ++part) {
-      const auto& tris = g_projected[part].tris;
-      const auto& band = g_bands[slice];
-      const size_t n = binned ? band.size() : tris.size();
+      const auto& tris = ranges[part].tris;
+      const auto* band = binned ? &g_bands[slice] : nullptr;
+      const size_t n = binned ? band->size() : tris.size();
       for (size_t i = 0; i < n; ++i) {
-        const ScreenTri& t = binned ? *band[i] : tris[i];
+        const ScreenTri& t = binned ? *(*band)[i] : tris[i];
         if (t.maxY < bandY0 || t.minY >= bandY1) continue;
         int y0 = std::max(t.minY, bandY0);
         int y1 = std::min(t.maxY, bandY1 - 1);
@@ -1000,7 +1008,7 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binn
         const float startX = float(t.minX) + 0.5f;
         // Match the old serial path bit for bit, including accumulated
         // floating point rounding at newly introduced band boundaries.
-        const int origin = g_preserveSerialEdges ? t.minY : y0;
+        const int origin = preserve ? t.minY : y0;
         const float startY = float(origin) + 0.5f;
         float rowW0 = EdgeFn(t.x1, t.y1, t.x2, t.y2, startX, startY);
         float rowW1 = EdgeFn(t.x2, t.y2, t.x0, t.y0, startX, startY);
@@ -1025,7 +1033,7 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binn
         const __m256 vO2   = _mm256_mul_ps(vDx2, vOff);
 
         for (int py = y0; py <= y1; ++py) {
-            float* row = g_hiz.invW + py * W;
+            float* row = view.invW + py * W;
             int px = t.minX;
             __m256 vw0 = _mm256_add_ps(_mm256_set1_ps(rowW0), vO0);
             __m256 vw1 = _mm256_add_ps(_mm256_set1_ps(rowW1), vO1);
@@ -1068,20 +1076,22 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binn
 }
 
 // Universal baseline x86-64 SSE2 4-wide rasterizer band kernel (works on 100% of x64 CPUs!)
-static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binned) {
-    const int W = g_hiz.w;
-    std::memset(g_hiz.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
+static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binned,
+    HiZState& view=g_hiz, const ProjectedRange* ranges=g_projected,
+    unsigned rangeCount=g_projectedCount, bool preserve=g_preserveSerialEdges) {
+    const int W = view.w;
+    std::memset(view.invW + bandY0 * W, 0, size_t(bandY1 - bandY0) * size_t(W) * sizeof(float));
 
     const __m128 vZero = _mm_setzero_ps();
     const __m128 vOff  = _mm_setr_ps(0.0f, 1.0f, 2.0f, 3.0f);
 
-    const unsigned parts = binned ? 1u : g_projectedCount;
+    const unsigned parts = binned ? 1u : rangeCount;
     for (unsigned part = 0; part < parts; ++part) {
-      const auto& tris = g_projected[part].tris;
-      const auto& band = g_bands[slice];
-      const size_t n = binned ? band.size() : tris.size();
+      const auto& tris = ranges[part].tris;
+      const auto* band = binned ? &g_bands[slice] : nullptr;
+      const size_t n = binned ? band->size() : tris.size();
       for (size_t i = 0; i < n; ++i) {
-        const ScreenTri& t = binned ? *band[i] : tris[i];
+        const ScreenTri& t = binned ? *(*band)[i] : tris[i];
         if (t.maxY < bandY0 || t.minY >= bandY1) continue;
         int y0 = std::max(t.minY, bandY0);
         int y1 = std::min(t.maxY, bandY1 - 1);
@@ -1089,7 +1099,7 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binn
         const float startX = float(t.minX) + 0.5f;
         // Match the old serial path bit for bit, including accumulated
         // floating point rounding at newly introduced band boundaries.
-        const int origin = g_preserveSerialEdges ? t.minY : y0;
+        const int origin = preserve ? t.minY : y0;
         const float startY = float(origin) + 0.5f;
         float rowW0 = EdgeFn(t.x1, t.y1, t.x2, t.y2, startX, startY);
         float rowW1 = EdgeFn(t.x2, t.y2, t.x0, t.y0, startX, startY);
@@ -1111,7 +1121,7 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binn
         const __m128 vO2   = _mm_mul_ps(_mm_set1_ps(t.dx2), vOff);
 
         for (int py = y0; py <= y1; ++py) {
-            float* row = g_hiz.invW + py * W;
+            float* row = view.invW + py * W;
             int px = t.minX;
             __m128 vw0 = _mm_add_ps(_mm_set1_ps(rowW0), vO0);
             __m128 vw1 = _mm_add_ps(_mm_set1_ps(rowW1), vO1);
@@ -1152,17 +1162,17 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binn
 }
 
 // Build conservative 4x4 Min-Z mip rows for band [bandY0..bandY1) (bandY0/bandY1 are multiples of 4)
-static void BuildMipBand(int bandY0, int bandY1) {
-    const int W    = g_hiz.w;
-    const int mipW = g_hiz.mipW;
+static void BuildMipBand(int bandY0, int bandY1, HiZState& view=g_hiz) {
+    const int W    = view.w;
+    const int mipW = view.mipW;
     const int my0  = bandY0 >> 2;
     const int my1  = bandY1 >> 2;
     for (int my = my0; my < my1; ++my) {
-        const float* r0 = g_hiz.invW + (my * 4 + 0) * W;
-        const float* r1 = g_hiz.invW + (my * 4 + 1) * W;
-        const float* r2 = g_hiz.invW + (my * 4 + 2) * W;
-        const float* r3 = g_hiz.invW + (my * 4 + 3) * W;
-        float* dst = g_hiz.mipMin + my * mipW;
+        const float* r0 = view.invW + (my * 4 + 0) * W;
+        const float* r1 = view.invW + (my * 4 + 1) * W;
+        const float* r2 = view.invW + (my * 4 + 2) * W;
+        const float* r3 = view.invW + (my * 4 + 3) * W;
+        float* dst = view.mipMin + my * mipW;
         for (int mx = 0; mx < mipW; ++mx) {
             int bx = mx << 2;
             __m128 m01 = _mm_min_ps(_mm_loadu_ps(r0 + bx), _mm_loadu_ps(r1 + bx));
@@ -1406,6 +1416,8 @@ private:
 };
 
 static RenderJobPool g_jobPool;
+#include "depth_worker.h"
+static DepthWorker g_depth;
 
 template<class Task>
 static void RunMapTask(bool parallel, const Task& task) {
@@ -1451,6 +1463,12 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
+        if (g_cfg.parallel_scene && frame::mode()==1 &&
+            GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed) &&
+            g_depth.consume(g_hiz,g_mapGeneration,g_jobPool.WorkerCount())) {
+            g_hiz.frameValid=true;
+            return;
+        }
         frame::Scope project(frame::Project);
         const auto mode = frame::mode();
         const bool eligible = mode && g_jobPool.WorkerCount() && g_hiz.tris.size() >= 2048;
@@ -2256,6 +2274,13 @@ static void Hook_ShadowPreRender(void* self) {
 
 static void Hook_ComputeShadowTextures(void* self, const void* pView, int leafCount, void* pLeafList) {
     frame::PassTimer timing(frame::Shadows);
+    // At shadow preparation the engine can already supply the target view.
+    // DrawModel revalidates against the authoritative view after this pass.
+    if (pView && g_hiz.needsRaster && g_hiz.mapLoaded && g_pEngineClient &&
+        g_cfg.enable_hiz_occlusion && g_cfg.parallel_scene && frame::mode()==1 &&
+        GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed)) {
+        g_depth.submit(g_hiz,EngWorldToScreen(),g_mapGeneration,g_jobPool.WorkerCount());
+    }
     if (g_cfg.enable_smart_shadows && g_cfg.preset == TurboPreset::Quality && g_camValid.load(std::memory_order_relaxed)) {
         uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
         float dx = g_camOrigin.x - g_lastShadowCamOrg.x;
@@ -2310,6 +2335,9 @@ void RenderTurbo_TryHook() {
         g_hiz.maxTris = 1536;
     }
     g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
+
+    if (hizWorkers>=2 && g_cfg.parallel_scene && g_cfg.enable_hiz_occlusion &&
+        g_cfg.enable_smart_shadows) g_depth.start();
 
     // 1. Hook C_BaseAnimating IClientRenderable secondary vtable (voff=8):
     //    vt[16] = SetupBones, vt[10] = DrawModel -> patched across ALL .rdata subclasses!
@@ -2508,6 +2536,7 @@ void RenderTurbo_OnPresent() {
 void RenderTurbo_Shutdown() {
     g_hiz.frameValid = false;
     g_camValid.store(false, std::memory_order_relaxed);
+    g_depth.shutdown();
     g_poses.shutdown();
     g_jobPool.Shutdown();
 }

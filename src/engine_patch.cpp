@@ -2088,8 +2088,18 @@ static void TryInstallClientLuaExtras(void* L) {
             "if Material and not _G.__gt_mat_c then "
             "  _G.__gt_mat_c = true "
             "  local origMat = Material "
-            "  local mCache = {} "
-            "  local mCount = 0 "
+            "  local mCache, keys, cursor = {}, {}, 0 "
+            "  local clock = SysTime "
+            "  local slow, peak, misses, hits = 0, 0, 0, 0 "
+            "  local function loaded(t) "
+            "    misses = misses + 1 "
+            "    if t then local dt = clock()-t if dt > peak then peak = dt end if dt > .002 then slow = slow + 1 end end "
+            "  end "
+            "  local function finish(start, ...) loaded(start) return ... end "
+            "  surface.__gt_mat_stats = function() "
+            "    local r = string.format('staticHits=%d loads=%d over2ms=%d peakMs=%.3f', hits, misses, slow, peak*1000) "
+            "    slow, peak, misses, hits = 0, 0, 0, 0 return r "
+            "  end "
             "  local sub = string.sub "
             "  Material = function(path, params) "
             "    if type(path) == 'string' and #path > 0 and #path <= 160 then "
@@ -2097,17 +2107,24 @@ static void TryInstallClientLuaExtras(void* L) {
             "      if c1 ~= '!' and sub(path, 1, 5) ~= 'data/' and sub(path, 1, 6) ~= '../dat' then "
             "        local k = params and (path .. '\\0' .. tostring(params)) or path "
             "        local hit = mCache[k] "
-            "        if hit ~= nil then return hit, 0 end "
+            "        if hit ~= nil then hits = hits + 1 return hit, 0 end "
+            "        local start = clock and clock() "
             "        local mat, t = origMat(path, params) "
+            "        loaded(start) "
             "        if mat ~= nil and not (mat.IsError and mat:IsError()) then "
-            "          if mCount > 2048 then mCache = {} mCount = 0 end "
+            "          if mCache[k] == nil then "
+            "            cursor = cursor % 2048 + 1 "
+            "            local old = keys[cursor] "
+            "            if old then mCache[old] = nil end "
+            "            keys[cursor] = k "
+            "          end "
             "          mCache[k] = mat "
-            "          mCount = mCount + 1 "
             "        end "
             "        return mat, t "
             "      end "
             "    end "
-            "    return origMat(path, params) "
+            "    local start = clock and clock() "
+            "    return finish(start, origMat(path, params)) "
             "  end "
             "end "
             "return '1'";
@@ -3055,6 +3072,12 @@ static void TryRunPostSpawnExtras(void* L) {
     if (frame::enabled.load(std::memory_order_relaxed) && nowTick-lastCosts >= 10000ULL) {
         lastCosts = nowTick;
         int top = g_lua_gettop(L);
+        if (g_luaL_loadstring(L, "return surface and surface.__gt_mat_stats and surface.__gt_mat_stats() or ''") == 0 &&
+            g_lua_pcall(L,0,1,0)==0) {
+            const char* metrics=g_lua_tolstring(L,-1,nullptr);
+            if (metrics && *metrics) TurboLog("MATERIAL | %.160s",metrics);
+        }
+        g_lua_settop(L,top);
         if (g_luaL_loadstring(L, "return _G.__gt_frame_cost and _G.__gt_frame_cost() or ''") == 0 &&
             g_lua_pcall(L, 0, 1, 0) == 0) {
             const char* result = g_lua_tolstring(L,-1,nullptr);

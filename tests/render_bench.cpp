@@ -291,6 +291,46 @@ int main(int argc, char** argv) {
         RasterizeHiZFrame(mat);
         assert(frame::parallelFrames.load()==before);
     }
+    if (workers>=2) {
+        assert(g_depth.start());
+        auto waitReady=[](){
+            const auto end=GetTickCount64()+2000;
+            while(!g_depth.ready()) {assert(GetTickCount64()<end);YieldProcessor();}
+        };
+        for(int v=0;v<180;++v) {
+            auto mat=view(v);
+            frame::parallel=0;
+            g_hiz.hasRasterMat=false;
+            RasterizeHiZFrame(mat);
+            std::vector<float> depth(std::begin(g_hiz.invW),std::end(g_hiz.invW));
+            std::vector<float> mip(std::begin(g_hiz.mipMin),std::end(g_hiz.mipMin));
+            assert(!g_depth.submit(g_hiz,mat,g_mapGeneration,workers));
+            g_hiz.hasRasterMat=false;
+            assert(g_depth.submit(g_hiz,mat,g_mapGeneration,workers));
+            waitReady();
+            std::memset(g_hiz.invW,0xAA,sizeof(g_hiz.invW));
+            std::memset(g_hiz.mipMin,0xAA,sizeof(g_hiz.mipMin));
+            frame::parallel=1;
+            const auto before=frame::depthHits.load();
+            RasterizeHiZFrame(mat);
+            assert(frame::depthHits.load()==before+1);
+            assert(!memcmp(depth.data(),g_hiz.invW,sizeof(g_hiz.invW)));
+            assert(!memcmp(mip.data(),g_hiz.mipMin,sizeof(g_hiz.mipMin)));
+        }
+        for(int mismatch=0;mismatch<4;++mismatch) {
+            g_hiz.hasRasterMat=false;
+            auto mat=view(1);
+            assert(g_depth.submit(g_hiz,mat,g_mapGeneration,workers));
+            waitReady();
+            g_hiz.mat=mismatch==0 ? view(2) : mat;
+            if(mismatch==1) g_hiz.useAVX2=!g_hiz.useAVX2;
+            assert(!g_depth.consume(g_hiz,g_mapGeneration+(mismatch==2),workers+(mismatch==3)));
+            if(mismatch==1) g_hiz.useAVX2=!g_hiz.useAVX2;
+        }
+        assert(g_depth.submit(g_hiz,view(2),g_mapGeneration,workers));
+        g_depth.shutdown();
+        frame::parallel=2;
+    }
     for(int v=0;v<50;v++) {
         RasterizeHiZFrame(view(v));
         if(v && workers) {
