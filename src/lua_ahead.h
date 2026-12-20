@@ -5,7 +5,6 @@
 #include <cstdint>
 #include <cstring>
 #include <mutex>
-#include <memory>
 #include <vector>
 #include <string>
 #include <string_view>
@@ -46,8 +45,7 @@ struct LuaAhead {
         using is_transparent=void;
         size_t operator()(std::string_view s) const { return std::hash<std::string_view>{}(s); }
     };
-    using Decoded=std::shared_ptr<const std::vector<uint8_t>>;
-    using Store=std::unordered_map<std::string,Decoded,Hash,std::equal_to<>>;
+    using Store=std::unordered_map<std::string,std::vector<uint8_t>,Hash,std::equal_to<>>;
     std::mutex mutex;
     Store data;
     size_t used=0;
@@ -70,21 +68,22 @@ struct LuaAhead {
         if (!DecodeLzmaMemory(file+32,length-32,out)) return false;
         std::string key(reinterpret_cast<const char*>(file+32),length-32);
         const auto bytes=key.size()+out.size();
-        auto result=std::make_shared<const std::vector<uint8_t>>(std::move(out));
         std::lock_guard lock(mutex);
         if (gen.load()!=epoch || data.size()>=5000 || used+bytes>budget ||
-            !data.emplace(std::move(key),std::move(result)).second) return false;
+            !data.emplace(std::move(key),std::move(out)).second) return false;
         used+=bytes;
         return true;
     }
-    // Retain ownership across a concurrent disconnect without keeping the
-    // cache locked around the caller's allocation or its engine callbacks.
-    Decoded findExact(const uint8_t* src,size_t n) {
-        if (!src || n<=13 || n>65536-32) return {};
+    bool take(const uint8_t* src,size_t n,std::vector<uint8_t>& out) {
+        if (!src || n<=13 || n>65536-32) return false;
         std::unique_lock lock(mutex,std::try_to_lock);
-        if (!lock) return {};
+        if (!lock) return false;
         auto it=data.find(std::string_view(reinterpret_cast<const char*>(src),n));
-        return it==data.end() ? Decoded{} : it->second;
+        if (it==data.end()) return false;
+        used-=it->first.size()+it->second.size();
+        out=std::move(it->second);
+        data.erase(it);
+        return true;
     }
 };
 inline LuaAhead g_luaAhead;

@@ -2,8 +2,6 @@
 #include "prewarm_plan.h"
 #include "read_ahead.h"
 #include "lua_ahead.h"
-#include "join_history.h"
-#include "archive_ahead.h"
 
 #include <vector>
 #include <deque>
@@ -525,8 +523,8 @@ static bool FileExistsUtf8(const std::string& p) {
     if (p.empty()) return false;
     int wlen = MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, nullptr, 0);
     if (wlen <= 1) return false;
-    std::wstring wp(wlen, L'\0');
-    if (!MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wp.data(), wlen)) return false;
+    std::wstring wp(wlen - 1, L'\0');
+    MultiByteToWideChar(CP_UTF8, 0, p.c_str(), -1, wp.data(), wlen);
     DWORD attr = GetFileAttributesW(wp.c_str());
     return attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0;
 }
@@ -677,9 +675,8 @@ static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen);
 //   2. Even on FIRST join (not yet in gmodturbo_ws_cache.bin!), probes Steam UGC_GetItemInstallInfo:
 //      if the installed payload is a modern raw GMAD file, caches & mounts it immediately!
 //   3. Compacts rawQueue in-place so Steam WebAPI is queried ONLY for missing/legacy items.
-static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>& rawIds,
-                                       const std::vector<uint32_t>& states,void* ugc) {
-    if (!g_ppGarrysMod || !*g_ppGarrysMod || !ugc || rawIds.empty() || states.size()!=rawIds.size()) return false;
+static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>& rawIds, void* ugc) {
+    if (!g_ppGarrysMod || !*g_ppGarrysMod || !ugc || rawIds.empty()) return false;
 
     std::vector<std::pair<uint64_t, CachedGmaEntry>> toMount;
     std::vector<uint64_t> remaining;
@@ -689,13 +686,9 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     {
         std::lock_guard<std::mutex> lk(g_wsCacheMtx);
         LoadWsCacheLocked();
-        // Reuse the status obtained for each ID in this same Think call.
-        // Never reuse a status from an earlier update or another server.
-        for (size_t i=0;i<rawIds.size();++i) {
-            const auto fid=rawIds[i];
-            const auto st=states[i];
-            if (!(st & kEItemStateInstalled) ||
-                (st & (kEItemStateNeedsUpdate|kEItemStateDownloading|kEItemStateDownloadPending))) {
+        for (uint64_t fid : rawIds) {
+            uint32_t st = UGC_GetItemState(ugc, fid);
+            if (!(st & kEItemStateInstalled) || (st & kEItemStateNeedsUpdate)) {
                 remaining.push_back(fid);
                 continue;
             }
@@ -805,15 +798,14 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
     if (remaining.empty()) {
-        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms.",
+        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms (bypassed 4.5s Steam WebAPI!)",
                         mountedOk, rawIds.size(), ms);
     } else {
         TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
                         mountedOk, rawIds.size(), ms, remaining.size());
     }
     // v6.1: Overlap network/map/Lua loading with parallel background GMA + FastDL prewarming on E-cores!
-    if (remaining.empty()) FastJoin_OnWorkshopDone();
-    else WorkshopTurbo_StartPreLoadPrewarm();
+    WorkshopTurbo_StartPreLoadPrewarm();
     return true;
 }
 
@@ -834,8 +826,6 @@ static bool Hook_ServerAddons_Think(void* self) {
             if (ugc) {
                 std::vector<uint64_t> rawIds;
                 rawIds.reserve(rawSize);
-                std::vector<uint32_t> states;
-                states.reserve(rawSize);
                 uint32_t preQueued = 0;
                 bool firstMissing = true;
 
@@ -849,7 +839,6 @@ static bool Hook_ServerAddons_Think(void* self) {
                     rawIds.push_back(fid);
 
                     uint32_t st = UGC_GetItemState(ugc, fid);
-                    states.push_back(st);
                     bool installed   = (st & kEItemStateInstalled) != 0;
                     bool needsUpdate = (st & kEItemStateNeedsUpdate) != 0;
                     bool downloading = (st & (kEItemStateDownloading | kEItemStateDownloadPending)) != 0;
@@ -868,7 +857,6 @@ static bool Hook_ServerAddons_Think(void* self) {
                     }
                 }
 
-                if (g_cfg.remember_join_files) joinplan::recorder.workshop(rawIds);
                 if (preQueued > 0) {
                     EnsureExtractPoolStarted();
                     TurboConsoleMsg("[GModTurbo v6.0] WorkshopTurbo: Instant 0ms parallel download started for %u missing addons (before Steam WebAPI!)",
@@ -877,7 +865,7 @@ static bool Hook_ServerAddons_Think(void* self) {
                 // v4.4: Always try mounting all already-cached local GMAs immediately (full OR partial!)
                 // while any missing/outdated addons download or query WebAPI!
                 if (g_cfg.fastjoin_mode >= 1 && pendingQuery == UINT64_MAX && !rawIds.empty()) {
-                    TryInstantMountCachedAddons(self, rawIds, states, ugc);
+                    TryInstantMountCachedAddons(self, rawIds, ugc);
                 }
             }
         }
@@ -1804,7 +1792,6 @@ static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen) {
         ReleaseSRWLockShared(&g_specCacheLock);
         if (exists) return;
     }
-    if (g_luaAhead.findExact(compPtr,compLen)) return;
     EnsureSpecUnpackPool();
     bool pushed = false;
     {
@@ -1838,14 +1825,12 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                     // were pre-decompressed during "Downloaded X of Y Lua files" into g_specCache
                     // (cleared cleanly on disconnect). Only enqueue remaining disk-cached scripts!
                     uint64_t curGen = g_specGen.load(std::memory_order_relaxed);
+                    EnsureSpecUnpackPool();
                     auto fnGetUserData = reinterpret_cast<FnStrTbl_GetUserData>(vt[11]);
                     std::vector<SpecUnpackTask> batch;
                     batch.reserve(static_cast<size_t>(std::min(numStrings - startIdx, 4096)));
                     size_t totalCompBytes = 0;
                     size_t alreadyReady = 0, fromDisk = 0;
-                    std::vector<joinplan::FileId> fileIds;
-                    if (g_cfg.remember_join_files)
-                        fileIds.reserve(std::min<size_t>(numStrings-startIdx,joinplan::maxLua));
 
                     for (int i = startIdx; i < numStrings && batch.size() < 4096; ++i) {
                         int ulen = 0;
@@ -1853,17 +1838,7 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         if (!ud || ulen <= 0x20 + 13) continue;
                         uint32_t clen = static_cast<uint32_t>(ulen - 0x20);
                         if (totalCompBytes + clen > 48ULL * 1024ULL * 1024ULL) break;
-                        if (clen<65536-32 && fileIds.size()<fileIds.capacity()) {
-                            auto& id=fileIds.emplace_back();
-                            std::memcpy(id.data(),ud,id.size());
-                        }
                         const uint8_t* cptr = ud + 0x20;
-                        // Disk results are already indexed by exact compressed bytes.
-                        // Keep them in place instead of copying and hashing on Main.
-                        if (g_luaAhead.findExact(cptr,clen)) {
-                            ++fromDisk;
-                            continue;
-                        }
                         SpecUnpackKey key = MakeSpecKey(cptr, clen);
                         bool inCache = false;
                         {
@@ -1875,6 +1850,22 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                             ++alreadyReady;
                             continue;
                         }
+                        std::vector<uint8_t> local;
+                        if (g_luaAhead.take(cptr,clen,local)) {
+                            DecodedScript script{std::move(local),{cptr,cptr+clen}};
+                            bool added=false;
+                            AcquireSRWLockExclusive(&g_specCacheLock);
+                            if (g_specGen.load()==curGen && g_specCache.size()<4096) {
+                                try { added=g_specCache.emplace(key,std::move(script)).second; }
+                                catch (...) {}
+                            }
+                            ReleaseSRWLockExclusive(&g_specCacheLock);
+                            if (added) {
+                                g_hud.lua_spec_ready.fetch_add(1,std::memory_order_relaxed);
+                                ++fromDisk;
+                                continue;
+                            }
+                        }
                         SpecUnpackTask t{};
                         t.key = key;
                         t.gen = curGen;
@@ -1883,10 +1874,8 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         batch.push_back(std::move(t));
                     }
 
-                    if (!fileIds.empty()) joinplan::recorder.scripts(std::move(fileIds));
                     size_t queuedNow = 0;
                     if (!batch.empty()) {
-                        EnsureSpecUnpackPool();
                         {
                             std::lock_guard<std::mutex> qlk(g_specQueueMtx);
                             for (auto& t : batch) {
@@ -1899,7 +1888,6 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         }
                         if (queuedNow > 0) g_specQueueCv.notify_all();
                     }
-                    if (fromDisk) g_hud.lua_spec_ready.fetch_add(uint32_t(fromDisk),std::memory_order_relaxed);
                     if (queuedNow || alreadyReady || fromDisk) {
                         TurboLog("FastJoin v6.0: Speculative Parallel Lua Unpack: %zu network + %zu disk + %zu queued (%.1f MB) across %zu threads.",
                                  alreadyReady, fromDisk, queuedNow, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
@@ -1913,33 +1901,30 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
 
 static bool Hook_DataPackLzmaExtract(const uint8_t* pIn, uint32_t inSize, void* pOut, uint32_t unk4, uint64_t maxOut) {
     if (g_cfg.enable_fast_join && g_cfg.enable_parallel_lua_unpack && pIn && inSize > 13 && pOut) {
-        auto copy=[&](const std::vector<uint8_t>& dec) {
-            const size_t len=dec.size();
-            if (!len || (maxOut && len>maxOut)) return false;
-            auto* base=static_cast<uint8_t*>(pOut);
-            auto** vt=*reinterpret_cast<void***>(base);
-            auto& pos=*reinterpret_cast<uint64_t*>(base+0x18);
-            const auto start=pos;
-            if (start>UINT64_MAX-len || !vt || !vt[2] ||
-                !reinterpret_cast<FnAutoBuf_EnsureCap>(vt[2])(pOut,start+len)) return false;
-            auto* dst=*reinterpret_cast<uint8_t**>(base+8);
-            if (!dst) return false;
-            std::memcpy(dst+start,dec.data(),len);
-            *reinterpret_cast<uint64_t*>(base+0x20)=start+len;
-            pos=start+len;
-            g_stats.lua_spec_unpacked.fetch_add(1,std::memory_order_relaxed);
-            return true;
-        };
-        if (auto disk=g_luaAhead.findExact(pIn,inSize)) {
-            if (copy(*disk)) return true;
-        } else {
-            SpecUnpackKey key=MakeSpecKey(pIn,inSize);
-            AcquireSRWLockShared(&g_specCacheLock);
-            auto it=g_specCache.find(key);
-            bool ok=it!=g_specCache.end() && it->second.matches(pIn,inSize) && copy(it->second.bytes);
-            ReleaseSRWLockShared(&g_specCacheLock);
-            if (ok) return true;
+        SpecUnpackKey key = MakeSpecKey(pIn, inSize);
+        AcquireSRWLockShared(&g_specCacheLock);
+        auto it = g_specCache.find(key);
+        if (it != g_specCache.end() && it->second.matches(pIn,inSize)) {
+            const auto& dec = it->second.bytes;
+            size_t outLen = dec.size();
+            if (outLen > 0 && (maxOut == 0 || outLen <= maxOut)) {
+                auto* outBase = reinterpret_cast<uint8_t*>(pOut);
+                void** vt = *reinterpret_cast<void***>(outBase);
+                uint64_t curPos = *reinterpret_cast<uint64_t*>(outBase + 0x18);
+                if (vt && vt[2] && reinterpret_cast<FnAutoBuf_EnsureCap>(vt[2])(pOut, curPos + outLen)) {
+                    uint8_t* dst = *reinterpret_cast<uint8_t**>(outBase + 0x08);
+                    if (dst) {
+                        std::memcpy(dst + curPos, dec.data(), outLen);
+                        *reinterpret_cast<uint64_t*>(outBase + 0x20) = curPos + outLen; // m_iWritten
+                        *reinterpret_cast<uint64_t*>(outBase + 0x18) = curPos + outLen; // m_iPos
+                        ReleaseSRWLockShared(&g_specCacheLock);
+                        g_stats.lua_spec_unpacked.fetch_add(1, std::memory_order_relaxed);
+                        return true;
+                    }
+                }
+            }
         }
+        ReleaseSRWLockShared(&g_specCacheLock);
     }
     return g_origLzmaExtract(pIn, inSize, pOut, unk4, maxOut);
 }
@@ -2023,80 +2008,42 @@ static void TryHookParallelLuaUnpack(HMODULE hClient) {
 // ---------------------------------------------------------------------------
 // Local files are available before the server lists its Workshop dependencies.
 // Warm them while the connection is being established, not during gameplay.
-void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
+void WorkshopTurbo_StartLocalPrewarm() {
     const auto gen=g_localReadGen.fetch_add(1)+1;
     if (!g_cfg.enable_postspawn_prewarm || !g_cfg.enable_fast_join) return;
     try {
-        std::thread([gen,server,remember] {
-            try {
-                const auto started=GetTickCount64();
-                const auto root=joinplan::gameRoot(g_moduleDir);
-                const auto mask=EnginePatch_GetBgMask();
-                auto active=[&] {
-                    return gen==g_localReadGen.load(std::memory_order_acquire) &&
-                        GetTickCount64()-started<4500 && FastJoin_IsInProgress();
-                };
-                std::atomic<unsigned> next{0};
-                MEMORYSTATUSEX mem{};
-                mem.dwLength=sizeof(mem);
-                const auto budget=GlobalMemoryStatusEx(&mem) ? ahead::wardrobeBudget(mem.ullAvailPhys) : 0;
-                std::atomic<uint64_t> bytes{0},wardrobe{0};
-                std::vector<std::wstring> archives;
-                if (remember && budget && active()) {
-                    const auto hint=joinplan::select(joinplan::read(joinplan::historyPath(root)),server);
-                    if (!hint.addons.empty()) {
-                        std::lock_guard guard(g_wsCacheMtx);
-                        LoadWsCacheLocked();
-                        for (auto id:hint.addons) {
-                            auto it=g_wsCache.find(id);
-                            if (it==g_wsCache.end()) continue;
-                            auto path=ahead::archivePath(root,id,it->second.gmaPath);
-                            if (!path.empty()) archives.push_back(std::move(path));
-                        }
-                    }
-                }
-                std::atomic<unsigned> index{0},headers{0};
-                std::atomic<uint64_t> mapLeft{budget},mapBytes{0};
-                // Finish the archive index reads before unrelated directory
-                // walks. The mount thread still asks Steam for current state.
-                auto actual=ahead::workers(3,[&] {
-                    if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
-                    SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
-                    try {
-                        ahead::Reader reader;
-                        if (!archives.empty()) {
-                            std::vector<uint8_t> buf(256*1024);
-                            while (active()) {
-                                auto i=index.fetch_add(1);
-                                if (i>=archives.size()) break;
-                                const auto& path=archives[i];
-                                auto hint=ahead::archiveHeader(path,buf);
-                                if (!hint.valid) continue;
-                                ++headers;
-                                if (hint.mapBytes) {
-                                    const auto size=ahead::reserveRead(mapLeft,hint.mapBytes);
-                                    mapBytes+=ahead::mapPages(reader,path,hint.mapOffset,size,active);
-                                }
-                            }
-                        }
-                        ahead::localQueue(next,active,[&] {
-                            wardrobe.store(ahead::warmWardrobe(reader,root,active,budget));
-                        },[&](unsigned i) {
-                            // On a repeat join avoid thousands of speculative
-                            // opens once we have real Workshop data to prepare.
-                            if (headers.load()) return;
-                            auto dir=ahead::localAssets[i];
-                            ahead::warmDirectory(reader,root+dir.path,dir,active);
-                            bytes.fetch_add(ahead::localAssets[i].bytes-dir.bytes);
-                        });
-                    } catch (...) {} // speculative reads are optional
-                    SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
-                });
-                if (g_localReadGen.load()==gen)
-                    TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu budgetMiB=%llu earlyHeaders=%u mapRequestedMiB=%llu",
-                        bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB,budget/ahead::MiB,
-                        headers.load(),mapBytes.load()/ahead::MiB);
-            } catch (...) {}
+        std::thread([gen] {
+            const auto started=GetTickCount64();
+            const auto mask=EnginePatch_GetBgMask();
+            auto active=[&] {
+                return gen==g_localReadGen.load(std::memory_order_acquire) &&
+                    GetTickCount64()-started<4500 && FastJoin_IsInProgress();
+            };
+            std::atomic<unsigned> next{0};
+            MEMORYSTATUSEX mem{};
+            mem.dwLength=sizeof(mem);
+            const auto budget=GlobalMemoryStatusEx(&mem) ? ahead::wardrobeBudget(mem.ullAvailPhys) : 0;
+            std::atomic<uint64_t> bytes{0},wardrobe{0};
+            auto actual=ahead::workers(3,[&] {
+                if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
+                SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_BEGIN);
+                try {
+                    std::wstring root(g_moduleDir);
+                    for (int i=0;i<2;++i) root.erase(root.find_last_of(L"\\/"));
+                    ahead::Reader reader;
+                    ahead::localQueue(next,active,[&] {
+                        wardrobe.store(ahead::warmWardrobe(reader,root,active,budget));
+                    },[&](unsigned i) {
+                        auto dir=ahead::localAssets[i];
+                        ahead::warmDirectory(reader,root+dir.path,dir,active);
+                        bytes.fetch_add(ahead::localAssets[i].bytes-dir.bytes);
+                    });
+                } catch (...) {} // speculative reads are optional
+                SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
+            });
+            if (g_localReadGen.load()==gen)
+                TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu budgetMiB=%llu",
+                    bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB,budget/ahead::MiB);
         }).detach();
     } catch (...) {}
 }
@@ -2160,18 +2107,11 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
         auto readRanges=[&]() {
             if (bgMask) SetThreadAffinityMask(GetCurrentThread(),bgMask);
             SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
-            ahead::Reader reader;
             std::vector<uint8_t> buf(512*1024);
             while (g_preLoadPrewarmGen.load(std::memory_order_relaxed)==gen) {
                 size_t idx=nextIdx.fetch_add(1,std::memory_order_relaxed);
                 if (idx>=limit) break;
                 const auto& r=ranges[idx];
-                if (r.offset) {
-                    totalRead.fetch_add(reader.prefetch(paths[r.index],r.offset,r.bytes,[&]{
-                        return g_preLoadPrewarmGen.load(std::memory_order_relaxed)==gen;
-                    }),std::memory_order_relaxed);
-                    continue;
-                }
                 HANDLE h=CreateFileW(paths[r.index].c_str(),GENERIC_READ,
                     FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
                     nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
@@ -2209,7 +2149,7 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
             double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
             uint64_t mb = totalRead.load() / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
-            TurboLog("PreLoad | Requested %llu MiB from %zu server GMAs in %.0f ms (%u BG threads, material blocks=%zu).",
+            TurboLog("PreLoad Prewarm v6.1: Warmed %llu MB (%zu server GMAs) into OS RAM cache during loading in %.0f ms (%u BG threads, material blocks=%zu).",
                      (unsigned long long)mb, paths.size(), ms, actual, changed);
         }
     }).detach();

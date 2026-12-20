@@ -89,7 +89,6 @@ struct TurboConfig {
     bool enable_skip_startup_workshop = true; // v4.2 FastBoot v3: skip mounting local subscribed Workshop GMAs at boot (server Workshop 100% intact!)
 
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
-    bool remember_join_files = true;
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
     bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
     bool enable_fast_quit = true;         // v4.4 FastQuit: 0.6s clean exit watchdog after Host_WriteConfiguration (kills 5-10s quit hang)
@@ -221,7 +220,7 @@ void TurboSaveConfig();
 void FastBoot_InjectCommandLine();
 void FastBoot_StartPrewarmAsync();
 void MenuBootTurbo_OnPreCycle(void* pMenuLuaState);
-void FastJoin_OnConnectStart(const char* address=nullptr);
+void FastJoin_OnConnectStart();
 void FastJoin_TouchLuaActivity();
 void FastJoin_OnWorkshopDone();
 void FastJoin_OnFirstWorldFrame();
@@ -242,7 +241,7 @@ bool      EnginePatch_HasAVX2();
 void WorkshopTurbo_TryHook();
 void WorkshopTurbo_OnDisconnect();
 void WorkshopTurbo_StartPreLoadPrewarm();
-void WorkshopTurbo_StartLocalPrewarm(uint64_t server, bool remember);
+void WorkshopTurbo_StartLocalPrewarm();
 void WorkshopTurbo_StopPrewarm();
 void WorkshopTurbo_Shutdown();
 

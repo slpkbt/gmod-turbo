@@ -10,6 +10,11 @@ int main(int argc,char** argv) {
     assert(!reader.read(L"missing_file.invalid",0,123,yes));
     assert(reader.read(L"tests/read_ahead.cpp",5,11,yes)==11);
     assert(!reader.read(L"tests/read_ahead.cpp",4*MiB,5,yes));
+    assert(!reader.prefetch(L"missing_file.invalid",0,4*MiB,yes));
+    assert(!reader.prefetch(L"tests/read_ahead.cpp",0,MiB,[]{return false;}));
+    assert(reader.prefetch(L"tests/read_ahead.cpp",5,11,yes)==11);
+    assert(reader.prefetch(L"tests/read_ahead.cpp",0,MiB,yes)==reader.read(L"tests/read_ahead.cpp",0,MiB,yes));
+    assert(!reader.prefetch(L"tests/read_ahead.cpp",4*MiB,MiB,yes));
     Directory budget{L"",125,1};
     warmDirectory(reader,L"tests",budget,yes);
     assert(!budget.bytes && !budget.files);
@@ -66,11 +71,11 @@ int main(int argc,char** argv) {
             unsigned i=next++;
             if (i>=plan.size()) return;
             auto& j=plan[i];
-            bytes+=input.read(j.path,j.offset,j.bytes,yes);
+            bytes+=input.prefetch(j.path,j.offset,j.bytes,yes);
         }
     });
     assert(bytes.load()==sum);
-    printf("boot %llu bytes %zu jobs %u threads in %llu ms\n",sum,plan.size(),n,GetTickCount64()-start);
+    printf("boot requested %llu bytes %zu jobs %u threads in %llu ms\n",sum,plan.size(),n,GetTickCount64()-start);
     next=0;
     bytes=0;
     start=GetTickCount64();

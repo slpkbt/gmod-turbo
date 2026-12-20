@@ -2,7 +2,6 @@
 #include <windows.h>
 
 #include "config.h"
-#include "material_files.h"
 
 #include <atomic>
 #include <cstdint>
@@ -307,9 +306,6 @@ static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions
 }
 
 static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPathID) {
-    if (auto* scope=matfiles::Window::current)
-        return scope->get(matfiles::Exists,pFileName,pPathID,g_fsGen.load(),GetTickCount64(),
-                          [&]{return g_origFileExists(baseFs,pFileName,pPathID);})!=0;
     if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origFileExists(baseFs, pFileName, pPathID);
     }
@@ -334,9 +330,6 @@ static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPa
 }
 
 static long Hook_GetFileTime(void* baseFs, const char* pFileName, const char* pPathID) {
-    if (auto* scope=matfiles::Window::current)
-        return scope->get(matfiles::Time,pFileName,pPathID,g_fsGen.load(),GetTickCount64(),
-                          [&]{return g_origGetFileTime(baseFs,pFileName,pPathID);});
     if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origGetFileTime(baseFs, pFileName, pPathID);
     }

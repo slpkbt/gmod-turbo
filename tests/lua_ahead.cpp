@@ -17,7 +17,7 @@ int main(int argc,char** argv) {
         const size_t n=fread(b,1,sizeof(b),file);
         assert(n>45 && n<sizeof(b));
         fclose(file);
-        std::vector<uint8_t> baseline;
+        std::vector<uint8_t> baseline,out;
         assert(DecodeLzmaMemory(b+32,n-32,baseline));
         std::atomic<unsigned> accepted=0;
         auto stage=[&]{if (cache.stage(gen,b,n)) ++accepted;};
@@ -27,14 +27,14 @@ int main(int argc,char** argv) {
         assert(accepted==1);
         // A changed payload with the same prefix, size and filename must miss.
         b[n-1]^=1;
-        assert(!cache.findExact(b+32,n-32));
+        assert(!cache.take(b+32,n-32,out));
         b[n-1]^=1;
-        auto result=cache.findExact(b+32,n-32);
-        assert(result && *result==baseline && result==cache.findExact(b+32,n-32));
+        assert(cache.take(b+32,n-32,out) && out==baseline);
+        assert(!cache.take(b+32,n-32,out) && cache.used==0);
+        assert(cache.stage(gen,b,n));
         auto next=cache.reset();
-        assert(*result==baseline && cache.used==0);
         assert(!cache.stage(gen,b,n));
-        assert(!cache.findExact(b+32,n-32));
+        assert(!cache.take(b+32,n-32,out));
         gen=next;
         cache.used=LuaAhead::budget;
         assert(!cache.stage(gen,b,n));
