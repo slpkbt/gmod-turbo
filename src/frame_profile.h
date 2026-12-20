@@ -4,7 +4,7 @@
 #include <vector>
 
 namespace frame {
-enum Stage { Cycle, Project, Raster, Join, Props, Present, Count };
+enum Stage { Cycle, Project, Raster, Join, Props, Present, Gc, Count };
 inline std::atomic<bool> pipeline{true};
 inline std::atomic<unsigned> propBatches{0};
 inline std::atomic<int> parallel{1};
@@ -80,8 +80,8 @@ inline void report(const Distribution& samples, double frequency, DWORD mainId, 
     auto bands = bandFrames.exchange(0);
     auto batches = propBatches.exchange(0);
     if (enabled.load(std::memory_order_relaxed))
-        TurboLog("FRAME | n=%zu main=%lu present=%lu ms p50=%.3f p95=%.3f p99=%.3f | ms/frame cycle=%.4f project=%.4f raster=%.4f join=%.4f props=%.4f present=%.4f parallel=%u bands=%u batches=%u ab=%d",
+        TurboLog("FRAME | n=%zu main=%lu present=%lu ms p50=%.3f p95=%.3f p99=%.3f | ms/frame cycle=%.4f project=%.4f raster=%.4f join=%.4f props=%.4f present=%.4f parallel=%u bands=%u batches=%u ab=%d gc=%.4f",
             samples.ms.size(), mainId, presentId, samples.percentile(50), samples.percentile(95),
-            samples.percentile(99), avg[Cycle], avg[Project], avg[Raster], avg[Join], avg[Props], avg[Present], projected, bands, batches, experiment.load());
+            samples.percentile(99), avg[Cycle], avg[Project], avg[Raster], avg[Join], avg[Props], avg[Present], projected, bands, batches, experiment.load(), avg[Gc]);
 }
 }

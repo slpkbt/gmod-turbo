@@ -1,5 +1,6 @@
 #include "config.h"
 #include "frame_profile.h"
+#include "gc_pacing.h"
 #include "material_commands.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
@@ -1320,6 +1321,7 @@ using FnLuaToLString  = const char* (*)(void* L, int idx, size_t* len);
 using FnLuaGC         = int         (*)(void* L, int what, int data);
 using FnLuaJITSetMode = int         (*)(void* L, int idx, int mode);
 
+static constexpr int kLUA_GCCOUNT = 3;
 static constexpr int kLUA_GCSTEP       = 5;
 static constexpr int kLUA_GCSETPAUSE   = 6;
 static constexpr int kLUA_GCSETSTEPMUL = 7;
@@ -1936,6 +1938,7 @@ static void TryInstallAndSyncHudRtCompositor(void* L) {
     if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return;
 
     if (g_clientHudRtInstalledL.load(std::memory_order_relaxed) != L) {
+        if (!g_cfg.enable_hud_rt_cache) return;
         int savedTop = g_lua_gettop(L);
         static const char* kHudRtScript =
             "if not (hook and hook.Call and render and render.PushRenderTarget and render.PopRenderTarget and render.Clear and "
@@ -2214,6 +2217,7 @@ static void TryInstallClientLuaEntCache(void* L) {
     //     DarkRP addon caches `local FindByClass = ents.FindByClass` upvalues!
     static const char* kEntCacheScript =
         "if not (ents and ents.GetAll and player and player.GetAll and FrameNumber and hook and hook.Add) then return '0' end "
+        "if _G.__gt_ent_ready then return '1' end "
         "local origEntsAll = ents.GetAll "
         "local origPlyAll = player.GetAll "
         "local origFindCls = ents.FindByClass "
@@ -2221,18 +2225,18 @@ static void TryInstallClientLuaEntCache(void* L) {
         "local origFindNam = ents.FindByName "
         "local origFindSph = ents.FindInSphere "
         "local origFindBox = ents.FindInBox "
-        "local floor = math.floor "
-        "local eSnap, eCnt, eFrame = nil, 0, -1000 "
-        "local pSnap, pCnt, pFrame = nil, 0, -1000 "
+        "local floor, FrameNumber = math.floor, FrameNumber "
+        "local eSnap, eFrame = nil, -1000 "
+        "local pSnap, pFrame = nil, -1000 "
         "local fbcMap, fbcCnt, fbcFrame = {}, 0, -1000 "
         "local fbmMap, fbmCnt, fbmFrame = {}, 0, -1000 "
         "local fbnMap, fbnCnt, fbnFrame = {}, 0, -1000 "
-        "local fisMap, fisFrame = {}, -1 "
-        "local fibMap, fibFrame = {}, -1 "
+        "local fisMap, generation = {}, 0 "
+        "local fibMap = {} "
         "local clsCache = setmetatable({}, { __mode = 'k' }) "
         "local lpCache, lpFrame = nil, -1000 "
         "local function inv(ent) "
-        "  eFrame = -1000 pFrame = -1000 fbcFrame = -1000 fbmFrame = -1000 fbnFrame = -1000 fisFrame = -1 fibFrame = -1 "
+        "  eFrame = -1000 pFrame = -1000 fbcFrame = -1000 fbmFrame = -1000 fbnFrame = -1000 generation = generation + 1 "
         "  if ent ~= nil then "
         "    clsCache[ent] = nil "
         "    if ent == lpCache then lpCache = nil lpFrame = -1000 end "
@@ -2263,9 +2267,11 @@ static void TryInstallClientLuaEntCache(void* L) {
         "  local origCCS = ents.CreateClientside "
         "  ents.CreateClientside = function(...) inv() return origCCS(...) end "
         "end "
+        "local reserve = type(table.new) == 'function' and table.new "
         "local function shallowCopy(src) "
         "  local n = #src "
-        "  local out = {} "
+        "  if n == 0 then return {} end "
+        "  local out = reserve and reserve(n, 0) or {} "
         "  for i = 1, n do out[i] = src[i] end "
         "  return out "
         "end "
@@ -2273,23 +2279,17 @@ static void TryInstallClientLuaEntCache(void* L) {
         "  local f = FrameNumber() "
         "  if not eSnap or f < eFrame or (f - eFrame) >= 12 then "
         "    eSnap = origEntsAll() "
-        "    eCnt = #eSnap "
         "    eFrame = f "
         "  end "
-        "  local out = {} "
-        "  for i = 1, eCnt do out[i] = eSnap[i] end "
-        "  return out "
+        "  return shallowCopy(eSnap) "
         "end "
         "player.GetAll = function() "
         "  local f = FrameNumber() "
         "  if not pSnap or f < pFrame or (f - pFrame) >= 15 then "
         "    pSnap = origPlyAll() "
-        "    pCnt = #pSnap "
         "    pFrame = f "
         "  end "
-        "  local out = {} "
-        "  for i = 1, pCnt do out[i] = pSnap[i] end "
-        "  return out "
+        "  return shallowCopy(pSnap) "
         "end "
         "if origFindCls then "
         "  ents.FindByClass = function(cls) "
@@ -2334,28 +2334,36 @@ static void TryInstallClientLuaEntCache(void* L) {
         "  ents.FindInSphere = function(pos, rad) "
         "    if not (pos and pos.x and type(rad) == 'number') then return origFindSph(pos, rad) end "
         "    local f = FrameNumber() "
-        "    if f ~= fisFrame then fisMap = {} fisFrame = f end "
-        "    local k = floor(pos.x) .. ',' .. floor(pos.y) .. ',' .. floor(pos.z) .. ',' .. rad "
-        "    local snap = fisMap[k] "
-        "    if not snap then "
-        "      snap = origFindSph(pos, rad) "
-        "      fisMap[k] = snap "
+        "    local x, y, z, r = pos.x, pos.y, pos.z, rad "
+        "    local i = floor(x*31+y*17+z*7+r) % 64 + 1 "
+        "    if i ~= i then return origFindSph(pos, rad) end "
+        "    local e = fisMap[i] "
+        "    if e and e.frame == f and e.gen == generation and e.x == x and e.y == y and e.z == z and e.r == r then "
+        "      return shallowCopy(e.list) "
         "    end "
-        "    return shallowCopy(snap) "
+        "    local list = origFindSph(pos, rad) "
+        "    if not e then e = {} fisMap[i] = e end "
+        "    e.x, e.y, e.z, e.r = x, y, z, r "
+        "    e.frame, e.gen, e.list = f, generation, list "
+        "    return shallowCopy(list) "
         "  end "
         "end "
         "if origFindBox then "
         "  ents.FindInBox = function(v1, v2) "
         "    if not (v1 and v1.x and v2 and v2.x) then return origFindBox(v1, v2) end "
         "    local f = FrameNumber() "
-        "    if f ~= fibFrame then fibMap = {} fibFrame = f end "
-        "    local k = floor(v1.x) .. ',' .. floor(v1.y) .. ',' .. floor(v1.z) .. ':' .. floor(v2.x) .. ',' .. floor(v2.y) .. ',' .. floor(v2.z) "
-        "    local snap = fibMap[k] "
-        "    if not snap then "
-        "      snap = origFindBox(v1, v2) "
-        "      fibMap[k] = snap "
+        "    local x, y, z, a, b, c = v1.x, v1.y, v1.z, v2.x, v2.y, v2.z "
+        "    local i = floor(x*31+y*17+z*7+a*13+b*5+c) % 64 + 1 "
+        "    if i ~= i then return origFindBox(v1, v2) end "
+        "    local e = fibMap[i] "
+        "    if e and e.frame == f and e.gen == generation and e.x == x and e.y == y and e.z == z and e.a == a and e.b == b and e.c == c then "
+        "      return shallowCopy(e.list) "
         "    end "
-        "    return shallowCopy(snap) "
+        "    local list = origFindBox(v1, v2) "
+        "    if not e then e = {} fibMap[i] = e end "
+        "    e.x, e.y, e.z, e.a, e.b, e.c = x, y, z, a, b, c "
+        "    e.frame, e.gen, e.list = f, generation, list "
+        "    return shallowCopy(list) "
         "  end "
         "end "
         "if FindMetaTable then "
@@ -2373,6 +2381,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         "    end "
         "  end "
         "end "
+        "_G.__gt_ent_ready = true "
         "return '1'";
 
     if (g_luaL_loadstring(L, kEntCacheScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
@@ -2757,7 +2766,7 @@ static void SpikeCatcher_StartOnce() {
 // v6.1 Post-Spawn Client Extras (installed ~4s after the first world frame, after every addon loaded):
 //   1. hook.Call wrapper that skips Pre/PostDraw{Opaque,Translucent}Renderables during the 3D skybox
 //      pass (bDrawingSkybox == true). Most DarkRP 3D2D addons never check it and draw twice per frame.
-//   2. The same wrapper records any hook event slower than 4 ms into a 48-entry ring with FrameNumber()
+//   2. The same wrapper records core frame events slower than 4 ms into a 48-entry ring with FrameNumber()
 //      so Spike Catcher can name the Lua event behind a native spike.
 //   3. Idle-frame util.PrecacheModel of DarkRP job / F4 entity / shipment / vehicle / food models
 //      (<= 2 ms per frame, skipped on frames slower than 20 ms, already-loaded models skipped).
@@ -2780,21 +2789,26 @@ static const char* kSpawnExtrasScript =
     "local ring, ringN, ringCap = {}, 0, 48 "
     "local skipped, rewraps = 0, 0 "
     "local mine = setmetatable({}, { __mode = 'k' }) "
-    "local function wrap(orig) "
-    "  local w = function(ev, gm, a1, a2, ...) "
-    "    if a2 == true and skyEv[ev] and _G.__gt_skysk then "
-    "      skipped = skipped + 1 "
-    "      return "
-    "    end "
-    "    local t0 = SysTime() "
-    "    local r1, r2, r3, r4, r5, r6 = orig(ev, gm, a1, a2, ...) "
+    "local select = select "
+    "local timed = {Think=true, Tick=true, HUDPaint=true, PreRender=true, PostRender=true, RenderScene=true, PreDrawEffects=true, PostDrawEffects=true} "
+    "local function finish(ev, t0, ...) "
     "    local dt = SysTime() - t0 "
     "    if dt > 0.004 then "
     "      ringN = ringN % ringCap + 1 "
     "      local e = ring[ringN] "
     "      if e then e[1], e[2], e[3] = FrameNumber(), ev, dt else ring[ringN] = { FrameNumber(), ev, dt } end "
     "    end "
-    "    return r1, r2, r3, r4, r5, r6 "
+    "    return ... "
+    "end "
+    "local function wrap(orig) "
+    "  local w = function(ev, gm, ...) "
+    "    local pass = skyEv[ev] "
+    "    if pass and _G.__gt_skysk and select(2, ...) == true then "
+    "      skipped = skipped + 1 "
+    "      return "
+    "    end "
+    "    if not (pass or timed[ev]) then return orig(ev, gm, ...) end "
+    "    return finish(ev, SysTime(), orig(ev, gm, ...)) "
     "  end "
     "  mine[w] = true "
     "  return w "
@@ -3028,6 +3042,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     // 1. CLIENT Lua state: FastJoin JIT+GC Resume -> Frame-Budgeted Incremental GC + v4.1/v4.4 Lua Accelerators
     if (g_lua_gc && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         void* clientL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
+        static thread_local GcPacing pacing;
         if (clientL) {
             TryApplySqliteWalTurbo(clientL, g_sqliteWalClientL, "CLIENT cl.db");
             TryInstallClientLuaExtras(clientL);
@@ -3044,6 +3059,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
         if (g_fastJoinGcDeferred.load(std::memory_order_relaxed) || g_fastJoinJitDeferred.load(std::memory_order_relaxed)) {
             uint64_t spawnTick = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
+            pacing = {};
             uint32_t cyc = (spawnTick > 0) ? (g_fastJoinClientCycles.fetch_add(1, std::memory_order_relaxed) + 1) : 0;
             uint64_t elapsedMs = GetTickCount64() - g_fastJoinGcStartTick.load(std::memory_order_relaxed);
             if ((spawnTick > 0 && cyc >= 45) || elapsedMs >= 18000ULL) {
@@ -3067,34 +3083,29 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                          double(elapsedMs) / 1000.0, cyc);
             }
         } else if (g_cfg.enable_frame_budget_gc) {
-        LARGE_INTEGER now{};
-        QueryPerformanceCounter(&now);
-        double dtMs = (g_lastCycleQpc.QuadPart > 0)
-            ? (double)(now.QuadPart - g_lastCycleQpc.QuadPart) * 1000.0 / (double)g_qpcFreq.QuadPart
-            : 16.0;
-        g_lastCycleQpc = now;
-
-        void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
-        if (L && dtMs > 0.1 && dtMs < 60.0) {
-            // v6.1 Anti-Atomic-GC Drain (fixes 68% of DarkRP 25-180ms spikes caught by SpikeCatcher
-            // in lua_shared+0x1F2D0/0x20D60): drain up to 16x16KB within strict GCBudgetUs (450us)
-            // on normal frames (<14ms), plus 2x8KB (150us) on heavy combat frames so debt never
-            // accumulates into a stop-the-world atomic pause inside lua_newuserdata/lua_pushstring.
-            bool fastFrame = (dtMs < 14.0);
-            int maxSteps   = fastFrame ? 16 : 2;
-            int stepKb     = fastFrame ? 16 : 8;
-            int budgetUs   = fastFrame ? std::clamp(g_cfg.luajit_gc_budget_us, 150, 1200) : 150;
-            int64_t budgetTicks = (g_qpcFreq.QuadPart * budgetUs) / 1000000LL;
-            LARGE_INTEGER t0 = now;
-            for (int step = 0; step < maxSteps; ++step) {
-                int finished = g_lua_gc(L, kLUA_GCSTEP, stepKb);
-                g_stats.luajit_gc_steps.fetch_add(1, std::memory_order_relaxed);
-                if (finished) break;
-                LARGE_INTEGER tCur{};
-                QueryPerformanceCounter(&tCur);
-                if (tCur.QuadPart - t0.QuadPart >= budgetTicks) break;
+            frame::Scope timer(frame::Gc);
+            LARGE_INTEGER now{};
+            QueryPerformanceCounter(&now);
+            const double dtMs = g_lastCycleQpc.QuadPart > 0
+                ? (now.QuadPart - g_lastCycleQpc.QuadPart) * 1000.0 / g_qpcFreq.QuadPart
+                : 16.0;
+            g_lastCycleQpc = now;
+            if (clientL && dtMs > 0.1 && dtMs < 60.0) {
+                const auto plan = pacing.sample(clientL, g_lua_gc(clientL, kLUA_GCCOUNT, 0),
+                                                dtMs < 14.0, g_cfg.luajit_gc_budget_us);
+                const auto deadline = now.QuadPart + g_qpcFreq.QuadPart * plan.us / 1000000LL;
+                int steps = 0;
+                while (steps < plan.steps) {
+                    ++steps;
+                    if (g_lua_gc(clientL, kLUA_GCSTEP, plan.kb)) break;
+                    LARGE_INTEGER cur{};
+                    QueryPerformanceCounter(&cur);
+                    if (cur.QuadPart >= deadline) break;
+                }
+                if (steps) g_stats.luajit_gc_steps.fetch_add(steps, std::memory_order_relaxed);
+            } else if (!clientL || dtMs >= 60.0) {
+                pacing = {};
             }
-        }
         } // end else if (enable_frame_budget_gc)
     }
 
