@@ -1,4 +1,5 @@
 #include "config.h"
+#include "frame_profile.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
@@ -2961,7 +2962,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    g_origLuaInterfaceCycle(pLuaIface);
+    { frame::Scope timer(frame::Cycle); g_origLuaInterfaceCycle(pLuaIface); }
 
     if (!pLuaIface || g_qpcFreq.QuadPart == 0) return;
 
@@ -3878,9 +3879,7 @@ static uint64_t      g_prevConstTotal    = 0;
 static uint64_t      g_prevConstFiltered = 0;
 static double        g_worstFrameMs      = 0.0;
 
-static constexpr size_t kFrameSampleCap = 2048;
-static double g_frameSamples[kFrameSampleCap];
-static size_t g_frameSampleCount = 0;
+static frame::Distribution g_samples;
 
 void EnginePatch_Init() {
     QueryPerformanceFrequency(&g_qpcFreq);
@@ -3948,11 +3947,9 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
     QueryPerformanceCounter(&now);
     double dtMs = (double)(now.QuadPart - g_lastFrameQpc.QuadPart) * 1000.0 / (double)g_qpcFreq.QuadPart;
     g_lastFrameQpc = now;
-    if (dtMs > 0.01 && dtMs < 5000.0) {
-        if (dtMs > g_worstFrameMs) g_worstFrameMs = dtMs;
-        if (g_frameSampleCount < kFrameSampleCap) {
-            g_frameSamples[g_frameSampleCount++] = dtMs;
-        }
+    if (g_cfg.log_stats && dtMs > 0) {
+        g_worstFrameMs = std::max(g_worstFrameMs, dtMs);
+        g_samples.ms.push_back(dtMs);
     }
 
     if (!g_bannerPrinted && frames == 30 && g_cfg.print_console_banner) {
@@ -3999,17 +3996,8 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         double cPct  = (dCTot  > 0) ? (100.0 * (double)dCFilt  / (double)dCTot)  : 0.0;
 
         // Compute true 1% Low FPS from worst 1% frametimes
-        double low1Fps = fps;
-        if (g_frameSampleCount >= 20) {
-            std::sort(g_frameSamples, g_frameSamples + g_frameSampleCount);
-            size_t tailCnt = std::max<size_t>(1, g_frameSampleCount / 100);
-            double sumWorst = 0.0;
-            for (size_t i = g_frameSampleCount - tailCnt; i < g_frameSampleCount; ++i) {
-                sumWorst += g_frameSamples[i];
-            }
-            double avgWorstMs = sumWorst / (double)tailCnt;
-            if (avgWorstMs > 0.01) low1Fps = 1000.0 / avgWorstMs;
-        }
+        double low1Fps = g_samples.summarize(fps);
+        frame::report(g_samples, double(g_qpcFreq.QuadPart), g_mainThreadId, renderThreadId);
 
         g_stats.last_avg_fps.store(fps, std::memory_order_relaxed);
         g_stats.last_low1_fps.store(low1Fps, std::memory_order_relaxed);
@@ -4041,7 +4029,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_prevConstTotal    = curCTot;
         g_prevConstFiltered = curCFilt;
         g_worstFrameMs      = 0.0;
-        g_frameSampleCount  = 0;
+        g_samples.ms.clear();
         g_lastReportQpc     = now;
     }
 }

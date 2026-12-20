@@ -1,4 +1,5 @@
 #include "config.h"
+#include "frame_profile.h"
 
 #include <atomic>
 #include <algorithm>
@@ -964,6 +965,7 @@ public:
         else if (k == kStaticProps) ExecuteStaticPropSlice(0, tot);
 
         // Brief wait for remaining slices (~0.02-0.06ms)
+        frame::Scope join(frame::Join);
         while (doneCount_.load(std::memory_order_acquire) < workerCount_) {
             YieldProcessor();
         }
@@ -1018,6 +1020,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_hiz.hasRasterMat  = true;
 
         // Project visible occluder tris once into compact screen-space list
+        frame::Scope project(frame::Project);
         g_hiz.screenTris.clear();
         if (g_hiz.screenTris.capacity() < g_hiz.tris.size()) {
             g_hiz.screenTris.reserve(g_hiz.tris.size());
@@ -1055,6 +1058,8 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
             g_hiz.screenTris.push_back(st);
         }
 
+        project.finish();
+        frame::Scope raster(frame::Raster);
         // Only wake parallel workers when visible screen-tri workload justifies OS wake latency (>=1400 tris);
         // smaller frames run L2-hot single-pass AVX2/SSE2 directly in ~0.03ms with 0 kernel wakeup overhead!
         if (g_hiz.screenTris.size() >= 1400 && g_jobPool.WorkerCount() > 0) {
@@ -1289,6 +1294,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
         return;
     }
 
+    frame::Scope props(frame::Props);
     g_filteredStaticProps.clear();
     if (g_filteredStaticProps.capacity() < static_cast<size_t>(count)) {
         g_filteredStaticProps.reserve(static_cast<size_t>(count));
@@ -1351,6 +1357,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     }
     if (g_filteredStaticProps.empty()) return;
 
+    props.finish();
     g_origDrawStaticProps(self, g_filteredStaticProps.data(),
                           static_cast<int>(g_filteredStaticProps.size()),
                           bShadowDepth, bWireframe);

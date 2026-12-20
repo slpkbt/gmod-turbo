@@ -1,4 +1,5 @@
 #include "config.h"
+#include "frame_profile.h"
 #include <d3d9.h>
 #include <algorithm>
 #include <cctype>
@@ -374,6 +375,7 @@ void TurboLoadConfig() {
     g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
     g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
 
+    frame::enabled.store(ini.GetBool("Telemetry", "FrameProfile", true));
     g_cfg.log_stats                   = ini.GetBool("Telemetry", "LogStats", true);
     g_cfg.print_console_banner        = ini.GetBool("Telemetry", "PrintConsoleBanner", true);
     g_cfg.enable_hotkeys              = ini.GetBool("Telemetry", "EnableHotkeys", true);
@@ -908,6 +910,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
     LoadingHud_Render(dev);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
+    frame::Scope timer(frame::Present);
     return g_origPresent(dev, src, dst, wnd, dirty);
 }
 
@@ -916,6 +919,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     LoadingHud_Render(dev);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
+    frame::Scope timer(frame::Present);
     return g_origPresentEx(dev, src, dst, wnd, dirty, flags);
 }
 
