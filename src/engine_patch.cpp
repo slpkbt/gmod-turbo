@@ -2381,6 +2381,34 @@ static void TryInstallClientLuaEntCache(void* L) {
         "    end "
         "  end "
         "end "
+        "local function protectViewModel() "
+        "  local em = FindMetaTable and FindMetaTable('Entity') "
+        "  if not (em and em.SetMaterial and NULL and debug and debug.getinfo) or em.__gt_medigun then return end "
+        "  local swep = weapons and weapons.GetStored and weapons.GetStored('tf_weapon_medigun') "
+        "  if not (swep or em.VapeOrigSetMaterial) then return end "
+        "  local null, info = NULL, debug.getinfo "
+        "  local function medigunCaller(di) "
+        "    if not di then return false end "
+        "    if swep and di.func and (di.func==swep.Holster or di.func==swep.Think or di.func==swep.Deploy) then return true end "
+        "    local src = di.source or di.short_src or '' "
+        "    return src:lower():sub(-21)=='tf_weapon_medigun.lua' "
+        "  end "
+        "  local set, duration = em.SetMaterial, em.SequenceDuration "
+        "  em.SetMaterial = function(self,...) "
+        "    if self==null and medigunCaller(info(2,'Sf')) then return end "
+        "    return set(self,...) "
+        "  end "
+        "  if duration then "
+        "    em.SequenceDuration = function(self,...) "
+        "      if self==null and medigunCaller(info(2,'Sf')) then return 0 end "
+        "      return duration(self,...) "
+        "    end "
+        "  end "
+        "  em.__gt_medigun = true "
+        "end "
+        "hook.Add('InitPostEntity','__gt_viewmodel',protectViewModel) "
+        "hook.Add('OnReloaded','__gt_viewmodel',protectViewModel) "
+        "if timer and timer.Simple then timer.Simple(0,protectViewModel) end "
         "_G.__gt_ent_ready = true "
         "return '1'";
 
@@ -2804,7 +2832,7 @@ static void SpikeCatcher_StartOnce() {
 //   2. The same wrapper records core frame events slower than 4 ms into a 48-entry ring with FrameNumber()
 //      so Spike Catcher can name the Lua event behind a native spike.
 //   3. Idle-frame util.PrecacheModel of DarkRP job / F4 entity / shipment / vehicle / food models
-//      (<= 2 ms per frame, skipped on frames slower than 20 ms, already-loaded models skipped).
+//      (one cold model per tick, skipped on frames slower than 20 ms, already-loaded models skipped).
 //   The wrapper re-installs itself if a late addon replaces hook.Call.
 // ---------------------------------------------------------------------------
 static std::atomic<void*> g_clientPostSpawnExtrasL{nullptr};
@@ -2941,8 +2969,8 @@ static const char* kSpawnExtrasScript =
     "      while i < n do "
     "        i = i + 1 "
     "        local m = list[i] "
-    "        if not (isLoaded and isLoaded(m)) then precache(m) _G.__gt_mdlpw_done = _G.__gt_mdlpw_done + 1 end "
-    "        if SysTime() - t0 > 0.002 then break end "
+    "        if not (isLoaded and isLoaded(m)) then precache(m) _G.__gt_mdlpw_done = _G.__gt_mdlpw_done + 1 break end "
+    "        if SysTime() - t0 > 0.00025 then break end "
     "      end "
     "      if i >= n then hook.Remove('Think', '__gt_mdl_prewarm') end "
     "    end) "

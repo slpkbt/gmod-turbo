@@ -1,4 +1,5 @@
 #include "config.h"
+#include "prewarm_plan.h"
 #include "../third_party/lzma/LzmaDec.h"
 
 #include <vector>
@@ -2097,45 +2098,62 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
             totalBudget = std::clamp<uint64_t>(quarterFree, 256ULL * 1024ULL * 1024ULL, 2048ULL * 1024ULL * 1024ULL);
         }
 
+        std::vector<std::wstring> paths;
+        std::vector<uint64_t> sizes;
+        for (const auto& path:gmas) {
+            if (g_preLoadPrewarmGen.load()!=gen) return;
+            int len=MultiByteToWideChar(CP_UTF8,0,path.c_str(),-1,nullptr,0);
+            if (len<=1) continue;
+            std::wstring wide(len,0);
+            if (!MultiByteToWideChar(CP_UTF8,0,path.c_str(),-1,wide.data(),len)) continue;
+            wide.pop_back();
+            WIN32_FILE_ATTRIBUTE_DATA attr{};
+            if (!GetFileAttributesExW(wide.c_str(),GetFileExInfoStandard,&attr)) continue;
+            sizes.push_back((uint64_t(attr.nFileSizeHigh)<<32) | attr.nFileSizeLow);
+            paths.push_back(std::move(wide));
+        }
+        const auto ranges=prewarm::plan(sizes,totalBudget);
+        if (ranges.empty()) return;
         std::atomic<size_t> nextIdx{0};
         std::atomic<uint64_t> totalRead{0};
         DWORD_PTR bgMask = EnginePatch_GetBgMask();
-        constexpr int kWorkers = 4;
+        unsigned slots=0;
+        for (auto mask=bgMask;mask;mask&=mask-1) ++slots;
+        const int kWorkers=static_cast<int>(std::min<size_t>(ranges.size(),std::clamp(slots,2u,8u)));
+        auto readRanges=[&]() {
+            if (bgMask) SetThreadAffinityMask(GetCurrentThread(),bgMask);
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+            std::vector<uint8_t> buf(512*1024);
+            while (g_preLoadPrewarmGen.load(std::memory_order_relaxed)==gen) {
+                size_t idx=nextIdx.fetch_add(1,std::memory_order_relaxed);
+                if (idx>=ranges.size()) break;
+                const auto& r=ranges[idx];
+                HANDLE h=CreateFileW(paths[r.index].c_str(),GENERIC_READ,
+                    FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,
+                    nullptr,OPEN_EXISTING,FILE_ATTRIBUTE_NORMAL,nullptr);
+                if (h==INVALID_HANDLE_VALUE) continue;
+                LARGE_INTEGER pos{};
+                pos.QuadPart=r.offset;
+                uint64_t left=r.bytes;
+                if (!r.offset || SetFilePointerEx(h,pos,nullptr,FILE_BEGIN)) {
+                    while (left && g_preLoadPrewarmGen.load(std::memory_order_relaxed)==gen) {
+                        DWORD got=0;
+                        DWORD n=static_cast<DWORD>(std::min<uint64_t>(buf.size(),left));
+                        if (!ReadFile(h,buf.data(),n,&got,nullptr) || !got) break;
+                        left-=got;
+                    }
+                }
+                CloseHandle(h);
+                totalRead.fetch_add(r.bytes-left,std::memory_order_relaxed);
+            }
+        };
         std::vector<std::thread> workers;
         workers.reserve(kWorkers);
-        for (int w = 0; w < kWorkers; ++w) {
-            workers.emplace_back([&]() {
-                if (bgMask != 0) SetThreadAffinityMask(GetCurrentThread(), bgMask);
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
-                std::vector<uint8_t> buf(512 * 1024);
-                for (;;) {
-                    if (g_preLoadPrewarmGen.load(std::memory_order_relaxed) != gen) break;
-                    if (totalRead.load(std::memory_order_relaxed) >= totalBudget) break;
-                    size_t idx = nextIdx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= gmas.size()) break;
-                    const auto& pathUtf8 = gmas[idx];
-                    int wlen = MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, nullptr, 0);
-                    if (wlen <= 1) continue;
-                    std::wstring wp(wlen - 1, L'\0');
-                    MultiByteToWideChar(CP_UTF8, 0, pathUtf8.c_str(), -1, wp.data(), wlen);
-                    HANDLE h = CreateFileW(wp.c_str(), GENERIC_READ,
-                                           FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                                           nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-                    if (h == INVALID_HANDLE_VALUE) continue;
-                    uint64_t fileRead = 0;
-                    constexpr uint64_t kPerGmaCap = 512ULL * 1024ULL * 1024ULL;
-                    DWORD got = 0;
-                    while (fileRead < kPerGmaCap &&
-                           g_preLoadPrewarmGen.load(std::memory_order_relaxed) == gen &&
-                           totalRead.load(std::memory_order_relaxed) < totalBudget) {
-                        if (!ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &got, nullptr) || got == 0) break;
-                        fileRead += got;
-                        totalRead.fetch_add(got, std::memory_order_relaxed);
-                    }
-                    CloseHandle(h);
-                }
-            });
+        for (int i=1;i<kWorkers;++i) {
+            try { workers.emplace_back(readRanges); }
+            catch (...) { break; }
         }
+        readRanges();
         for (auto& t : workers) t.join();
 
         if (g_preLoadPrewarmGen.load(std::memory_order_relaxed) == gen && totalRead.load() > 0) {
@@ -2144,12 +2162,14 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
             uint64_t mb = totalRead.load() / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
             TurboLog("PreLoad Prewarm v6.1: Warmed %llu MB (%zu server GMAs) into OS RAM cache during loading in %.0f ms (%d BG threads).",
-                     (unsigned long long)mb, gmas.size(), ms, kWorkers);
+                     (unsigned long long)mb, paths.size(), ms, static_cast<int>(workers.size()+1));
         }
     }).detach();
 }
 
 void WorkshopTurbo_StartPostSpawnPrewarm() {
+    // Stop parallel loading reads before foreground gameplay begins.
+    g_preLoadPrewarmGen.fetch_add(1,std::memory_order_acq_rel);
     if (!g_cfg.enable_postspawn_prewarm) return;
     uint64_t gen = g_postSpawnPrewarmGen.fetch_add(1, std::memory_order_acq_rel) + 1;
     bool skipGmas = g_preLoadGmasWarmed.load(std::memory_order_acquire);
