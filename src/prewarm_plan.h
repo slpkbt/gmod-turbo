@@ -37,6 +37,7 @@ inline std::vector<Range> plan(const std::vector<uint64_t>& sizes,uint64_t budge
 // become filesystem paths. Invalid or incomplete directories keep sequential I/O.
 struct Priority {
     std::array<uint32_t,64> scores{};
+    uint64_t mapOffset=0,mapBytes=0;
     bool valid=false;
 };
 inline Priority inspect(const uint8_t* data,size_t n,uint64_t size,uint64_t prefix) {
@@ -73,6 +74,12 @@ inline Priority inspect(const uint8_t* data,size_t n,uint64_t size,uint64_t pref
             memcpy(&bytes,data+at,8);
             at+=12;
             if (bytes>size-offset) return {};
+            // A cached map may live anywhere in the archive. Use offsets
+            // only. Archive names are never converted into external paths.
+            if (pass && bytes>out.mapBytes && name.starts_with("maps/") && name.ends_with(".bsp")) {
+                out.mapOffset=offset;
+                out.mapBytes=bytes;
+            }
             if (pass && bytes && offset>=prefix && offset<512*MiB) {
                 auto& score=out.scores[(offset-prefix)/(8*MiB)];
                 if (name.ends_with(".png") || name.ends_with(".vmt") || name.ends_with(".jpg")) score+=4;

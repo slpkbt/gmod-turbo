@@ -155,6 +155,7 @@ print("SpawnIcon budget, FIFO, removal and replacement passed")
 
 materials=LuaRuntime()
 materials.execute("""
+hook={Add=function(event,id,fn) hook[event]=fn end}
 surface={CreateFont=function() end}
 local t=0
 SysTime=function() return t end
@@ -174,6 +175,10 @@ assert(Material('first','smooth')~=Material('first'))
 for _,p in ipairs({'bad','data/avatar.png','../data/chat.png','!dynamic'}) do
     assert(Material(p)~=Material(p))
 end
+local old=Material('existing')
+assert(Material('existing')==old)
+hook.Shkola_StreamReady('42')
+assert(Material('existing')~=old)
 assert(surface.__gt_mat_stats():find('peakMs=3.000',1,true))
 assert(surface.__gt_mat_stats():find('loads=0',1,true))
 """)
@@ -218,6 +223,7 @@ FrameNumber=function() return 1 end
 RealFrameTime=function() return dt end
 hook={Call=function() end,Add=function(k,id,f) hook[k]=f end,Remove=function(k) hook[k]=nil end}
 util={PrecacheModel=function() loads=loads+1 now=now+.01 end}
+file={Exists=function(m,id) assert(id=='GAME') return true end}
 RPExtraTeams={{model={'a','b','a'}}}
 """)
 assert idle.execute(script("kSpawnExtrasScript"))=="1"
@@ -234,3 +240,35 @@ hook.Think()
 assert(loads==2 and not hook.Think)
 """)
 print("Model loading waits for spare frames, backs off and drains passed")
+
+stream=LuaRuntime()
+stream.execute("""
+now=0
+SysTime=function() return now end
+FrameNumber=function() return 1 end
+RealFrameTime=function() return .003 end
+hook={Call=function() end,Add=function(k,id,f) hook[k]=f end,Remove=function(k) hook[k]=nil end}
+local pack={phase='verify'}
+ShkolaStream={byModel={['pending.mdl']=pack,['mounted.mdl']=pack}}
+RPExtraTeams={{model={'PENDING.mdl','missing.mdl','ready.mdl','mounted.mdl'}}}
+loaded={}
+checked={}
+file={Exists=function(m,id)
+    assert(id=='GAME')
+    checked[m]=true
+    return m~='missing.mdl'
+end}
+util={PrecacheModel=function(m) table.insert(loaded,m) end}
+""")
+assert stream.execute(script("kSpawnExtrasScript"))=="1"
+stream.execute("""
+now=10
+for i=1,12 do hook.Think() end
+assert(not checked['PENDING.mdl'] and checked['missing.mdl'])
+assert(#loaded==1 and loaded[1]=='ready.mdl')
+ShkolaStream.byModel['mounted.mdl'].phase='ready'
+now=11
+for i=1,12 do hook.Think() end
+assert(#loaded==2 and loaded[2]=='mounted.mdl' and not hook.Think)
+""")
+print("Late material refresh, pending packs and missing model skips passed")

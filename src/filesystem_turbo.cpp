@@ -2,6 +2,7 @@
 #include <windows.h>
 
 #include "config.h"
+#include "material_files.h"
 
 #include <atomic>
 #include <cstdint>
@@ -12,8 +13,8 @@
 // GModTurbo v4.1 VFileSystem022 Lock-Free Negative-Lookup Cache
 //   Hooks filesystem_stdio.dll VFileSystem022 (primary IFileSystem + secondary
 //   IBaseFileSystem at +8) to eliminate repeated 700-path VPK/Workshop disk
-//   scans for missing game assets (materials/models/sound/particles/scripts/
-//   resource/shaders/scenes/cfg) during live DarkRP combat.
+//   scans. During play, model, material and particle files can appear after
+//   any Lua mount, even without an AddSearchPath notification.
 //
 //   Safety & Zero-Stall Design:
 //   - 16,384-slot direct-mapped cache with per-slot lock-free seqlock (0 mutexes!)
@@ -124,13 +125,17 @@ static bool IsSafeCacheableAssetPath(const char* rawPath, const char* pathID,
     while (*p == '/' || *p == '\\') ++p;
     if (!p[0]) return false;
 
-    // Whitelist strictly immutable non-audio game asset roots.
+    // A Lua-side mount can happen minutes after FastJoin has completed.
+    // Bypass even previously cached menu misses, for all three query types.
+    const bool streamed = StartsWithCI(p, "materials/") || StartsWithCI(p, "models/") ||
+                          StartsWithCI(p, "particles/");
+    if (streamed && EnginePatch_ClientActive()) return false;
+
+    // Whitelist non-audio game asset roots.
     // NEVER cache sound/ or maps/soundcache/: Source's audio engine caches failed
     // CSfxTable lookups permanently for the entire session and uses OpenEx flags!
     bool allowedRoot =
-        StartsWithCI(p, "materials/") ||
-        StartsWithCI(p, "models/")    ||
-        StartsWithCI(p, "particles/") ||
+        streamed ||
         StartsWithCI(p, "scripts/")   ||
         StartsWithCI(p, "resource/")  ||
         StartsWithCI(p, "shaders/")   ||
@@ -306,6 +311,9 @@ static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions
 }
 
 static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPathID) {
+    if (auto* scope=matfiles::Window::current)
+        return scope->get(matfiles::Exists,pFileName,pPathID,g_fsGen.load(),GetTickCount64(),
+                          [&]{return g_origFileExists(baseFs,pFileName,pPathID);})!=0;
     if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origFileExists(baseFs, pFileName, pPathID);
     }
@@ -330,6 +338,9 @@ static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPa
 }
 
 static long Hook_GetFileTime(void* baseFs, const char* pFileName, const char* pPathID) {
+    if (auto* scope=matfiles::Window::current)
+        return scope->get(matfiles::Time,pFileName,pPathID,g_fsGen.load(),GetTickCount64(),
+                          [&]{return g_origGetFileTime(baseFs,pFileName,pPathID);});
     if (!g_cfg.enable_filesystem_cache || FastJoin_IsInProgress()) {
         return g_origGetFileTime(baseFs, pFileName, pPathID);
     }
