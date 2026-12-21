@@ -61,6 +61,15 @@ int main(int argc,char** argv) {
     auto ordered=plan({21*MiB},21*MiB);
     firstAssets(ordered,1,{hot},4*MiB);
     assert(ordered[0].offset==0 && ordered[1].offset==12*MiB && ordered[2].offset==4*MiB);
+    WarmBlock b{3,20*MiB,4*MiB,6*MiB};
+    assert(b.covers(3,20*MiB,{0,4*MiB,6*MiB}));
+    assert(!b.covers(4,20*MiB,{0,4*MiB,6*MiB}));
+    assert(!b.covers(3,21*MiB,{0,4*MiB,6*MiB}));
+    assert(!b.covers(3,20*MiB,{0,4*MiB,8*MiB}));
+    assert(!b.covers(3,20*MiB,{0,12*MiB,6*MiB}));
+    assert(earlyBudget(3000*MiB,0)==0 && earlyBudget(8192*MiB,MiB)==513*MiB);
+    auto aligned=earlyAssets({hot},{21*MiB},8*MiB,4*MiB);
+    assert(aligned.size()==1 && aligned[0].offset==12*MiB && aligned[0].bytes==8*MiB);
     if(argc==2) {
         unsigned valid=0, changed=0, checked=0;
         std::vector<uint8_t> buf(512*1024);

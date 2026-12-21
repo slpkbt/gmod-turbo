@@ -109,8 +109,8 @@ inline void firstAssets(std::vector<Range>& jobs,size_t begin,
 }
 
 inline std::vector<Range> earlyAssets(const std::vector<Priority>& hints,
-                                      const std::vector<uint64_t>& sizes,uint64_t budget) {
-    constexpr uint64_t prefix=256*1024;
+                                      const std::vector<uint64_t>& sizes,uint64_t budget,
+                                      uint64_t prefix=256*1024) {
     std::vector<Range> jobs;
     for (size_t i=0;i<hints.size() && i<sizes.size();++i) {
         const auto& h=hints[i];
@@ -132,6 +132,18 @@ inline std::vector<Range> earlyAssets(const std::vector<Priority>& hints,
     jobs.resize(n);
     return jobs;
 }
+
+// Only background page requests are reusable. This never answers engine
+// file queries, skips an archive mount or replaces a validation step.
+inline uint64_t earlyBudget(uint64_t freeBytes,uint64_t remaining) {
+    return remaining+(freeBytes>=8192*MiB ? 512*MiB : freeBytes>=4096*MiB ? 128*MiB : 0);
+}
+struct WarmBlock {
+    uint64_t generation,size,offset,bytes;
+    bool covers(uint64_t gen,uint64_t length,const Range& r) const {
+        return gen==generation && length==size && r.offset==offset && r.bytes<=bytes;
+    }
+};
 
 // Substitute only full blocks. Preserve each archive's prefix, partial
 // tail, total budget and at least the first half of its sequential payload.

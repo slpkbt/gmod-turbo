@@ -7,6 +7,7 @@
 #include "lua_stage.h"
 #include "material_commands.h"
 #include "material_files.h"
+#include "spawn_clock.h"
 #include <tlhelp32.h>
 #include <mmsystem.h>
 #include <vector>
@@ -1374,6 +1375,8 @@ static std::atomic<uint64_t> g_fastJoinConnectTick{0};
 static std::atomic<uint64_t> g_fastJoinWorkshopDoneTick{0};
 static std::atomic<uint64_t> g_fastJoinLuaInitTick{0};
 static std::atomic<uint64_t> g_fastJoinSpawnedTick{0};
+static std::atomic<int64_t> g_worldStartQpc{0},g_spkFrameStartQpc{0};
+static std::atomic<uint64_t> g_spkFrameSeq{0};
 static std::atomic<uint64_t> g_fastJoinLastPrewarmTick{0};
 static std::atomic<uint32_t> g_fastJoinSessionMatSkips{0};
 static std::atomic<uint64_t> g_fastJoinSessionBurstBase{0};
@@ -1641,6 +1644,7 @@ void FastJoin_OnConnectStart(const char* address) {
     g_fastJoinConnectTick.store(now, std::memory_order_release);
     g_fastJoinWorkshopDoneTick.store(0, std::memory_order_relaxed);
     g_fastJoinLuaInitTick.store(0, std::memory_order_relaxed);
+    g_worldStartQpc.store(0);
     g_fastJoinSpawnedTick.store(0, std::memory_order_relaxed);
     g_fastJoinSessionMatSkips.store(0, std::memory_order_relaxed);
     g_joinMatBeforeLua=0;
@@ -1709,6 +1713,13 @@ static void FinishJoin(bool firstFrame) {
     g_hud.lua_last_tick.store(0, std::memory_order_relaxed);
     g_hud.last_active_tick.store(0, std::memory_order_relaxed);
     uint64_t now = GetTickCount64();
+    if (firstFrame) {
+        LARGE_INTEGER boundary{};
+        QueryPerformanceCounter(&boundary);
+        g_spkFrameStartQpc.store(boundary.QuadPart);
+        g_spkFrameSeq.fetch_add(1,std::memory_order_release);
+        g_worldStartQpc.store(boundary.QuadPart,std::memory_order_release);
+    }
     g_fastJoinSpawnedTick.store(now, std::memory_order_release);
     // Re-enforce active preset CVars immediately after spawn AND again +2.5s later
     // (overrides server InitPostEntity scripts that silently disable r_3dsky / detail props / water!)
@@ -2532,8 +2543,7 @@ static void TryStartClientLuaHookProfiler(void* L) {
 //   Unwinding uses our own cached .pdata tables + RtlVirtualUnwind (no loader / inverted-table locks
 //   are taken while the main thread is suspended, so the sampler cannot deadlock the game).
 // ---------------------------------------------------------------------------
-static std::atomic<int64_t>  g_spkFrameStartQpc{0};
-static std::atomic<uint64_t> g_spkFrameSeq{0};
+
 static std::atomic<bool>     g_spkThreadStarted{false};
 static std::atomic<uint64_t> g_spkLuaFetchReq{0};
 static std::atomic<uint64_t> g_spkCount{0};
@@ -2545,8 +2555,7 @@ static bool SpikeCatcher_IsArmed() {
     if (!g_cfg.enable_spike_catcher) return false;
     if (!g_inGameClientActive.load(std::memory_order_relaxed)) return false;
     if (FastJoin_IsInProgress()) return false;
-    uint64_t sp = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
-    return sp != 0 && GetTickCount64() >= sp + 6000ULL;
+    return g_worldStartQpc.load(std::memory_order_acquire)>0;
 }
 
 struct SpkModule {
@@ -2689,13 +2698,18 @@ static void SpikeCatcher_ThreadProc() {
         if (!SpikeCatcher_IsArmed()) {
             samples.clear();
             curSeq = 0;
-            Sleep(50);
+            lastLogTick=0;
+            suppressed=0;
+            Sleep(g_fastJoinInProgress.load() ? 1 : 25);
             continue;
         }
         Sleep(1);
 
         uint64_t seq   = g_spkFrameSeq.load(std::memory_order_acquire);
         int64_t  start = g_spkFrameStartQpc.load(std::memory_order_relaxed);
+        const auto boundary=g_worldStartQpc.load();
+        if (!boundary || start<boundary) continue;
+        if (curStart<boundary) { curSeq=0; samples.clear(); }
         if (seq != curSeq) {
             if (curSeq != 0 && !samples.empty() && start > curStart) {
                 double frameMs = double(start - curStart) * 1000.0 / double(freq.QuadPart);
@@ -2735,9 +2749,10 @@ static void SpikeCatcher_ThreadProc() {
                     }
 
                     uint64_t nowTick = GetTickCount64();
-                    if (nowTick - lastLogTick >= 1000ULL) {
-                        TurboLog("[SpikeCatcher] #%llu frame %.1fms (thr %dms) | %zu samples%s | %s",
-                                 (unsigned long long)id, frameMs, g_cfg.spike_threshold_ms, samples.size(),
+                    if (nowTick - lastLogTick >= 1000ULL || curStart-boundary < 6*freq.QuadPart) {
+                        TurboLog("[SpikeCatcher] #%llu frame %.1fms (thr %dms) | spawn+%.1fms | %zu samples%s | %s",
+                                 (unsigned long long)id, frameMs, g_cfg.spike_threshold_ms,
+                                 double(curStart-boundary)*1000./freq.QuadPart,samples.size(),
                                  suppressed ? " (+rate-limited)" : "", line.c_str());
                         lastLogTick = nowTick;
                         suppressed = 0;
@@ -2985,7 +3000,7 @@ static const char* kSpawnExtrasScript =
     "  addTbl(RPExtraTeams) addTbl(DarkRPEntities) addTbl(CustomShipments) addTbl(CustomVehicles) addTbl(FoodItems) "
     "  local isLoaded, precache, frameTime = util.IsModelLoaded, util.PrecacheModel, FrameTime "
     "  local i, n = 0, #list "
-    "  local nextWarm, stable = SysTime()+6, 0 "
+    "  local nextWarm, stable = SysTime()+10, 0 "
     "  local realFrame = RealFrameTime or frameTime "
     "  _G.__gt_mdlpw_total = n "
     "  if n > 0 then "
@@ -3022,7 +3037,7 @@ static void TryRunPostSpawnExtras(void* L) {
     uint64_t spawnTick = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
     if (spawnTick == 0 || FastJoin_IsInProgress()) return;
     uint64_t nowTick = GetTickCount64();
-    if (nowTick < spawnTick + 4000ULL) return;
+    if (!g_worldStartQpc.load()) return;
 
     // 1. One-time install per client lua_State
     if (g_clientPostSpawnExtrasL.load(std::memory_order_relaxed) != L) {
@@ -3154,7 +3169,18 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
+    const auto world=g_worldStartQpc.load(std::memory_order_acquire);
+    const auto cycleStart=world && pLuaIface==g_clientLuaIface.load() && g_cfg.enable_spike_catcher
+        ? g_spkFrameStartQpc.load() : 0;
     { frame::Scope timer(frame::Cycle); g_origLuaInterfaceCycle(pLuaIface); }
+    if (world && cycleStart>=world && g_qpcFreq.QuadPart>0 && cycleStart-world<6*g_qpcFreq.QuadPart) {
+        LARGE_INTEGER end{};
+        QueryPerformanceCounter(&end);
+        const double ms=double(end.QuadPart-cycleStart)*1000./g_qpcFreq.QuadPart;
+        if (ms>=g_cfg.spike_threshold_ms)
+            TurboLog("[Spawn] client Lua cycle start=+%.2fms duration=%.2fms",
+                     (cycleStart-world)*1000./g_qpcFreq.QuadPart,ms);
+    }
 
     if (!pLuaIface || g_qpcFreq.QuadPart == 0) return;
 
@@ -3347,6 +3373,8 @@ static bool Hook_LuaInterface_FindAndRunScript(void* pLuaIface, const char* file
         QueryPerformanceCounter(&end);
         QueryPerformanceFrequency(&freq);
         const uint64_t us=(end.QuadPart-start.QuadPart)*1000000ULL/freq.QuadPart;
+        if (us>=100000 && g_cfg.enable_spike_catcher)
+            TurboLog("[JoinGap] outer script %.2fms (inclusive)",us/1000.);
         g_joinScriptCalls.fetch_add(1);
         g_joinScriptUs.fetch_add(us);
         auto old=g_joinLongestUs.load();
@@ -3781,6 +3809,8 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     bool isServer = (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed));
     bool isMenu   = (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed));
     if (isClient) {
+        g_worldStartQpc.store(0);
+        g_clientPostSpawnExtrasL.store(nullptr);
         g_clientLuaIface.store(nullptr, std::memory_order_release);
         g_clientEntCacheInstalledL.store(nullptr, std::memory_order_release);
         g_crcChecked.store(nullptr);
@@ -4179,6 +4209,40 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
     LARGE_INTEGER now{};
     QueryPerformanceCounter(&now);
     double dtMs = (double)(now.QuadPart - g_lastFrameQpc.QuadPart) * 1000.0 / (double)g_qpcFreq.QuadPart;
+    static spawn::Clock worldClock;
+    static uint64_t worldFrame=0;
+    const auto boundary=g_worldStartQpc.load(std::memory_order_acquire);
+    const auto span=worldClock.split(g_lastFrameQpc.QuadPart,now.QuadPart,boundary);
+    const double scale=1000./g_qpcFreq.QuadPart;
+    if (!boundary && dtMs>=100 && g_cfg.enable_spike_catcher && g_fastJoinInProgress.load()) {
+        const char* stage=g_fastJoinLuaInitTick.load() ? "Lua+world" :
+                          g_fastJoinWorkshopDoneTick.load() ? "map" : "connect+Workshop";
+        TurboLog("[JoinGap] Present %.2fms ending in %s | cumulative scripts=%.2fms materials=%ums",
+                 dtMs,stage,g_joinScriptUs.load()/1000.,g_fastJoinSessionMatSkips.load());
+    }
+    if (span.first) {
+        worldFrame=0;
+        if (g_cfg.enable_spike_catcher)
+            TurboLog("[Spawn] boundary gap=%.2fms loading=%.2fms firstWorld=%.2fms",
+                     dtMs,span.loading*scale,span.play*scale);
+        g_samples.ms.clear();
+        g_worstFrameMs=0;
+        g_lastReportQpc.QuadPart=now.QuadPart-span.play;
+        g_prevFrames=frames-1;
+        g_prevDrawCalls=g_stats.draw_calls.load();
+        g_prevStateTotal=g_stats.state_calls_total.load();
+        g_prevStateFiltered=g_stats.state_calls_filtered.load();
+        g_prevConstTotal=g_stats.const_calls_total.load();
+        g_prevConstFiltered=g_stats.const_calls_filtered.load();
+        dtMs=span.play*scale;
+    }
+    if (boundary && now.QuadPart>=boundary) {
+        ++worldFrame;
+        const auto age=(now.QuadPart-boundary)*scale;
+        if (g_cfg.enable_spike_catcher && age-dtMs<6000 && dtMs>=g_cfg.spike_threshold_ms)
+            TurboLog("[Spawn] Present #%llu start=+%.2fms duration=%.2fms",
+                     (unsigned long long)worldFrame,age-dtMs,dtMs);
+    }
     g_lastFrameQpc = now;
     if (g_cfg.log_stats && dtMs > 0) {
         g_worstFrameMs = std::max(g_worstFrameMs, dtMs);

@@ -597,6 +597,10 @@ static std::vector<std::string> g_sessionMountedGmas;
 static std::unordered_set<uint64_t> g_sessionMountedIds;
 static std::atomic<uint64_t>   g_localReadGen{0};
 static std::atomic<bool> g_preLoadGmasWarmed{false};
+// Both writers and readers are background coordinators. No game-thread
+// locks or waits, including when a connection cancels during a disk read.
+static std::mutex g_warmLock;
+static std::unordered_multimap<std::wstring,prewarm::WarmBlock> g_warmBlocks;
 
 static void RecordSessionMountedGma(const std::string& path) {
     if (path.empty()) return;
@@ -2074,7 +2078,7 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                                 if (i>=archives.size()) break;
                                 const auto& path=archives[i];
                                 auto& hint=hints[i];
-                                hint=ahead::archiveHeader(path,buf,&sizes[i]);
+                                hint=ahead::archiveHeader(path,buf,&sizes[i],4*ahead::MiB);
                                 if (!hint.valid) continue;
                                 ++headers;
                                 if (hint.mapBytes) {
@@ -2101,7 +2105,15 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                 auto early=[&]{return !g_preLoadGmasWarmed.load() && active();};
                 std::atomic<uint64_t> assets{0};
                 if (headers.load() && early() && mapLeft.load()) {
-                    auto jobs=prewarm::earlyAssets(hints,sizes,mapLeft.load());
+                    // Align with the regular post-mount plan. Limit speculative
+                    // reads by memory headroom and stop as soon as Steam is ready.
+                    auto jobs=prewarm::earlyAssets(hints,sizes,
+                        prewarm::earlyBudget(mem.ullAvailPhys,mapLeft.load()),4*ahead::MiB);
+                    {
+                        std::lock_guard lock(g_warmLock);
+                        if (g_localReadGen.load()!=gen) return;
+                        g_warmBlocks.clear();
+                    }
                     std::atomic<size_t> pos{0};
                     if (!jobs.empty()) ahead::workers(3,[&] {
                         if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
@@ -2111,7 +2123,16 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                             auto j=pos.fetch_add(1);
                             if (j>=jobs.size()) break;
                             auto r=jobs[j];
-                            assets+=reader.prefetch(archives[r.index],r.offset,r.bytes,early);
+                            const auto got=reader.prefetch(archives[r.index],r.offset,r.bytes,early);
+                            assets+=got;
+                            if (got) {
+                                try {
+                                    std::lock_guard lock(g_warmLock);
+                                    if (g_localReadGen.load()!=gen) break;
+                                    g_warmBlocks.emplace(archives[r.index],
+                                        prewarm::WarmBlock{gen,sizes[r.index],r.offset,got});
+                                } catch (...) {} // retry normally if tracking failed
+                            }
                         }
                     });
                 }
@@ -2141,7 +2162,8 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
         return;
     }
 
-    std::thread([gen, gmas = std::move(gmas)]() {
+    const auto localGeneration=g_localReadGen.load();
+    std::thread([gen,localGeneration,gmas = std::move(gmas)]() {
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
@@ -2219,11 +2241,26 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
         auto actual=ahead::workers(kWorkers,readRanges);
         if (g_preLoadPrewarmGen.load()!=gen) return;
         size_t changed=0;
+        uint64_t reused=0;
         if (limit<ranges.size()) {
             changed=prewarm::prioritize(ranges,sizes,hints);
             // A tiny first addon may have a short prefix. Use the actual
             // planning stride for full archives, independent of their order.
             const auto prefix=std::min<uint64_t>(4*prewarm::MiB,std::max<uint64_t>(1,totalBudget/sizes.size()));
+            {
+                std::lock_guard lock(g_warmLock);
+                auto redundant=[&](const prewarm::Range& r) {
+                    auto [it,end]=g_warmBlocks.equal_range(paths[r.index]);
+                    for (;it!=end;++it) {
+                        if (it->second.covers(localGeneration,sizes[r.index],r)) {
+                            reused+=r.bytes;
+                            return true;
+                        }
+                    }
+                    return false;
+                };
+                ranges.erase(std::remove_if(ranges.begin()+limit,ranges.end(),redundant),ranges.end());
+            }
             prewarm::firstAssets(ranges,limit,hints,prefix);
             nextIdx.store(limit);
             limit=ranges.size();
@@ -2235,8 +2272,8 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
             double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
             uint64_t mb = totalRead.load() / (1024ULL * 1024ULL);
             g_stats.postspawn_prewarmed_mb.fetch_add(mb, std::memory_order_relaxed);
-            TurboLog("PreLoad | Requested %llu MiB from %zu server GMAs in %.0f ms (%u BG threads, material blocks=%zu).",
-                     (unsigned long long)mb, paths.size(), ms, actual, changed);
+            TurboLog("PreLoad | Requested %llu MiB from %zu server GMAs in %.0f ms (%u BG threads, material blocks=%zu, already requested=%llu MiB).",
+                     (unsigned long long)mb, paths.size(), ms, actual, changed,reused/ahead::MiB);
         }
     }).detach();
 }
