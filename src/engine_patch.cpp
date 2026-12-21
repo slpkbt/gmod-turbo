@@ -1355,6 +1355,9 @@ static constexpr int kLUAJIT_MODE_OFF    = 0x0000;
 static std::atomic<bool>     g_fastJoinInProgress{false};
 static std::atomic<bool>     g_fastJoinGcDeferred{false};
 static std::atomic<bool>     g_fastJoinJitDeferred{false};
+static std::atomic<bool> g_joinHotLoops{false};
+static std::atomic<uint64_t> g_joinScriptUs{0},g_joinLongestUs{0};
+static std::atomic<unsigned> g_joinScriptCalls{0},g_joinMatBeforeLua{0};
 static std::atomic<bool>     g_fastJoinSrvGcDeferred{false};
 static std::atomic<bool>     g_fastJoinSrvJitDeferred{false};
 static std::atomic<uint64_t> g_fastJoinSrvStartTick{0};
@@ -1504,6 +1507,7 @@ static void Hook_CacheUsedMaterials(void* self) {
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         g_fastJoinSessionMatSkips.fetch_add(static_cast<uint32_t>(ms + 0.5), std::memory_order_relaxed);
+        if (!g_fastJoinLuaInitTick.load()) g_joinMatBeforeLua.fetch_add(uint32_t(ms+.5));
         TurboLog("FastJoin [%s]: CacheUsedMaterials %.0f ms | metadata=%u reused=%u",
                  FastJoinModeName(g_cfg.fastjoin_mode),ms,files.probes,files.hits);
         return;
@@ -1639,6 +1643,10 @@ void FastJoin_OnConnectStart(const char* address) {
     g_fastJoinLuaInitTick.store(0, std::memory_order_relaxed);
     g_fastJoinSpawnedTick.store(0, std::memory_order_relaxed);
     g_fastJoinSessionMatSkips.store(0, std::memory_order_relaxed);
+    g_joinMatBeforeLua=0;
+    g_joinScriptUs=0;
+    g_joinLongestUs=0;
+    g_joinScriptCalls=0;
     g_stats.lua_spec_unpacked.store(0, std::memory_order_relaxed);
     g_fastJoinSessionBurstBase.store(g_stats.fastjoin_workshop_bursts.load(std::memory_order_relaxed), std::memory_order_relaxed);
     g_fastJoinInProgress.store(true, std::memory_order_release);
@@ -1715,6 +1723,9 @@ static void FinishJoin(bool firstFrame) {
                     - g_fastJoinSessionBurstBase.load(std::memory_order_relaxed);
 
     if (firstFrame && tConn > 0 && now >= tConn) {
+        TurboLog("FastJoin | script calls=%u outerMs=%.2f longestMs=%.2f matPreLuaMs=%u matWorldMs=%u (inclusive timings)",
+                 g_joinScriptCalls.load(),g_joinScriptUs.load()/1000.,g_joinLongestUs.load()/1000.,
+                 g_joinMatBeforeLua.load(),matSk-std::min(matSk,g_joinMatBeforeLua.load()));
         double totalSec    = double(now - tConn) / 1000.0;
         double wsSec       = (tWs >= tConn) ? double(tWs - tConn) / 1000.0 : 0.0;
         double preLuaSec   = (tLua >= tConn) ? double(tLua - tConn) / 1000.0 : 0.0;
@@ -1774,6 +1785,17 @@ static void TryApplySqliteWalTurbo(void* L, std::atomic<void*>& tracker, const c
     g_lua_settop(L, savedTop);
 }
 
+// Keep one-shot addon code interpreted but allow sustained startup loops to
+// compile before the first playable frame. Fall back on older Lua runtimes.
+static bool JoinLoopThreshold(void* L,bool loading) {
+    if (!g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall) return false;
+    const int top=g_lua_gettop(L);
+    const char* script=loading ? "jit.opt.start('hotloop=256')" : "jit.opt.start('hotloop=32')";
+    const bool ok=g_luaL_loadstring(L,script)==0 && g_lua_pcall(L,0,0,0)==0;
+    g_lua_settop(L,top);
+    return ok;
+}
+
 static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool bLoadStdLibs) {
     uintptr_t ret = g_origLuaInterfaceInit(pLuaIface, pCallback, bLoadStdLibs);
     if (pLuaIface) {
@@ -1796,7 +1818,11 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                     g_fastJoinGcDeferred.store(true, std::memory_order_release);
                 }
                 bool jitOff = false;
-                if (g_cfg.fastjoin_mode >= 1 && g_luaJIT_setmode) {
+                const bool hot=g_cfg.fastjoin_mode==1 && g_cfg.enable_luajit_turbo &&
+                               g_luaJIT_setmode && JoinLoopThreshold(L,true);
+                g_joinHotLoops.store(hot);
+                g_fastJoinJitDeferred.store(hot);
+                if (!hot && g_cfg.fastjoin_mode >= 1 && g_luaJIT_setmode) {
                     g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
                     g_fastJoinJitDeferred.store(true, std::memory_order_release);
                     jitOff = true;
@@ -1804,7 +1830,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                 g_fastJoinGcStartTick.store(now, std::memory_order_relaxed);
                 g_fastJoinClientCycles.store(0, std::memory_order_relaxed);
                 TurboLog("FastJoin [%s]: Starting Lua burst active on CLIENT %p (GC=OFF, JIT=%s).",
-                         FastJoinModeName(g_cfg.fastjoin_mode), L, jitOff ? "OFF->Interpreter" : "ON");
+                         FastJoinModeName(g_cfg.fastjoin_mode), L, hot ? "long loops" : jitOff ? "OFF->Interpreter" : "ON");
                 TryApplySqliteWalTurbo(L, g_sqliteWalClientL, "CLIENT cl.db");
             } else if (g_cfg.enable_fast_join && g_cfg.fastjoin_mode >= 1 &&
                        pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed)) {
@@ -3212,8 +3238,13 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
             const bool timeout = elapsedMs >= 18000ULL;
             if (clientL && (cyc >= 1 || timeout) && g_luaJIT_setmode &&
                 g_fastJoinJitDeferred.exchange(false,std::memory_order_acq_rel)) {
-                g_luaJIT_setmode(clientL,0,kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_ON);
-                TurboLog("FastJoin: client JIT resumed at cycle %u.",cyc);
+                if (g_joinHotLoops.exchange(false)) {
+                    const bool ok=JoinLoopThreshold(clientL,false);
+                    TurboLog("FastJoin | client JIT gameplay threshold restored=%d cycle=%u",int(ok),cyc);
+                } else {
+                    g_luaJIT_setmode(clientL,0,kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_ON);
+                    TurboLog("FastJoin: client JIT resumed at cycle %u.",cyc);
+                }
             }
             if (clientL && (cyc >= 12 || timeout) &&
                 g_fastJoinGcDeferred.exchange(false,std::memory_order_acq_rel)) {
@@ -3304,7 +3335,23 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
 //   Installs LuaJIT GetTextSize L1, Material() cache, and event-driven ents.FindByClass/GetAll caches
 //   the EXACT moment includes/init.lua finishes — BEFORE a single DarkRP/server addon captures upvalues!
 static bool Hook_LuaInterface_FindAndRunScript(void* pLuaIface, const char* filename, bool bRun, bool bShowErrors, const char* strType, bool bNoReturns) {
+    static thread_local bool timing=false;
+    const bool profile=!timing && g_fastJoinInProgress.load(std::memory_order_relaxed) &&
+                       pLuaIface && pLuaIface==g_clientLuaIface.load(std::memory_order_relaxed);
+    LARGE_INTEGER start{};
+    if (profile) { timing=true; QueryPerformanceCounter(&start); }
     bool ret = g_origLuaInterfaceFindAndRunScript(pLuaIface, filename, bRun, bShowErrors, strType, bNoReturns);
+    if (profile) {
+        timing=false;
+        LARGE_INTEGER end{},freq{};
+        QueryPerformanceCounter(&end);
+        QueryPerformanceFrequency(&freq);
+        const uint64_t us=(end.QuadPart-start.QuadPart)*1000000ULL/freq.QuadPart;
+        g_joinScriptCalls.fetch_add(1);
+        g_joinScriptUs.fetch_add(us);
+        auto old=g_joinLongestUs.load();
+        while (us>old && !g_joinLongestUs.compare_exchange_weak(old,us)) {}
+    }
     if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         void* clientL = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
         if (clientL && (g_clientEntCacheInstalledL.load(std::memory_order_relaxed) != clientL ||

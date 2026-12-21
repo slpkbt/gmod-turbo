@@ -596,6 +596,7 @@ static std::mutex              g_sessionGmaMtx;
 static std::vector<std::string> g_sessionMountedGmas;
 static std::unordered_set<uint64_t> g_sessionMountedIds;
 static std::atomic<uint64_t>   g_localReadGen{0};
+static std::atomic<bool> g_preLoadGmasWarmed{false};
 
 static void RecordSessionMountedGma(const std::string& path) {
     if (path.empty()) return;
@@ -2055,6 +2056,8 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                         }
                     }
                 }
+                std::vector<prewarm::Priority> hints(archives.size());
+                std::vector<uint64_t> sizes(archives.size());
                 std::atomic<unsigned> index{0},headers{0};
                 std::atomic<uint64_t> mapLeft{budget},mapBytes{0};
                 // Finish the archive index reads before unrelated directory
@@ -2070,7 +2073,8 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                                 auto i=index.fetch_add(1);
                                 if (i>=archives.size()) break;
                                 const auto& path=archives[i];
-                                auto hint=ahead::archiveHeader(path,buf);
+                                auto& hint=hints[i];
+                                hint=ahead::archiveHeader(path,buf,&sizes[i]);
                                 if (!hint.valid) continue;
                                 ++headers;
                                 if (hint.mapBytes) {
@@ -2092,17 +2096,35 @@ void WorkshopTurbo_StartLocalPrewarm(uint64_t server,bool remember) {
                     } catch (...) {} // speculative reads are optional
                     SetThreadPriority(GetCurrentThread(),THREAD_MODE_BACKGROUND_END);
                 });
+                // Only use spare handshake time and the unused map allowance.
+                // No join-side wait, no writes, and no changes to the Steam queue.
+                auto early=[&]{return !g_preLoadGmasWarmed.load() && active();};
+                std::atomic<uint64_t> assets{0};
+                if (headers.load() && early() && mapLeft.load()) {
+                    auto jobs=prewarm::earlyAssets(hints,sizes,mapLeft.load());
+                    std::atomic<size_t> pos{0};
+                    if (!jobs.empty()) ahead::workers(3,[&] {
+                        if (mask) SetThreadAffinityMask(GetCurrentThread(),mask);
+                        SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+                        ahead::Reader reader;
+                        while (early()) {
+                            auto j=pos.fetch_add(1);
+                            if (j>=jobs.size()) break;
+                            auto r=jobs[j];
+                            assets+=reader.prefetch(archives[r.index],r.offset,r.bytes,early);
+                        }
+                    });
+                }
                 if (g_localReadGen.load()==gen)
-                    TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu budgetMiB=%llu earlyHeaders=%u mapRequestedMiB=%llu",
+                    TurboLog("FastJoin | Local assets %llu MiB in %llu ms workers=%u wardrobeMiB=%llu budgetMiB=%llu earlyHeaders=%u mapRequestedMiB=%llu earlyAssetsMiB=%llu",
                         bytes.load()/ahead::MiB,GetTickCount64()-started,actual,wardrobe.load()/ahead::MiB,budget/ahead::MiB,
-                        headers.load(),mapBytes.load()/ahead::MiB);
+                        headers.load(),mapBytes.load()/ahead::MiB,assets.load()/ahead::MiB);
             } catch (...) {}
         }).detach();
     } catch (...) {}
 }
 
 static std::atomic<uint64_t> g_preLoadPrewarmGen{0};
-static std::atomic<bool>     g_preLoadGmasWarmed{false};
 
 void WorkshopTurbo_StartPreLoadPrewarm() {
     if (!g_cfg.enable_postspawn_prewarm || !g_cfg.enable_fast_join) return;
@@ -2199,6 +2221,10 @@ void WorkshopTurbo_StartPreLoadPrewarm() {
         size_t changed=0;
         if (limit<ranges.size()) {
             changed=prewarm::prioritize(ranges,sizes,hints);
+            // A tiny first addon may have a short prefix. Use the actual
+            // planning stride for full archives, independent of their order.
+            const auto prefix=std::min<uint64_t>(4*prewarm::MiB,std::max<uint64_t>(1,totalBudget/sizes.size()));
+            prewarm::firstAssets(ranges,limit,hints,prefix);
             nextIdx.store(limit);
             limit=ranges.size();
             actual=std::max(actual,ahead::workers(kWorkers,readRanges));

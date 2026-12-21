@@ -27,7 +27,7 @@ inline std::wstring archivePath(const std::wstring& root,uint64_t id,const std::
     return path;
 }
 
-inline prewarm::Priority archiveHeader(const std::wstring& path,std::vector<uint8_t>& buf) {
+inline prewarm::Priority archiveHeader(const std::wstring& path,std::vector<uint8_t>& buf,uint64_t* bytes=nullptr) {
     WIN32_FILE_ATTRIBUTE_DATA info{};
     if (buf.empty() || !GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) ||
         info.dwFileAttributes & (FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT)) return {};
@@ -39,6 +39,7 @@ inline prewarm::Priority archiveHeader(const std::wstring& path,std::vector<uint
     const bool ok=ReadFile(file,buf.data(),DWORD(buf.size()),&got,nullptr)!=0;
     CloseHandle(file);
     if (!ok || !got) return {};
+    if (bytes) *bytes=size;
     return prewarm::inspect(buf.data(),got,size,got);
 }
 inline uint64_t reserveRead(std::atomic<uint64_t>& budget,uint64_t size) {

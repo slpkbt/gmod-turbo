@@ -46,6 +46,21 @@ int main(int argc,char** argv) {
     assert(prioritize(jobs,{100*MiB},{hint})==2);
     assert(jobs[3].offset==76*MiB && jobs[4].offset==84*MiB);
     assert(!prioritize(jobs=plan({100*MiB},36*MiB),{100*MiB},{{}}));
+    Priority cold{},hot{},map{};
+    cold.valid=hot.valid=map.valid=true;
+    cold.scores[0]=3;
+    hot.scores[1]=200;
+    map.scores[1]=999;
+    map.mapBytes=MiB;
+    const auto prefix=256*1024;
+    assert(earlyAssets({hot},{16*MiB},0).empty());
+    assert(earlyAssets({map,{}},{20*MiB,8*MiB},32*MiB).empty());
+    auto early=earlyAssets({cold,hot,map},{10*MiB,11*MiB,20*MiB},4*MiB);
+    assert(early.size()==2 && early[0].index==1 && early[0].offset==prefix+8*MiB);
+    assert(early[0].bytes==3*MiB-prefix && early[1].bytes==MiB+prefix);
+    auto ordered=plan({21*MiB},21*MiB);
+    firstAssets(ordered,1,{hot},4*MiB);
+    assert(ordered[0].offset==0 && ordered[1].offset==12*MiB && ordered[2].offset==4*MiB);
     if(argc==2) {
         unsigned valid=0, changed=0, checked=0;
         std::vector<uint8_t> buf(512*1024);

@@ -94,6 +94,45 @@ inline Priority inspect(const uint8_t* data,size_t n,uint64_t size,uint64_t pref
     return out;
 }
 
+// Reorder only disjoint jobs, never mounts. A large number of small
+// material/model entries in a range is a better early target than audio.
+inline void firstAssets(std::vector<Range>& jobs,size_t begin,
+                        const std::vector<Priority>& hints,uint64_t prefix) {
+    if (begin>=jobs.size()) return;
+    auto rank=[&](const Range& job)->uint32_t {
+        if (job.index>=hints.size() || job.offset<prefix) return 0;
+        const auto& hint=hints[job.index];
+        auto block=(job.offset-prefix)/(8*MiB);
+        return hint.valid && block<hint.scores.size() ? hint.scores[block] : 0;
+    };
+    std::stable_sort(jobs.begin()+begin,jobs.end(),[&](auto a,auto b){return rank(a)>rank(b);});
+}
+
+inline std::vector<Range> earlyAssets(const std::vector<Priority>& hints,
+                                      const std::vector<uint64_t>& sizes,uint64_t budget) {
+    constexpr uint64_t prefix=256*1024;
+    std::vector<Range> jobs;
+    for (size_t i=0;i<hints.size() && i<sizes.size();++i) {
+        const auto& h=hints[i];
+        if (!h.valid || h.mapBytes) continue;
+        for (size_t j=0;j<h.scores.size();++j) {
+            auto offset=prefix+j*8*MiB;
+            if (offset>=sizes[i]) break;
+            if (h.scores[j]) jobs.push_back({i,offset,std::min<uint64_t>(8*MiB,sizes[i]-offset)});
+        }
+    }
+    firstAssets(jobs,0,hints,prefix);
+    size_t n=0;
+    for (auto& job:jobs) {
+        if (!budget) break;
+        job.bytes=std::min(job.bytes,budget);
+        budget-=job.bytes;
+        ++n;
+    }
+    jobs.resize(n);
+    return jobs;
+}
+
 // Substitute only full blocks. Preserve each archive's prefix, partial
 // tail, total budget and at least the first half of its sequential payload.
 inline size_t prioritize(std::vector<Range>& ranges,const std::vector<uint64_t>& sizes,
