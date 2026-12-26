@@ -2577,6 +2577,8 @@ struct GtThreadBasicInfo {
     LONG      BasePriority;
 };
 
+#include "boot_profile.h"
+
 static void SpikeCatcher_ThreadProc() {
     if (g_topo.bgMask != 0) SetThreadAffinityMask(GetCurrentThread(), g_topo.bgMask);
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
@@ -2673,6 +2675,54 @@ static void SpikeCatcher_ThreadProc() {
     struct Sample { uintptr_t chain[kChain]; uint8_t n; bool inWait; bool jitTop; };
     std::vector<Sample> samples;
     samples.reserve(kMaxSamples);
+
+    auto capture = [&](auto& s, int capacity, bool full) -> uintptr_t {
+        uintptr_t stackBase = 0, stackLimit = 0;
+        if (tebAddr) {
+            stackBase  = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x08);
+            stackLimit = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x10);
+        }
+
+        CONTEXT ctx{};
+        if (SuspendThread(hMain) == (DWORD)-1) return uintptr_t(0);
+        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
+        if (GetThreadContext(hMain, &ctx)) {
+            // Unwind while suspended (consistent stack). Only pure computation + reads inside the
+            // main thread's [StackLimit, StackBase) range: no allocations, no locks, no logging.
+            const SpkModule* top = findMod(static_cast<uintptr_t>(ctx.Rip));
+            s.inWait = (top && top->isSys);
+            s.jitTop = (top == nullptr);
+            if (s.jitTop) {
+                s.chain[s.n++] = static_cast<uintptr_t>(ctx.Rip);   // LuaJIT trace: no unwind info
+            } else if (stackBase > stackLimit) {
+                CONTEXT uc = ctx;
+                for (int depth = 0; depth < 16 && s.n < capacity; ++depth) {
+                    uintptr_t rip = static_cast<uintptr_t>(uc.Rip);
+                    uintptr_t rsp = static_cast<uintptr_t>(uc.Rsp);
+                    if (rip < 0x10000ULL || rsp < stackLimit || rsp + 0x100 > stackBase) break;
+                    const SpkModule* m = findMod(rip);
+                    if (!m) break;
+                    if (full || !m->isSys) s.chain[s.n++] = rip;
+                    PRUNTIME_FUNCTION fe = lookupFn(m, rip);
+                    if (fe) {
+                        PVOID hd = nullptr;
+                        DWORD64 ef = 0;
+                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, static_cast<DWORD64>(m->base), uc.Rip, fe, &uc, &hd, &ef, nullptr);
+                    } else {
+                        uc.Rip = *reinterpret_cast<const DWORD64*>(rsp);
+                        uc.Rsp = rsp + 8;
+                    }
+                }
+            }
+        }
+        ResumeThread(hMain);
+        return ctx.Rip;
+    };
+
+    if (g_cfg.boot_profiler) {
+        RunBootProfile(hMain, capture, refreshMods, findMod);
+        if (!g_cfg.enable_spike_catcher) { CloseHandle(hMain); return; }
+    }
 
     // One bounded sample window per join. Include short frames, otherwise
     // the spike-only distribution systematically overstates slow paths.
@@ -2802,50 +2852,13 @@ static void SpikeCatcher_ThreadProc() {
         }
         if (ageMs > 3000.0 || samples.size() >= kMaxSamples) continue;
 
-        uintptr_t stackBase = 0, stackLimit = 0;
-        if (tebAddr) {
-            stackBase  = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x08);
-            stackLimit = *reinterpret_cast<volatile uintptr_t*>(tebAddr + 0x10);
-        }
-
         Sample s{};
-        if (SuspendThread(hMain) == (DWORD)-1) continue;
-        CONTEXT ctx{};
-        ctx.ContextFlags = CONTEXT_CONTROL | CONTEXT_INTEGER;
-        if (GetThreadContext(hMain, &ctx)) {
-            // Unwind while suspended (consistent stack). Only pure computation + reads inside the
-            // main thread's [StackLimit, StackBase) range: no allocations, no locks, no logging.
-            const SpkModule* top = findMod(static_cast<uintptr_t>(ctx.Rip));
-            s.inWait = (top && top->isSys);
-            s.jitTop = (top == nullptr);
-            if (s.jitTop) {
-                s.chain[s.n++] = static_cast<uintptr_t>(ctx.Rip);   // LuaJIT trace: no unwind info
-            } else if (stackBase > stackLimit) {
-                CONTEXT uc = ctx;
-                for (int depth = 0; depth < 16 && s.n < kChain; ++depth) {
-                    uintptr_t rip = static_cast<uintptr_t>(uc.Rip);
-                    uintptr_t rsp = static_cast<uintptr_t>(uc.Rsp);
-                    if (rip < 0x10000ULL || rsp < stackLimit || rsp + 0x100 > stackBase) break;
-                    const SpkModule* m = findMod(rip);
-                    if (!m) break;
-                    if (!m->isSys) s.chain[s.n++] = rip;
-                    PRUNTIME_FUNCTION fe = lookupFn(m, rip);
-                    if (fe) {
-                        PVOID hd = nullptr;
-                        DWORD64 ef = 0;
-                        RtlVirtualUnwind(UNW_FLAG_NHANDLER, static_cast<DWORD64>(m->base), uc.Rip, fe, &uc, &hd, &ef, nullptr);
-                    } else {
-                        uc.Rip = *reinterpret_cast<const DWORD64*>(rsp);
-                        uc.Rsp = rsp + 8;
-                    }
-                }
-            }
-        }
-        ResumeThread(hMain);
+        const auto topIp = capture(s, kChain, false);
+        if (!topIp) continue;
         if (probe) {
             nextProbe = tick + 8 + (now.QuadPart % 7);
-            if (ctx.Rip) {
-                const auto* m = findMod(static_cast<uintptr_t>(ctx.Rip));
+            if (topIp) {
+                const auto* m = findMod(static_cast<uintptr_t>(topIp));
                 ++byModule[m ? m->name : "unmapped"];
                 ++probeCount;
             }
@@ -2856,7 +2869,7 @@ static void SpikeCatcher_ThreadProc() {
 }
 
 static void SpikeCatcher_StartOnce() {
-    if (!g_cfg.enable_spike_catcher || g_spkThreadStarted.exchange(true, std::memory_order_acq_rel)) return;
+    if ((!g_cfg.enable_spike_catcher && !g_cfg.boot_profiler) || g_spkThreadStarted.exchange(true, std::memory_order_acq_rel)) return;
     try {
         std::thread(SpikeCatcher_ThreadProc).detach();
     } catch (...) {
@@ -3429,6 +3442,7 @@ static void HookLuaInterfaceVTable(void* pLuaIface) {
 static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, bool renew) {
     void* iface = g_origCreateLuaInterface(pLuaShared, stateType, renew);
     if (iface) {
+        if (g_cfg.boot_profiler && stateType == 2) BootMark(bootMenu);
         TurboLog("LuaJIT Turbo: CreateLuaInterface(type=%u, renew=%d) -> %p", stateType, renew ? 1 : 0, iface);
         if (stateType == 0) {
             g_startupScanOver.store(true, std::memory_order_release);
@@ -3747,6 +3761,7 @@ static void TryHookConsoleSpamDedup() {
         vt[0] = reinterpret_cast<void*>(&Hook_ConsoleColorPrint);
         VirtualProtect(&vt[0], sizeof(void*), oldProt, &oldProt);
         g_consoleDedupHooked.store(true, std::memory_order_release);
+        if (g_cfg.boot_profiler) BootMark(bootGameUI);
         TurboLog("ConsoleTurbo v6.0: Hooked GameUI.dll CConsolePanel::ColorPrint (voff=0x%X, vt[0]=%p -> spam dedup active!).",
                  voff, reinterpret_cast<void*>(g_origConsoleColorPrint));
     }
