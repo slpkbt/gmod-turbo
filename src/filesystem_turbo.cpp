@@ -3,6 +3,7 @@
 
 #include "config.h"
 #include "material_files.h"
+#include "fastboot_v4.h"
 
 #include <atomic>
 #include <cstdint>
@@ -278,7 +279,7 @@ static bool Hook_AddPackFile(void* self, const char* fullpath, const char* pathI
 }
 
 // --- Cached negative-lookup hooks ---
-static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions,
+static void* CachedOpenEx(void* self, const char* pFileName, const char* pOptions,
                          unsigned flags, const char* pathID, char** ppszResolvedFilename) {
     if (IsWriteOptions(pOptions)) {
         g_fsGen.fetch_add(1, std::memory_order_release);
@@ -310,6 +311,15 @@ static void* Hook_OpenEx(void* self, const char* pFileName, const char* pOptions
     return handle;
 }
 
+static void* Hook_OpenEx(void* self,const char* name,const char* mode,unsigned flags,
+                         const char* path,char** resolved) {
+    void* file=CachedOpenEx(self,name,mode,flags,path,resolved);
+    if (file && boot4::recording.load(std::memory_order_relaxed) && !IsWriteOptions(mode) &&
+        (!path || StrEqCI(path,"GAME") || StrEqCI(path,"MOD")) && !FastJoin_IsInProgress())
+        boot4::note(name);
+    return file;
+}
+
 static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPathID) {
     if (auto* scope=matfiles::Window::current)
         return scope->get(matfiles::Exists,pFileName,pPathID,g_fsGen.load(),GetTickCount64(),
@@ -330,6 +340,23 @@ static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPa
         return false;
     }
 
+    // Positive metadata only, same thread and search-path generation, during boot.
+    if (boot4::recording.load(std::memory_order_relaxed)) {
+        struct Entry {uint64_t a,b,stamp; uint32_t pid,gen;};
+        static thread_local Entry slots[256]{};
+        auto& e=slots[(h1^pidH)&255];
+        const auto gen=g_fsGen.load();
+        if (e.a==h1 && e.b==h2 && e.pid==pidH && e.gen==gen && nowMs-e.stamp<32) {
+            ++boot4::hits;
+            return true;
+        }
+        if (g_origFileExists(baseFs,pFileName,pPathID)) {
+            e={h1,h2,nowMs,pidH,gen};
+            return true;
+        }
+        if (gen==g_fsGen.load()) NegCacheStore(h1,h2,pidH,len,nowMs);
+        return false;
+    }
     bool exists = g_origFileExists(baseFs, pFileName, pPathID);
     if (!exists) {
         NegCacheStore(h1, h2, pidH, len, nowMs);

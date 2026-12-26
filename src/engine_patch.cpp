@@ -2,6 +2,7 @@
 #include "frame_profile.h"
 #include "gc_pacing.h"
 #include "read_ahead.h"
+#include "fastboot_v4.h"
 #include "asset_crc.h"
 #include "lua_ahead.h"
 #include "lua_stage.h"
@@ -137,7 +138,10 @@ void FastBoot_StartPrewarmAsync() {
     if (g_prewarmStarted.exchange(true)) return;
 
     DWORD_PTR eMask = g_prewarmECoreMask;
-    std::thread([eMask]() {
+    const bool v4=g_cfg.fastboot_v4;
+    boot4::recording=v4;
+    std::thread([eMask,v4]() {
+        try {
         LARGE_INTEGER freq{}, t0{}, t1{};
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
@@ -156,14 +160,50 @@ void FastBoot_StartPrewarmAsync() {
             if (pos != std::wstring::npos) steamAppsDir.resize(pos);
         }
 
-        const auto jobs=ahead::bootPlan(rootDir);
+        auto jobs=ahead::bootPlan(rootDir);
+        unsigned workers=6;
+        uint64_t fontBytes=0;
+        if (v4) {
+            SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
+            if (eMask) SetThreadAffinityMask(GetCurrentThread(),eMask);
+            boot4::Plan plan(rootDir);
+            LARGE_INTEGER begin{},end{};
+            QueryPerformanceCounter(&begin);
+            plan.list("resource/",L"*.ttf");
+            plan.list("resource/fonts/",L"*.ttf");
+            plan.list("resource/fonts/",L"*.otf");
+            ahead::Reader reader;
+            auto active=[] {return boot4::recording.load() && !FastJoin_IsInProgress();};
+            for (auto& f:plan.jobs) fontBytes+=reader.read(f.path,0,f.bytes,active);
+            QueryPerformanceCounter(&end);
+            const double latency=1000.*(end.QuadPart-begin.QuadPart)/freq.QuadPart;
+            workers=boot4::parallelism(latency,std::thread::hardware_concurrency());
+            const auto fonts=plan.jobs.size();
+            plan.jobs.clear();
+            plan.load(win64Dir);
+            const auto learned=plan.jobs.size();
+            plan.list("resource/",L"*.res");
+            plan.list("resource/localization/en/",L"*.properties");
+            const auto loose=plan.jobs.size();
+            // Cluster adjacent archive reads after the early binary headers.
+            size_t entries=0;
+            if (boot4::plain(plan.base))
+                entries+=boot4::archiveJobs(plan.base+L"\\garrysmod",plan.packed,plan.jobs,plan.remaining);
+            if (boot4::plain(rootDir+L"\\sourceengine"))
+                for (auto stem:{L"hl2_misc",L"hl2_textures",L"content_hl2",L"content_cstrike"})
+                    entries+=boot4::archiveJobs(rootDir+L"\\sourceengine\\"+stem,plan.packed,plan.jobs,plan.remaining);
+            auto tail=std::find_if(jobs.begin(),jobs.end(),[](auto& job){return job.offset>0;});
+            jobs.insert(tail,plan.jobs.begin(),plan.jobs.end());
+            TurboLog("FastBoot v4 | fonts=%zu (%.1f ms) history=%zu loose=%zu packed=%zu spans=%zu workers=%u",
+                     fonts,latency,learned,loose,entries,plan.jobs.size()-loose,workers);
+        }
         std::atomic<size_t> nextIdx{0};
-        std::atomic<uint64_t> totalBytes{0};
-        const int kWorkers=ahead::workers(6,[&]() {
+        std::atomic<uint64_t> totalBytes{fontBytes};
+        const int kWorkers=ahead::workers(workers,[&]() {
             SetThreadPriority(GetCurrentThread(),THREAD_PRIORITY_BELOW_NORMAL);
             if (eMask) SetThreadAffinityMask(GetCurrentThread(),eMask);
             ahead::Reader reader;
-            auto active=[] { return !FastJoin_IsInProgress(); };
+            auto active=[v4] { return (!v4 || boot4::recording.load()) && !FastJoin_IsInProgress(); };
             while (active()) {
                 size_t i=nextIdx.fetch_add(1,std::memory_order_relaxed);
                 if (i>=jobs.size()) break;
@@ -212,6 +252,7 @@ void FastBoot_StartPrewarmAsync() {
             }
             TurboLog("FastBoot v3: Wave-2 IDLE pre-warmed %u local Workshop GMA headers.", gmaCount);
         }
+        } catch (...) { TurboLog("FastBoot | prefetch unavailable"); }
     }).detach();
 }
 
@@ -3442,6 +3483,7 @@ static void HookLuaInterfaceVTable(void* pLuaIface) {
 static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, bool renew) {
     void* iface = g_origCreateLuaInterface(pLuaShared, stateType, renew);
     if (iface) {
+        if (stateType == 2) boot4::finish();
         if (g_cfg.boot_profiler && stateType == 2) BootMark(bootMenu);
         TurboLog("LuaJIT Turbo: CreateLuaInterface(type=%u, renew=%d) -> %p", stateType, renew ? 1 : 0, iface);
         if (stateType == 0) {
@@ -4110,6 +4152,12 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         FileSystemTurbo_TryHook();
         ServerBrowserTurbo_TryHook();
 
+        if (boot4::recording && (GetTickCount64()-startMs>30000 || FastJoin_IsInProgress()))
+            boot4::finish();
+        if (boot4::pending.exchange(false)) {
+            try { TurboLog("FastBoot v4 | recorded=%zu lookup hits=%u",boot4::save(g_moduleDir),boot4::hits.load()); }
+            catch (...) { TurboLog("FastBoot v4 | manifest unavailable"); }
+        }
         if (joinplan::recorder.ready()) {
             try {
                 if (!joinplan::recorder.flush(joinplan::historyPath(joinplan::gameRoot(g_moduleDir))))
@@ -4274,8 +4322,8 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.1] Active | FastBoot v3: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
-            bootSec, dxvkSec,
+            "[GModTurbo v6.1] Active | FastBoot v%d: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            g_cfg.fastboot_v4 && g_cfg.enable_fast_boot ? 4 : 3, bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
             g_stats.prewarm_ms.load(std::memory_order_relaxed),

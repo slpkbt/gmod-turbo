@@ -191,6 +191,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive), Extreme (absurd max CPU FPS)\n"
         "Preset=Quality\n\n"
         "[FastBoot]\n"
+        "FastBootV4=1\n"
         "BootProfiler=0\n"
         "EnablePageCachePrewarm=1\n"
         "EnableAsyncAssetLoad=1\n"
@@ -373,6 +374,7 @@ void TurboLoadConfig() {
     g_cfg.server_browser_prewarm      = ini.GetBool("ServerBrowser", "PrewarmOnBoot", true);
     g_cfg.server_browser_threads      = std::clamp(ini.GetInt("ServerBrowser", "QueryThreads", 0), 0, 16);
 
+    g_cfg.fastboot_v4 = ini.GetBool("FastBoot", "FastBootV4", true);
     g_cfg.boot_profiler = ini.GetBool("FastBoot", "BootProfiler", false);
     g_cfg.enable_fast_boot            = ini.GetBool("FastBoot",  "EnablePageCachePrewarm", true);
     g_cfg.enable_async_asset_load     = ini.GetBool("FastBoot",  "EnableAsyncAssetLoad", true);

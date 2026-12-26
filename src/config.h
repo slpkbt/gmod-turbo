@@ -101,6 +101,7 @@ struct TurboConfig {
     bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)
     bool enable_font_dedup = true;        // v4.4 C++ SetFontGlyphSet + Lua surface.CreateFont deduplicator
     bool enable_hud_rt_cache = false;     // v6.0 Optional 60Hz Offscreen RT 2D HUD Compositor (live F11 toggle!)
+    bool fastboot_v4 = true;
     bool boot_profiler = false;
     bool enable_spike_catcher = true;     // v6.1 Hitch-triggered main-thread stack sampler (logs native + Lua culprit of every frame >= SpikeThresholdMs)
     int  spike_threshold_ms = 25;         // v6.1 Spike Catcher frame-time threshold
