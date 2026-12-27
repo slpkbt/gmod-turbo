@@ -1250,6 +1250,34 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
     }
 }
 
+// Optional snapshot from scripts/local_lan.py. Never persist it in the Internet cache.
+static bool ReadLocalServer(ParsedServer& out) {
+    HANDLE mapping = OpenFileMappingW(FILE_MAP_READ, FALSE, L"Local\\GModTurbo_LocalA2S_v1");
+    if (!mapping) return false;
+    auto* view = static_cast<const uint8_t*>(MapViewOfFile(mapping, FILE_MAP_READ, 0, 0, 4096));
+    CloseHandle(mapping);
+    if (!view) return false;
+    uint8_t packet[4096];
+    std::memcpy(packet, view, sizeof(packet));
+    MemoryBarrier();
+    const bool stable = std::memcmp(packet, view, 8) == 0;
+    UnmapViewOfFile(view);
+    uint64_t tick;
+    uint32_t ip;
+    uint16_t port, size;
+    std::memcpy(&tick, packet, 8);
+    std::memcpy(&ip, packet + 8, 4);
+    std::memcpy(&port, packet + 12, 2);
+    std::memcpy(&size, packet + 14, 2);
+    if (!stable || !tick || GetTickCount64() - tick > 3500 || size > 4080 ||
+        port < 27015 || port > 27025) return false;
+    auto local = ListAlternativeIpv4Interfaces(0);
+    if (ip != htonl(INADDR_LOOPBACK) && std::find(local.begin(), local.end(), ip) == local.end()) return false;
+    if (!ParseA2SInfoPacket(packet + 16, size, ip, port, 1, out) || out.gamePort != port) return false;
+    out.catMask = CAT_LAN;
+    return true;
+}
+
 static void LaunchPingJob(uint16_t queryCat, bool isPrewarm) {
     if (!g_cfg.enable_server_browser_turbo) return;
 
@@ -1307,6 +1335,12 @@ static void LaunchPingJob(uint16_t queryCat, bool isPrewarm) {
 
     bool isLan = (queryCat == CAT_LAN);
     if (isLan) {
+        ParsedServer localServer{};
+        if (ReadLocalServer(localServer)) {
+            TurboLog("LAN: fresh local SRCDS reply %s", localServer.address.c_str());
+            std::lock_guard<std::mutex> lk(g_srvMtx);
+            g_readyQueue.push_back(std::move(localServer));
+        }
         std::unordered_set<uint64_t> known;
         for (const auto& t : targets) known.insert(MakeAddrKey(t.ipNet, t.portHost));
         for (uint32_t ip : ListAlternativeIpv4Interfaces(0)) {
