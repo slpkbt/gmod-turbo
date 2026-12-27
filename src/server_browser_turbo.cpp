@@ -1193,12 +1193,23 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
         TurboLog("ServerBrowserTurbo: Multi-thread (%uT) A2S_INFO finished %u/%zu live servers in %.0f ms (sent=%u err=%u/%d chall=%u ok49=%u fail=%u split=%u rst=%u bind=%s pps=%u).",
                  workersN, got, ctx.targets.size(), totalMs, sent, serr, lerr, chall, ok49, pfail, split, rst, IpNetToStr(chosenBindIp).c_str(), chosenPps);
 
-        if (sent >= 100 && got * 8 < sent) {
+        // With split tunneling the game and SRCDS can see different adapters.
+        // A broadcast-only LAN search has sent == 0 even when it ran normally.
+        if (lanBcast && got == 0 && !g_pingStop.load(std::memory_order_relaxed) &&
+            g_queryGen.load(std::memory_order_acquire) == gen) {
+            // Retry discovery without replaying stale addresses or changing Internet routing.
+            TurboLog("ServerBrowserTurbo: Empty LAN search, retrying broadcast via helper.");
+            RunHelperSweep({}, gen, queryCat, false, true, 2, 400);
+            if (g_queryGen.load(std::memory_order_acquire) == gen) {
+                std::lock_guard<std::mutex> lk(g_srvMtx);
+                SaveServerCacheLocked();
+            }
+        } else if (!lanBcast && sent >= 100 && got * 8 < sent) {
             {
                 std::lock_guard<std::mutex> lk(g_routeCacheMtx);
                 g_cachedRouteTick = 0;
             }
-            if (!lanBcast && !g_pingStop.load(std::memory_order_relaxed) &&
+            if (!g_pingStop.load(std::memory_order_relaxed) &&
                 g_queryGen.load(std::memory_order_relaxed) == gen) {
                 auto fbSample = BuildRouteProbeSample(ctx.targets, 24, std::min<size_t>(48, ctx.targets.size() / 4));
                 uint32_t fbHits = ProbeHelperSample(fbSample, fbSample.size(), gen);
@@ -2181,6 +2192,8 @@ local function RunSteamQueryPhase(catSafe, idSafe, isPhase2)
         end,
         CallbackFailed = function(address)
             if stopFlags[catSafe] or seenMap[address] then return not stopFlags[catSafe] end
+            -- A placeholder would mask the later LAN helper reply in seenMap.
+            if catSafe == "lan" then return true end
             if fnEnqueueFailed and fnEnqueueFailed(address, catSafe) then
                 return not stopFlags[catSafe]
             end
