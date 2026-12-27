@@ -1199,9 +1199,16 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
             g_queryGen.load(std::memory_order_acquire) == gen) {
             // Retry discovery without replaying stale addresses or changing Internet routing.
             TurboLog("ServerBrowserTurbo: Empty LAN search, retrying broadcast via helper.");
-            RunHelperSweep({}, gen, queryCat, false, true, 2, 400);
+            // A split-tunnel adapter may receive unicast but no broadcasts.
+            std::vector<CachedServerEntry> local;
+            for (uint32_t ip : ListAlternativeIpv4Interfaces(0)) {
+                for (uint16_t port = 27015; port <= 27025; ++port)
+                    local.push_back({ip, port, 0, CAT_LAN, port});
+            }
+            RunHelperSweep(local, gen, queryCat, false, true, 2, 400);
             if (g_queryGen.load(std::memory_order_acquire) == gen) {
                 std::lock_guard<std::mutex> lk(g_srvMtx);
+                TurboLog("LAN: helper finished, local endpoints=%zu, queued=%zu", local.size(), g_readyQueue.size());
                 SaveServerCacheLocked();
             }
         } else if (!lanBcast && sent >= 100 && got * 8 < sent) {
@@ -1299,6 +1306,15 @@ static void LaunchPingJob(uint16_t queryCat, bool isPrewarm) {
     }
 
     bool isLan = (queryCat == CAT_LAN);
+    if (isLan) {
+        std::unordered_set<uint64_t> known;
+        for (const auto& t : targets) known.insert(MakeAddrKey(t.ipNet, t.portHost));
+        for (uint32_t ip : ListAlternativeIpv4Interfaces(0)) {
+            for (uint16_t port = 27015; port <= 27025; ++port)
+                if (known.insert(MakeAddrKey(ip, port)).second)
+                    targets.push_back({ip, port, 0, CAT_LAN, port});
+        }
+    }
     if (targets.empty() && !isLan) return;
 
     uint32_t gen = g_queryGen.fetch_add(1, std::memory_order_acq_rel) + 1;
@@ -1731,6 +1747,7 @@ static int Lua_DrainTurboServers(void* L) {
     l_createtable(L, static_cast<int>(batch.size()), 0);
     for (int i = 0; i < static_cast<int>(batch.size()); ++i) {
         const ParsedServer& s = batch[i];
+        if (s.catMask & CAT_LAN) TurboLog("LAN: menu drain %s %s %s", s.address.c_str(), s.gm.c_str(), s.map.c_str());
         l_createtable(L, 16, 0);
         l_pushinteger(L, s.ping);               l_rawseti(L, -2, 1);
         l_pushstring (L, s.name.c_str());       l_rawseti(L, -2, 2);
@@ -1888,8 +1905,14 @@ static int Lua_EnqueueFailedAddress(void* L) {
     return 1;
 }
 
+static int Lua_LanTrace(void* L) {
+    const char* msg = l_tolstring(L, 1, nullptr);
+    if (msg) TurboLog("LAN: %.160s", msg);
+    return 0;
+}
+
 static const char* kMenuLuaBootstrap = R"LUA(
-local fnStart, fnStop, fnRecord, fnDrain, fnEnabled, fnOnConnect, fnFastJoin, fnProbeStart, fnProbePoll, fnNeedPhase2, fnCacheCount, fnEnqueueFailed = ...
+local fnStart, fnStop, fnRecord, fnDrain, fnEnabled, fnOnConnect, fnFastJoin, fnProbeStart, fnProbePoll, fnNeedPhase2, fnCacheCount, fnEnqueueFailed, lanTrace, lanTest = ...
 if not GetServers or not pnlMainMenu or not serverlist then return end
 
 -- ============================================================================
@@ -2147,7 +2170,11 @@ local function EnqueueServer(cat, id, ping, name, desc, map, players, maxplayers
         bl = (IsServerBlacklisted(address, name, desc, gm, map) ~= nil)
         blCache[address] = bl
     end
-    if bl then return end
+    if bl then
+        if cat == "lan" then lanTrace("filtered by menu blacklist") end
+        return
+    end
+    if cat == "lan" then lanTrace("enqueue " .. address) end
 
     local isFav = serverlist.IsServerFavorite(address) and "true" or "false"
     local passStr = (pass == true or pass == "1" or pass == "true") and "1" or "0"
@@ -2164,6 +2191,32 @@ local function EnqueueServer(cat, id, ping, name, desc, map, players, maxplayers
     if batchCount >= 150 then
         FlushBatch(true)
     end
+end
+
+if lanTest then
+    _G.GModTurboLanTrace = lanTrace
+    timer.Simple(3, function()
+        if not IsValid(pnlMainMenu) then return end
+        pnlMainMenu:Call([[
+            (function(){
+                location.hash = "#/servers/";
+                var tries=0, t=setInterval(function(){
+                    if (++tries>40) {clearInterval(t);return;}
+                    if (!window.Scope || !Scope.SwitchType) return;
+                    clearInterval(t);
+                    Scope.SwitchType("lan");
+                    UpdateDigest(RootScope, 10);
+                    [2000,5000,9000].forEach(function(delay){
+                        setTimeout(function(){
+                            var rows=Array.from(document.querySelectorAll('.gamemode .name')).filter(function(e){return e.getClientRects().length>0;});
+                            var dark=rows.some(function(e){return /darkrp/i.test(e.textContent);});
+                            lua.Run("GModTurboLanTrace( %s )", "tab="+RootScope.ServerType+" count="+RootScope.ServerCount.lan+" visible="+rows.length+" DarkRP="+dark);
+                        },delay);
+                    });
+                },150);
+            })();
+        ]])
+    end)
 end
 
 local origGetServers    = GetServers
@@ -2466,7 +2519,9 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
         l_pushcclosure(pMenuLuaState, &Lua_NeedsPhase2Discovery, 0);
         l_pushcclosure(pMenuLuaState, &Lua_GetCacheCount,        0);
         l_pushcclosure(pMenuLuaState, &Lua_EnqueueFailedAddress, 0);
-        if (l_pcall(pMenuLuaState, 12, 0, 0) == 0) {
+        l_pushcclosure(pMenuLuaState, &Lua_LanTrace, 0);
+        l_pushboolean(pMenuLuaState, wcsstr(GetCommandLineW(), L"-turbolantest") != nullptr);
+        if (l_pcall(pMenuLuaState, 14, 0, 0) == 0) {
             TurboLog("ServerBrowserTurbo v6.3: Paced 6-8T UDP A2S pool + SIO_UDP_CONNRESET fix + anti-contention Steam deferral + O(1) JS batcher ready.");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
