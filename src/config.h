@@ -96,6 +96,7 @@ struct TurboConfig {
     bool enable_parallel_lua_unpack = true; // v4.4 Parallel Speculative LZMA unpack for GModDataPack Starting Lua (6-8 threads)
     bool enable_sqlite_wal = true;        // v4.4 SQLite WAL + 64MB mmap for cl.db/mn.db/sv.db (kills inventory/addon sql.Query microstutters)
     bool enable_fastdl_parallel = true;   // v4.4 8-thread WinHTTP keep-alive FastDL pre-downloader (sv_downloadurl)
+    bool modernConsole = true;
     bool enable_console_dedup = true;     // v4.4 GameUI CConsolePanel spam deduplicator (kills RichText console stutters)
     bool enable_postspawn_prewarm = true; // v4.4 Post-spawn E-core prewarmer for mounted GMAs, weapons audio & spawnicons
     bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)

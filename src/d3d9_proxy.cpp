@@ -1,4 +1,5 @@
 #include "config.h"
+#include "console.h"
 #include "frame_profile.h"
 #include "material_commands.h"
 #include <d3d9.h>
@@ -231,6 +232,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "EnableSqliteWAL=1\n"
         "EnableSpawnIconThrottle=1\n"
         "EnableFontDedup=1\n"
+        "ModernConsole=1\n"
         "EnableConsoleDedup=1\n"
         "EnableHudRtCache=0\n"
         "EnableSpikeCatcher=1\n"
@@ -328,6 +330,7 @@ void TurboLoadConfig() {
     g_cfg.enable_sqlite_wal           = ini.GetBool("DeepTurbo", "EnableSqliteWAL", true);
     g_cfg.enable_spawnicon_throttle   = ini.GetBool("DeepTurbo", "EnableSpawnIconThrottle", true);
     g_cfg.enable_font_dedup           = ini.GetBool("DeepTurbo", "EnableFontDedup", true);
+    g_cfg.modernConsole = ini.GetBool("DeepTurbo", "ModernConsole", true);
     g_cfg.enable_console_dedup        = ini.GetBool("DeepTurbo", "EnableConsoleDedup", true);
     g_cfg.enable_hud_rt_cache         = ini.GetBool("DeepTurbo", "EnableHudRtCache", false);
     g_cfg.enable_spike_catcher        = ini.GetBool("DeepTurbo", "EnableSpikeCatcher", true);
@@ -458,6 +461,7 @@ void TurboSaveConfig() {
     wBool(L"DeepTurbo", L"EnableSqliteWAL",        g_cfg.enable_sqlite_wal);
     wBool(L"DeepTurbo", L"EnableSpawnIconThrottle",g_cfg.enable_spawnicon_throttle);
     wBool(L"DeepTurbo", L"EnableFontDedup",        g_cfg.enable_font_dedup);
+    wBool(L"DeepTurbo", L"ModernConsole", g_cfg.modernConsole);
     wBool(L"DeepTurbo", L"EnableConsoleDedup",     g_cfg.enable_console_dedup);
     wBool(L"DeepTurbo", L"EnableHudRtCache",       g_cfg.enable_hud_rt_cache);
 
@@ -917,6 +921,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
+    if (g_cfg.modernConsole) console::attach(g_deviceFocusHwnd);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
@@ -928,6 +933,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
+    if (g_cfg.modernConsole) console::attach(g_deviceFocusHwnd);
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);

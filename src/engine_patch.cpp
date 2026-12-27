@@ -1,4 +1,5 @@
 #include "config.h"
+#include "console.h"
 #include "frame_profile.h"
 #include "gc_pacing.h"
 #include "read_ahead.h"
@@ -3206,6 +3207,46 @@ static void TryRunPostSpawnExtras(void* L) {
     }
 }
 
+// Pass input as data. Addons own their argument completion callbacks.
+static std::string consoleArguments(void* iface, const char* query) {
+    if (!iface || !g_pushString || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring ||
+        !g_lua_pcall || !g_lua_tolstring) return {};
+    void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(iface) + 8);
+    if (!L) return {};
+    int top = g_lua_gettop(L);
+    std::string result;
+    if (!g_luaL_loadstring(L, R"lua(
+        local cmd, rest = (...):match("^(%S+)(%s.*)$")
+        if not cmd or not concommand then return end
+        local args = {}
+        for word in rest:gmatch("%S+") do args[#args+1] = word end
+        local options = concommand.AutoComplete(cmd, rest, args)
+        if not options and file and file.Find then
+            local map = cmd == "map" or cmd == "changelevel"
+            if (map or cmd == "exec") and not rest:find("[/\\:*?]") and not rest:find("..", 1, true) then
+                local prefix = rest:match("^%s*(.*)$")
+                local mask = map and "maps/*.bsp" or "cfg/*.cfg"
+                options = {}
+                for _, name in ipairs(file.Find(mask, "GAME") or {}) do
+                    if name:sub(1,#prefix):lower() == prefix:lower() then
+                        options[#options+1] = cmd .. " " .. (map and name:sub(1,-5) or name)
+                        if #options == 32 then break end
+                    end
+                end
+            end
+        end
+        if type(options) == "table" then return table.concat(options, "\n", 1, math.min(#options, 32)) end
+    )lua")) {
+        g_pushString(L, query);
+        if (!g_lua_pcall(L, 1, 1, 0)) {
+            const char* value = g_lua_tolstring(L, -1, nullptr);
+            if (value) result = value;
+        }
+    }
+    g_lua_settop(L, top);
+    return result;
+}
+
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     // v6.1 Spike Catcher: mark the main-thread frame boundary (client state Cycle runs once per frame)
     if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
@@ -3227,6 +3268,9 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     const auto cycleStart=world && pLuaIface==g_clientLuaIface.load() && g_cfg.enable_spike_catcher
         ? g_spkFrameStartQpc.load() : 0;
     { frame::Scope timer(frame::Cycle); g_origLuaInterfaceCycle(pLuaIface); }
+    if (g_cfg.modernConsole && pLuaIface &&
+        (pLuaIface == g_menuLuaIface.load() || pLuaIface == g_clientLuaIface.load()))
+        console::cycle(pLuaIface, pLuaIface == g_clientLuaIface.load(), consoleArguments);
     if (world && cycleStart>=world && g_qpcFreq.QuadPart>0 && cycleStart-world<6*g_qpcFreq.QuadPart) {
         LARGE_INTEGER end{};
         QueryPerformanceCounter(&end);
