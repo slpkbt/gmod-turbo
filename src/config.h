@@ -79,6 +79,7 @@ struct TurboConfig {
 
     // v6.2 Multi-Threaded Server Browser Turbo (All Categories + Parallel UDP A2S_INFO + Menu JS Batcher)
     bool enable_server_browser_turbo = true;
+    bool server_browser_game_route_only = false;
     bool server_browser_populated_first = true;
     bool server_browser_prewarm = true;
     int  server_browser_threads = 0; // 0 = auto (8..16 parallel UDP sockets/workers)

@@ -273,6 +273,7 @@ static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
         "NetMaxRoutable=1180\n\n"
         "[ServerBrowser]\n"
         "EnableServerBrowserTurbo=1\n"
+        "GameRouteOnly=0\n"
         "PopulatedFirst=1\n"
         "PrewarmOnBoot=1\n"
         "QueryThreads=0\n\n"
@@ -373,6 +374,7 @@ void TurboLoadConfig() {
     g_cfg.net_maxroutable             = std::clamp(ini.GetInt("Network", "NetMaxRoutable", 1180), 576, 1260);
 
     g_cfg.enable_server_browser_turbo = ini.GetBool("ServerBrowser", "EnableServerBrowserTurbo", true);
+    g_cfg.server_browser_game_route_only = ini.GetBool("ServerBrowser", "GameRouteOnly", false);
     g_cfg.server_browser_populated_first = ini.GetBool("ServerBrowser", "PopulatedFirst", true);
     g_cfg.server_browser_prewarm      = ini.GetBool("ServerBrowser", "PrewarmOnBoot", true);
     g_cfg.server_browser_threads      = std::clamp(ini.GetInt("ServerBrowser", "QueryThreads", 0), 0, 16);
@@ -471,6 +473,7 @@ void TurboSaveConfig() {
     wBool(L"Workshop",  L"ShowLoadingHUD",         g_cfg.show_loading_hud);
     wBool(L"Network",   L"EnableAsyncLuaCache",    g_cfg.enable_async_lua_cache);
     wBool(L"ServerBrowser", L"EnableServerBrowserTurbo", g_cfg.enable_server_browser_turbo);
+    wBool(L"ServerBrowser", L"GameRouteOnly", g_cfg.server_browser_game_route_only);
     wBool(L"ServerBrowser", L"PopulatedFirst",           g_cfg.server_browser_populated_first);
     wBool(L"ServerBrowser", L"PrewarmOnBoot",            g_cfg.server_browser_prewarm);
 

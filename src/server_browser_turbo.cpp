@@ -357,7 +357,10 @@ static uint32_t ProbeUdpRouteSample(const std::vector<CachedServerEntry>& target
             }
         }
 
-        if (sentIdx >= count && (elapsed >= 320.0 || hits >= count)) break;
+        // Fast routes finish early. A congested tunnel can take >320 ms even
+        // for the first challenge, especially after a network change.
+        if (sentIdx >= count && (hits >= count || elapsed >= 1000.0 ||
+            (elapsed >= 320.0 && hits >= 8))) break;
         WSAPOLLFD pfd{sock, POLLRDNORM, 0};
         WSAPoll(&pfd, 1, 2);
     }
@@ -545,6 +548,7 @@ static void HelperReaderProc(HANDLE hOutRd) {
 }
 
 static bool EnsureHelperStarted() {
+    if (g_cfg.server_browser_game_route_only) return false;
     if (g_helperAlive.load(std::memory_order_acquire)) return true;
 
     std::lock_guard<std::mutex> lk(g_helperMtx);
@@ -764,8 +768,8 @@ static void UdpWorkerProc(SweepContext* ctx, uint32_t workerId) {
 
     static constexpr size_t kMaxInFlightPerWorker = 160;
     static constexpr size_t kChunkSize            = 8;
-    static constexpr double kRetryAfterMs         = 200.0;
-    static constexpr double kTimeoutMs            = 640.0;
+    const double kRetryAfterMs = ctx->bindIpNet ? 450.0 : 200.0;
+    const double kTimeoutMs = ctx->bindIpNet ? 1800.0 : 640.0;
 
     std::unordered_map<uint64_t, InFlightQuery> inFlight;
     inFlight.reserve(kMaxInFlightPerWorker * 2);
@@ -1043,7 +1047,12 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
     uint32_t chosenBindIp = 0;
     uint32_t chosenPps    = 3500;
     bool     useHelper    = false;
-    if (!lanBcast && ctx.targets.size() >= 32) {
+    if (g_cfg.server_browser_game_route_only) {
+        // Respect app-based routing. Never probe or retry via a separate process.
+        chosenPps = lanBcast ? 3500 : 350;
+        TurboLog("ServerBrowserTurbo: GameRouteOnly, default=%s, helper disabled",
+                 IpNetToStr(DetectDefaultUdpLocalIp()).c_str());
+    } else if (!lanBcast && ctx.targets.size() >= 32) {
         bool haveCachedRoute = false;
         {
             std::lock_guard<std::mutex> lk(g_routeCacheMtx);
@@ -1071,16 +1080,27 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
             std::string altSummary = "none";
 
             if (defHits < 8) {
-                auto alts = ListAlternativeIpv4Interfaces(defIp);
-                for (uint32_t altIp : alts) {
-                    if (g_pingStop.load(std::memory_order_relaxed) ||
-                        g_queryGen.load(std::memory_order_relaxed) != gen) {
-                        break;
-                    }
-                    int berr = 0;
-                    uint32_t altHits = ProbeUdpRouteSample(probeSample, probeSample.size(), altIp, gen, ctx.invFreqMs, &berr);
-                    altSummary = IpNetToStr(altIp) + "(" + std::to_string(altHits) + "/" + std::to_string(probeSample.size());
-                    if (berr) altSummary += ",err=" + std::to_string(berr);
+                // Explicit binding can succeed even on the default adapter
+                // when Windows sends unbound sockets through a different route.
+                auto alts = ListAlternativeIpv4Interfaces(0);
+                std::vector<uint32_t> hits(alts.size());
+                std::vector<int> errors(alts.size());
+                std::vector<std::jthread> probes;
+                const size_t workers = std::min<size_t>(4, alts.size());
+                for (size_t w = 0; w < workers; ++w) {
+                    probes.emplace_back([&, w]() {
+                        for (size_t i = w; i < alts.size(); i += workers)
+                            hits[i] = ProbeUdpRouteSample(probeSample, probeSample.size(),
+                                alts[i], gen, ctx.invFreqMs, &errors[i]);
+                    });
+                }
+                for (auto& probe : probes) probe.join();
+                for (size_t i = 0; i < alts.size(); ++i) {
+                    const auto altIp = alts[i], altHits = hits[i];
+                    if (!i) altSummary.clear();
+                    else altSummary += ",";
+                    altSummary += IpNetToStr(altIp) + "(" + std::to_string(altHits) + "/" + std::to_string(probeSample.size());
+                    if (errors[i]) altSummary += ",err=" + std::to_string(errors[i]);
                     altSummary += ")";
                     if (altHits > bestHits) {
                         bestHits = altHits;
@@ -1098,7 +1118,7 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
             }
 
             chosenBindIp = bestBind;
-            if (useHelper) {
+            if (useHelper || chosenBindIp != 0) {
                 // Keep VPN/tun2socks UDP flow & packet rates in the sweet spot (400pps / 2W = ~2150/3000 cleanly without NAT choke)
                 if (bestHits >= 12)      chosenPps = 400;
                 else if (bestHits >= 5)  chosenPps = 280;
@@ -1195,6 +1215,7 @@ static void RunSweepCoordinator(std::vector<CachedServerEntry> targets, uint32_t
 
         // With split tunneling the game and SRCDS can see different adapters.
         // A broadcast-only LAN search has sent == 0 even when it ran normally.
+        if (g_cfg.server_browser_game_route_only) return;
         if (lanBcast && got == 0 && !g_pingStop.load(std::memory_order_relaxed) &&
             g_queryGen.load(std::memory_order_acquire) == gen) {
             // Retry discovery without replaying stale addresses or changing Internet routing.
