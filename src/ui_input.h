@@ -134,8 +134,13 @@ struct Input {
             }
         if(ctrl) {
             for(int key:{'F','L'})if(edge(key))u.key(key,true,shift);
-        } else if(u.typing) {
+        } else if(u.typing || u.entering) {
             if(edge(VK_BACK))u.edit(VK_BACK);
+            if(u.entering) {
+                for(int vk=VK_NUMPAD0;vk<=VK_NUMPAD9;++vk)
+                    if(edge(vk))u.edit(wchar_t(L'0'+vk-VK_NUMPAD0));
+                if(edge(VK_SUBTRACT))u.edit(L'-');
+            }
             HKL layout=GetKeyboardLayout(GetWindowThreadProcessId(h,nullptr));
             for(int vk='0';vk<=VK_OEM_7;vk++) {
                 if(!((vk>='0' && vk<='9') || (vk>='A' && vk<='Z') ||

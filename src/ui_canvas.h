@@ -179,7 +179,7 @@ struct Canvas {
 };
 
 enum class Icon { Home, Layers, Screen, Chip, Rocket, Network, Tune, Search, Cross, Prev, Next,
-                  Check, Download, Upload, Undo, Arrow, Bolt, Sound, Pause, Clock, Pulse, Cube };
+                  Check, Download, Upload, Undo, Arrow, Bolt, Sound, Pause, Clock, Pulse, Cube, Code };
 inline void icon(Canvas& c, Icon i,int x,int y,uint32_t color) {
     auto d=[&](int a,int b,int m,int n){c.segment(x+a,y+b,x+m,y+n,color);};
     auto path=[&](std::initializer_list<POINT> points) {
@@ -231,6 +231,8 @@ inline void icon(Canvas& c, Icon i,int x,int y,uint32_t color) {
     case Icon::Sound:path({{2,7},{6,7},{11,3},{11,17},{6,13},{2,13},{2,7}});path({{15,6},{18,10},{15,14}});break;
     case Icon::Pause:d(6,4,6,16);d(14,4,14,16);break;
     case Icon::Pulse:path({{1,11},{5,11},{8,3},{12,17},{15,9},{19,9}});break;
+    case Icon::Code:
+        path({{6,5},{1,10},{6,15}});d(8,18,12,2);path({{14,5},{19,10},{14,15}});break;
     case Icon::Cube:path({{2,6},{10,1},{18,6},{18,14},{10,19},{2,14},{2,6},{10,11},{18,6}});d(10,11,10,19);break;
     }
 }

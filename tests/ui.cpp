@@ -52,7 +52,7 @@ void telemetry(ui::History& stream) {
     g_stats.last_avg_fps=142;
     g_stats.last_low1_fps=98;
     g_stats.fastjoin_last_sec=9.41;
-    g_stats.dxvk_active=true;
+    g_stats.dxvk_active=g_cfg.use_dxvk;
     stream={};
     for(int i=0;i<100;++i) stream.append(7.f+std::cos(float(i)*.18f)*1.3f+(i*13%17)*.085f+
                                         (i==29?6.3f:i==74?4.15f:0.f));
@@ -165,7 +165,7 @@ void actions() {
     CHECK(u.page==Search && u.query[0]==L'я');
     for(int i=0;i<10000;i++)in.send({WM_CHAR,L'x',false,false});
     CHECK(in.write-in.read==64);
-    in.drain(u,l,1920,1080,1280,720);CHECK(wcslen(u.query)==24);
+    in.drain(u,l,1920,1080,1280,720);CHECK(wcslen(u.query)==std::size(u.query)-1);
     u.key(VK_ESCAPE);u.key(VK_ESCAPE);CHECK(u.closing);
     ClickSound::Wave empty,quiet,loud,close;
     ClickSound::generate(empty,0,false);ClickSound::generate(quiet,5,false);
@@ -186,6 +186,117 @@ void actions() {
     u.activate(3);u.finish(true);CHECK(u.notice==Notice::FailedExport);
     std::wcscpy(g_moduleDir,real);
     std::puts("Keyboard, scaled mouse, profiles, confirmation, conflict, import/export/reset, errors, locale and PCM passed");
+}
+
+void catalog() {
+    using namespace ui;
+    Controls u;
+    auto find=[&](const wchar_t* key) -> const Entry& {
+        u.go(Overview);u.go(Search);
+        for(auto ch:std::wstring(key))u.edit(ch);
+        CHECK(u.count && !std::wcscmp(entries[u.list[0]].meta().key,key));
+        return entries[u.list[0]];
+    };
+    struct Field {BoolField toggle;IntField number;};
+    constexpr Field fields[]={
+#define BOOL_FIELD(section,key,id,policy) {&TurboConfig::id,nullptr},
+#define INT_FIELD(section,key,id,policy,lo,hi) {nullptr,&TurboConfig::id},
+#include "../src/settings.def"
+#undef INT_FIELD
+#undef BOOL_FIELD
+    };
+    CHECK(entryCount==std::size(fields)+3);
+    for(auto field:fields) {
+        int found=0;
+        for(auto& e:entries) {
+            if(field.toggle!=e.toggle || field.number!=e.number)continue;
+            ++found;
+            auto meta=e.meta();
+            CHECK(*meta.key && *meta.section && *e.title.en && *e.title.ru && *e.desc.en && *e.desc.ru);
+            CHECK(&find(meta.key)==&e);
+            u.go(e.page);
+            int seen=0;
+            for(int i=0;i<u.count;++i)seen+=(&entries[u.list[i]]==&e);
+            CHECK(seen==1);
+            if(slider(e)) {
+                int last=meta.lo;
+                for(int x=-5;x<=trackW+5;++x) {
+                    int v=valueFor(e,trackX+x);
+                    CHECK(v>=last && v<=meta.hi);
+                    CHECK(positionFor(e,v)>=0 && positionFor(e,v)<=trackW);
+                    last=v;
+                }
+                CHECK(valueFor(e,trackX)==meta.lo && last==meta.hi);
+            }
+        }
+        CHECK(found==1);
+    }
+    for(auto p:{TurboPreset::Balanced,TurboPreset::MaxFPS,TurboPreset::Custom,TurboPreset::Quality}) {
+        CHECK(TurboSelectPreset(p));
+        u.go(Active);CHECK(!u.conflicts && u.count==u.enabled);
+        for(auto& e:entries) {
+            if(p==TurboPreset::Quality && (e.flags&Visual))CHECK(!e.enabled(g_cfg) && e.customRequired(g_cfg));
+            if(e.flags&CustomOnly)CHECK(e.customRequired(g_cfg)==(p!=TurboPreset::Custom));
+        }
+    }
+    auto cfg=g_cfg;
+    cfg.enable_server_browser_turbo=cfg.modernConsole=cfg.enable_hotkeys=false;
+    CHECK(TurboApplyConfig(cfg));
+    const auto& dep=find(L"PopulatedFirst");
+    CHECK(!u.conflicts && dep.issue(g_cfg).status==Entry::Idle && !dep.active(g_cfg));
+    u.key(VK_RETURN,true);
+    CHECK(u.page==Network && entries[u.list[u.cursor]].toggle==&TurboConfig::enable_server_browser_turbo);
+    find(L"PopulatedFirst");
+    u.pointer(834,row(0).y+20,true,false);u.pointer(834,row(0).y+20,false,true);
+    CHECK(u.page==Network && entries[u.list[u.cursor]].toggle==&TurboConfig::enable_server_browser_turbo);
+    CHECK(g_cfg.server_browser_populated_first && !g_cfg.enable_server_browser_turbo);
+    find(L"EnableHotkeys");u.key(VK_RETURN);CHECK(g_cfg.enable_hotkeys);
+    u.key(VK_RETURN);CHECK(u.prompt==Prompt::Hotkeys);
+    u.key(VK_RETURN);CHECK(g_cfg.enable_hotkeys);
+    u.key(VK_RETURN);u.key(VK_RIGHT);u.key(VK_RETURN);CHECK(!g_cfg.enable_hotkeys);
+    CHECK(TurboResetConfig() && TurboSelectPreset(TurboPreset::Balanced));
+    find(L"ParallelProjection");u.key(VK_LEFT);
+    CHECK(g_cfg.parallel_projection==0 && u.conflicts==1);
+    u.go(Active);
+    CHECK(entries[u.list[0]].toggle==&TurboConfig::native_prop_commands);
+    u.pointer(892,562,true,false);u.pointer(892,562,false,true);
+    CHECK(u.page==Graphics && entries[u.list[u.cursor]].kind==Kind::Projection);
+    auto pos=u.cursor;
+    u.key('F',true);u.edit(L'Я');u.key(VK_ESCAPE);CHECK(u.page==Graphics && u.cursor==pos);
+    u.key(VK_RIGHT);CHECK(!u.conflicts && g_cfg.parallel_projection==1);
+    CHECK(TurboResetConfig());
+    const auto& trim=find(L"TrimMaterialUploads");
+    auto gfx=g_cfg;gfx.use_dxvk=true;
+    g_stats.dxvk_active=false;
+    CHECK(trim.issue(gfx).status==Entry::Idle);
+    g_stats.dxvk_active=true;
+    CHECK(trim.active(gfx));
+    gfx.enable_shader_const_cache=false;
+    CHECK(trim.issue(gfx).parent==&TurboConfig::enable_shader_const_cache && !trim.active(gfx));
+    g_stats.dxvk_active=g_cfg.use_dxvk;
+    find(L"ThreadPoolMaxThreads");
+    u.key(VK_RIGHT);CHECK(g_cfg.threadpool_max_threads==4 && TurboRestartPending());
+    u.key(VK_LEFT);CHECK(!g_cfg.threadpool_max_threads && !TurboRestartPending());
+    u.key(VK_RETURN);u.edit('2');u.key(VK_RETURN);CHECK(u.entering && u.invalid);
+    u.key(VK_ESCAPE);CHECK(!u.entering && !g_cfg.threadpool_max_threads);
+    find(L"NetRate");
+    auto epoch=g_configEpoch.load();
+    int y=row(0).y+24;
+    u.pointer(890,y,true,false);u.pointer(890,y,false,true);
+    CHECK(u.entering && u.drag==None);
+    for(auto ch:std::wstring(L"9999999"))u.edit(ch);
+    u.key(VK_RETURN);CHECK(u.entering && u.invalid && g_configEpoch.load()==epoch);
+    u.edit(VK_BACK);u.key(VK_RETURN);
+    CHECK(!u.entering && g_cfg.net_rate==999999 && g_configEpoch.load()==epoch+1);
+    CHECK(g_cfg.net_splitpacket_maxrate==524288 && TurboReloadConfig() && g_cfg.net_rate==999999);
+    find(L"FpsMax");u.key(VK_RETURN);u.edit('-');u.edit('2');u.key(VK_RETURN);
+    CHECK(g_cfg.fps_max==-2 && !TurboRestartPending());
+    CHECK(TurboResetConfig());
+    History h;
+    h.sample(100);h.sample(225);h.sample(350);h.sample(600);
+    CHECK(h.count==2 && h.duration()==.5f);
+    h.sample(3000);CHECK(h.count==0);
+    std::printf("Catalog: %zu schema fields, exact search, page reachability, dependencies, ranges, persistent numeric entry and F11 guard passed\n",std::size(fields));
 }
 
 void screens() {
@@ -214,7 +325,23 @@ void screens() {
     u.go(ui::Preferences);
     u.activate(4);capture(c,u,history,"import-ru");
     u.finish(false);
-    u.go(ui::Engine);u.move(11);capture(c,u,history,"engine-ru");
+    u.go(ui::Engine);u.move(10);capture(c,u,history,"engine-ru");
+    u.go(ui::Cpu);u.move(1);capture(c,u,history,"processor-ru");
+    u.go(ui::Lua);u.move(7);capture(c,u,history,"lua-ru");
+    u.go(ui::Network);u.move(13);u.key(VK_RETURN);
+    for(auto ch:std::wstring(L"1048576"))u.edit(ch);
+    capture(c,u,history,"exact-ru");
+    CHECK(TurboSelectPreset(TurboPreset::Balanced));
+    u.go(ui::Graphics);u.move(13);u.key(VK_LEFT);
+    u.go(ui::Active);capture(c,u,history,"conflict-ru",true);
+    CHECK(TurboResetConfig());locale(true);
+    auto cfg=g_cfg;
+    cfg.enable_server_browser_turbo=cfg.modernConsole=cfg.enable_hotkeys=cfg.log_stats=false;
+    CHECK(TurboApplyConfig(cfg));
+    u.go(ui::Overview);u.notice=ui::Notice::No;
+    history={};history.append(1.25f);history.append(1.05f);
+    capture(c,u,history,"overview-start-ru");
+    CHECK(TurboResetConfig());locale(true);
     u.go(ui::Active);capture(c,u,history,"enabled-ru");
     c.release();
 }
@@ -248,12 +375,17 @@ unsigned measureCopy() {
                         u.cursor=i;u.offset=i/ui::rows*ui::rows;
                         u.focus=true;
                         show();
+                        auto& e=ui::entries[u.list[i]];
+                        if(ui::slider(e)) {
+                            u.beginEntry();u.edit('9');u.invalid=true;show();
+                            u.key(VK_ESCAPE);
+                        }
                     }
                 } else show();
             }
             u.go(ui::Search);
-            for(int i=0;i<29;i++) u.edit(L'W');
-            CHECK(!u.count && wcslen(u.query)==24);
+            for(int i=0;i<69;i++) u.edit(L'W');
+            CHECK(!u.count && wcslen(u.query)==std::size(u.query)-1);
             show();
             u.go(ui::Preferences);
             for(int i=3;i<=5;i++) {
@@ -265,6 +397,7 @@ unsigned measureCopy() {
             u.notice=ui::Notice::No;
             u.go(ui::Graphics);
             u.activate(6);show();u.key(VK_ESCAPE);
+            u.go(ui::Preferences);u.activate(9);show();u.key(VK_ESCAPE);
             overflow+=c.overflow;shrunk+=c.shrunk;
             c.release();
         }
@@ -371,7 +504,7 @@ int main(int argc,char** argv) {
     CHECK(CreateDirectoryW(temp,nullptr));
     auto n=GetFullPathNameW(temp,MAX_PATH,g_moduleDir,nullptr);CHECK(n && n<MAX_PATH);
     CHECK(TurboReloadConfig());
-    actions();screens();d3d();CHECK(!measureCopy());
+    actions();catalog();screens();d3d();CHECK(!measureCopy());
     CoUninitialize();
     std::puts("UI tests passed");
 }

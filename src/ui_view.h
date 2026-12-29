@@ -7,18 +7,27 @@ namespace ui {
 // Average Present intervals, one point per quarter second, only while Overview is open.
 struct History {
     static constexpr int capacity=100;
-    float points[capacity]{};
+    float points[capacity]{}, spans[capacity]{};
     int count=0, frames=0;
     uint64_t start=0;
-    void append(float ms) {
-        if(count==capacity) {std::memmove(points,points+1,sizeof(float)*(capacity-1));--count;}
-        points[count++]=ms;
+    float duration() const {
+        float sum=0;
+        for(int i=0;i<count;++i)sum+=spans[i];
+        return sum;
+    }
+    void append(float ms,float seconds=.25f) {
+        if(count==capacity) {
+            std::memmove(points,points+1,sizeof(float)*(capacity-1));
+            std::memmove(spans,spans+1,sizeof(float)*(capacity-1));--count;
+        }
+        spans[count]=seconds;points[count++]=ms;
     }
     bool sample(uint64_t now) {
-        if(!start || now-start>1500) {start=now;frames=0;return false;}
+        if(!start) {start=now;frames=0;return false;}
+        if(now-start>1500) {start=now;frames=0;count=0;return true;}
         ++frames;
         if(now-start<250)return false;
-        append(float(now-start)/frames);
+        append(float(now-start)/frames,float(now-start)*.001f);
         start=now;frames=0;
         return true;
     }
@@ -56,8 +65,8 @@ struct View {
             c.box({806,33,56,24},line,5);
             c.label({806,33,56,24},L"Ctrl + F",Tag,muted,DT_CENTER);
         } else {
-            wchar_t value[28]{};
-            swprintf(value,std::size(value),L"%ls|",ui.query);
+            wchar_t value[sizeof(ui.query)/sizeof(wchar_t)+1]{};
+            swprintf(value,std::size(value),ui.entering?L"%ls":L"%ls|",ui.query);
             SIZE sz{};
             auto old=SelectObject(c.dc,c.fonts[Body]);
             const wchar_t* first=value;
@@ -71,10 +80,10 @@ struct View {
             bool on=ui.page==i || (ui.page==Active && i==Overview);
             uint32_t ink=on?accent:ui.hover==Nav+i?text:muted;
             c.box(r,fill(Nav+i,on?selected:rail),9);
-            icon(c,pages[i].glyph,r.x+15,r.y+12,ink);
+            icon(c,pages[i].glyph,r.x+15,r.y+11,ink);
             c.label({r.x+49,r.y,132,r.h},pages[i].name.get(),Medium,ink);
         }
-        for(int y:{216,457})c.box({27,y,159,1},line);
+        for(int y:{side(Graphics).y-8,side(Preferences).y-8})c.box({27,y,159,1},line);
         bool dxvk=g_stats.dxvk_active.load(std::memory_order_relaxed);
         c.dot(33,551,4,good);
         c.label({45,536,158,30},dxvk?L"7.0   /   DXVK":L"7.0   /   Direct3D 9",Tag,muted);
@@ -91,22 +100,26 @@ struct View {
             swprintf(value,64,L"%.1f %ls",history.points[history.count-1],ms);
             c.label({533,211,139,26},value,Medium,accent,DT_RIGHT);
         }
-        float top=16.67f;
+        float top=history.count?2.f:16.67f;
         for(int i=0;i<history.count;i++)top=std::max(top,history.points[i]*1.1f);
         for(int i=0;i<3;i++) {
             c.box({317,254+i*42,356,1},line);
             swprintf(value,64,L"%.1f",top*(1-.5f*i));
             c.label({253,242+i*42,53,24},value,Small,muted,DT_RIGHT);
         }
-        c.label({317,350,170,25},tr(L"Last 25 s",L"Последние 25 с"),Small,muted);
+        if(history.count>=2) {
+            swprintf(value,64,tr(L"Last %.1f s",L"Последние %.1f с"),history.duration());
+            c.label({317,350,182,25},value,Small,muted);
+        }
         c.label({500,350,174,25},tr(L"Now",L"Сейчас"),Small,muted,DT_RIGHT);
         if(history.count<2) {
             c.label({301,266,356,60},tr(L"Collecting frame data…",L"Собираем данные о кадрах…"),Body,muted,DT_CENTER);
         } else {
             auto y=[&](int i){return 338-84*history.points[i]/top;};
             float x=672;
+            const float span=history.duration()-history.spans[0];
             for(int i=history.count-1;i>0;--i) {
-                float next=x-3.58f;
+                float next=x-355.f*history.spans[i]/span;
                 for(int a=c.p(next);a<c.p(x);++a) {
                     float sample=(a/c.s-next)/(x-next);
                     int start=c.p(y(i-1)+(y(i)-y(i-1))*sample);
@@ -122,9 +135,9 @@ struct View {
             c.dot(672,int(y(history.count-1)),4,accent);
         }
         c.box({694,220,1,146},line);
-        auto fps=cfg.log_stats?g_stats.last_avg_fps.load(std::memory_order_relaxed):0;
-        auto low=cfg.log_stats?g_stats.last_low1_fps.load(std::memory_order_relaxed):0;
-        c.label({716,211,194,26},cfg.log_stats?tr(L"Average FPS",L"Средний FPS"):tr(L"Stats are off",L"Статистика отключена"),Body,muted);
+        auto fps=g_stats.last_avg_fps.load(std::memory_order_relaxed);
+        auto low=g_stats.last_low1_fps.load(std::memory_order_relaxed);
+        c.label({716,211,194,26},tr(L"Average FPS",L"Средний FPS"),Body,muted);
         swprintf(value,64,L"%.0f",fps);
         c.label({714,236,196,56},fps>0?value:L"—",Metric);
         c.label({716,300,194,26},tr(L"1% low",L"1% худших кадров"),Body,muted);
@@ -180,21 +193,42 @@ struct View {
         c.label({244,554,680,30},old?
             tr(L"Legacy Extreme profile. Select a newer profile to replace it.",
                L"Активен старый профиль Extreme. Для замены выберите новый профиль."):
-            tr(L"Changing visual settings may require restarting the game.",
-               L"При смене параметров графики может потребоваться перезапуск игры."),Small,old?warn:muted);
+            !cfg.enable_cvar_enforcer?
+            tr(L"Engine variables are off. Some profile settings will not apply.",
+               L"Переменные движка отключены. Часть настроек профиля не применится."):
+            tr(L"Switching profiles replaces visual settings. Export first to keep a copy.",
+               L"Смена профиля меняет графику. Чтобы сохранить свою настройку, сделайте экспорт."),
+               Small,old || !cfg.enable_cvar_enforcer?warn:muted);
     }
     void selector(const Entry& e,int idx,int y) {
         if(slider(e)) {
             int value=ui.drag==idx?ui.preview:cfg.*e.number;
-            int pos=std::clamp(positionFor(e.kind,value),0,trackW);
+            if(ui.entering && ui.cursor==idx) {
+                auto m=e.meta();
+                wchar_t range[64]{},number[24]{};
+                if(e.kind==Kind::Auto && minimumManual(e)>1)
+                    swprintf(range,64,tr(L"0 or %d–%d",L"0 или %d–%d"),minimumManual(e),m.hi);
+                else swprintf(range,64,L"%d … %d",m.lo,m.hi);
+                swprintf(number,24,L"%ls|",ui.digits);
+                c.label({630,y-16,155,32},range,Tag,ui.invalid?error:muted,DT_RIGHT);
+                c.panelBox({798,y-17,118,34},bg,ui.invalid?error:accent,7);
+                c.label({803,y-16,103,32},number,Medium,text,DT_RIGHT);
+                return;
+            }
+            int pos=std::clamp(positionFor(e,value),0,trackW);
             c.box({trackX,y-2,trackW,5},0x384761,2);
             c.box({trackX,y-2,pos,5},accent,2);
             c.dot(trackX+pos,y,ui.drag==idx?9:7,ui.drag==idx?accent:text);
             wchar_t val[32]{};
             if(e.kind==Kind::Fps && value<=0)swprintf(val,32,L"%ls",
                 value==0?tr(L"No cap",L"Без лимита"):value==-1?tr(L"Auto",L"Авто"):tr(L"Game",L"Игра"));
+            else if(e.kind==Kind::Auto && !value)swprintf(val,32,L"%ls",tr(L"Auto",L"Авто"));
+            else if(e.kind==Kind::Projection)swprintf(val,32,L"%ls",value==0?tr(L"Off",L"Выкл."):
+                value==1?tr(L"Auto",L"Авто"):tr(L"On",L"Вкл."));
             else swprintf(val,32,L"%d%ls",value,e.kind==Kind::Volume?L"%":
-                    e.kind==Kind::Spike?tr(L" ms",L" мс"):L"");
+                e.kind==Kind::Spike?tr(L" ms",L" мс"):
+                e.number==&TurboConfig::luajit_gc_budget_us?tr(L" µs",L" мкс"):
+                e.number==&TurboConfig::stats_interval_sec?tr(L" s",L" с"):L"");
             c.label({838,y-16,78,32},val,Tag,accent,DT_RIGHT);
         } else if(e.kind==Kind::Language) {
             c.label({708,y-15,165,30},tr(L"English",L"Русский"),Medium,accent,DT_RIGHT);
@@ -246,16 +280,22 @@ struct View {
             else c.box(r.inset(2),ink,9);
             c.label({264,r.y,slider(e)?365:370,r.h},e.title.get(),Medium);
             if(!slider(e) && e.kind!=Kind::Language) {
-                auto hint=e.enabled(cfg)&&e.conflict(cfg)?tr(L"Conflict",L"Конфликт"):
+                auto status=e.enabled(cfg)?e.issue(cfg).status:Entry::Ready;
+                auto hint=status==Entry::Conflict?tr(L"Conflict",L"Конфликт"):
+                    status==Entry::Idle?tr(L"Inactive",L"Неактивно"):
                     e.customRequired(cfg)?tr(L"Custom",L"Свой профиль"):
                     e.meta().timing==Entry::Boot?tr(L"Restart",L"Перезапуск"):L"";
-                c.label({641,r.y,206,r.h},hint,Small,e.enabled(cfg)&&e.conflict(cfg)?warn:muted,DT_RIGHT);
+                bool linked=status!=Entry::Ready && ui.dependency(id)!=None;
+                c.label({641,r.y,linked?181:206,r.h},hint,Small,status==Entry::Conflict?warn:muted,DT_RIGHT);
+                if(linked)icon(c,Icon::Arrow,829,r.y+14,accent);
             }
             selector(e,id,r.y+24);
         }
         auto& e=entries[ui.list[current]];
         auto meta=e.meta();
-        auto timing=meta.timing==Entry::Boot?tr(L"Restart the game",L"Нужен перезапуск игры"):
+        auto issue=e.issue(cfg);
+        auto timing=issue.status==Entry::Idle && meta.timing==Entry::Live?tr(L"Inactive",L"Неактивно"):
+            meta.timing==Entry::Boot?tr(L"Restart the game",L"Нужен перезапуск игры"):
             meta.timing==Entry::Install?tr(L"May need restart",L"Возможен перезапуск"):
             e.flags&Session?tr(L"Next session",L"Со следующего входа"):
             e.flags&Preference && !e.toggle && !e.number?tr(L"Confirmation required",L"Нужно подтверждение"):
@@ -264,14 +304,21 @@ struct View {
         c.label({279,457,432,32},e.title.get(),Medium,accent);
         c.label({713,457,214,32},timing,Tag,meta.timing==Entry::Live?muted:warn,DT_RIGHT);
         c.label({246,498,676,49},e.desc.get(),Body,text,DT_LEFT,true);
-        auto caution=e.conflict(cfg);
+        auto caution=issue.message;
         if(!caution && e.customRequired(cfg))caution=tr(L"Enabling switches to Custom after confirmation.",
             L"После подтверждения будет выбран свой профиль.");
         wchar_t measured[96]{};
         bool haveCount=!caution && counter(e,measured);
-        if(*meta.key)swprintf(info,128,L"INI   /   %ls",meta.key);
+        if(*meta.key)swprintf(info,128,L"[%ls]   %ls",meta.section,meta.key);
         else *info=0;
-        c.label({246,548,haveCount?340:680,31},caution?caution:info,Small,caution?warn:muted);
+        bool link=ui.dependency()!=None;
+        if(link) {
+            c.box(explainBox,fill(Explain,panel),7);
+            c.label({731,548,157,31},tr(L"Open   Ctrl + Enter",L"Перейти   Ctrl + Enter"),Tag,accent,DT_RIGHT);
+            icon(c,Icon::Arrow,898,554,accent);
+        }
+        c.label({link?255:246,548,link?463:haveCount?340:680,31},caution?caution:info,Small,
+                caution && issue.status!=Entry::Idle?warn:muted);
         if(haveCount)c.label({586,548,340,31},measured,Tag,accent,DT_RIGHT);
     }
     void dialog() {
@@ -290,6 +337,7 @@ struct View {
         c.label(noBox,tr(L"Cancel",L"Отмена"),Medium,text,DT_CENTER);
         c.panelBox(yesBox,fill(Accept,selected),ui.confirm?accent:line,9);
         const auto* action=custom?tr(L"Switch and enable",L"Сменить и включить"):
+            ui.prompt==Prompt::Hotkeys?tr(L"Disable F11",L"Отключить F11"):
             ui.prompt==Prompt::Export?tr(L"Export",L"Экспортировать"):
             ui.prompt==Prompt::Import?tr(L"Import",L"Импортировать"):tr(L"Restore defaults",L"Сбросить");
         c.label(yesBox,action,Medium,accent,DT_CENTER);
@@ -300,19 +348,27 @@ struct View {
             L"Tab   Выбор      Enter   Нажать      Esc   Отмена"):
             tr(L"Tab   Section     Enter   Select     Esc   Back     F11   Close",
                L"Tab   Раздел     Enter   Выбор     Esc   Назад     F11   Закрыть");
-        if(ui.page==Overview && !restart)
+        if(ui.page==Overview && !restart && cfg.enable_hotkeys)
             label=tr(L"Tab   Section      Enter   Select      Alt + F11   Profiler      F11   Close",
                      L"Tab   Раздел      Enter   Выбор      Alt + F11   Профилировщик      F11   Закрыть");
         if(!ui.general() && ui.prompt==Prompt::No) {
             label=tr(L"Tab   Section     Enter   Select     PgUp / PgDn   Page     Esc   Back",
                      L"Tab   Раздел     Enter   Выбор     PgUp / PgDn   Страница     Esc   Назад");
             if(ui.count && slider(entries[ui.list[ui.cursor]]))
-                label=tr(L"Left / Right   Adjust     Shift   Large steps     Esc   Back",
-                         L"Стрелки   Изменить     Shift   Крупный шаг     Esc   Назад");
+                label=tr(L"Left / Right   Adjust     Shift   Large steps     Enter   Type value",
+                         L"Стрелки   Изменить     Shift   Крупный шаг     Enter   Ввести число");
+            if(ui.entering)
+                label=ui.invalid?tr(L"Value out of range. Enter a valid number or press Esc.",
+                                    L"Значение вне диапазона. Введите число или нажмите Esc."):
+                    tr(L"Type a number     Enter   Save     Esc   Cancel",
+                       L"Введите число     Enter   Сохранить     Esc   Отмена");
         }
+        if(!cfg.enable_hotkeys && !ui.entering && ui.prompt==Prompt::No)
+            label=tr(L"F11 is off. To reopen, enable F11 shortcuts in Preferences.",
+                     L"Чтобы открыть меню снова, включите F11 в настройках.");
         bool note=ui.notice!=Notice::No && ui.now<ui.deadline;
         if(note)label=noticeText[int(ui.notice)].get();
-        auto color=note?(ui.notice>=Notice::FailedSave?error:good):muted;
+        auto color=note?(ui.notice>=Notice::FailedSave?error:good):ui.entering&&ui.invalid?error:!cfg.enable_hotkeys?warn:muted;
         c.label({242,602,restart?484:682,41},label,Small,color);
         if(restart) {
             icon(c,Icon::Undo,743,612,warn);
