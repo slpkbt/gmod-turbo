@@ -9,32 +9,49 @@ namespace boot4 {
 // engine opens, skip validation, or reuse a Source handle with a shared cursor.
 constexpr size_t limit=512;
 inline std::atomic<bool> recording{false}, pending{false};
+inline std::atomic<bool> full{false};
 inline std::mutex lock;
 inline std::vector<std::string> order;
-inline std::unordered_set<std::string> seen;
+struct PathHash {
+    using is_transparent=void;
+    size_t operator()(std::string_view name) const noexcept {return std::hash<std::string_view>{}(name);}
+};
+inline std::unordered_set<std::string,PathHash,std::equal_to<>> seen;
 inline std::atomic<unsigned> hits{0};
 
 inline bool valid(std::string_view p) {
-    if (p.empty() || p.size()>220 || p.find("..")!=p.npos || p.find("//")!=p.npos ||
-        p.find_first_not_of("abcdefghijklmnopqrstuvwxyz0123456789_./-")!=p.npos) return false;
+    if (p.empty() || p.size()>220) return false;
     if (!(p.starts_with("resource/") || p.starts_with("materials/") ||
           p.starts_with("lua/") || p.starts_with("html/") || p.starts_with("scripts/"))) return false;
-    for (auto ext:{".res",".ttf",".otf",".vmt",".vtf",".properties",".lua",".html",".txt",".js",".css",".png"})
+    char prev=0;
+    for (char c:p) {
+        if (c=='.' || c=='/') {
+            if (prev==c) return false;
+        } else if (!(c>='a' && c<='z') && !(c>='0' && c<='9') && c!='_' && c!='-') return false;
+        prev=c;
+    }
+    for (std::string_view ext:{".res",".ttf",".otf",".vmt",".vtf",".properties",".lua",".html",".txt",".js",".css",".png"})
         if (p.ends_with(ext)) return true;
     return false;
 }
 inline void note(const char* raw) noexcept {
-    if (!raw || !recording.load(std::memory_order_relaxed)) return;
+    if (!raw || !recording.load(std::memory_order_relaxed) || full.load(std::memory_order_relaxed)) return;
     try {
-        std::string p;
+        char name[220];
+        size_t length=0;
         for (;*raw;++raw) {
-            if (p.size()==220) return;
+            if (length==sizeof(name)) return;
             const char c=*raw;
-            p+=c=='\\' ? '/' : c>='A' && c<='Z' ? char(c+32) : c;
+            name[length++]=c=='\\' ? '/' : c>='A' && c<='Z' ? char(c+32) : c;
         }
+        const std::string_view p(name,length);
         if (!valid(p)) return;
         std::lock_guard guard(lock);
-        if (recording && order.size()<limit && seen.insert(p).second) order.push_back(std::move(p));
+        if (recording && order.size()<limit && !seen.contains(p)) {
+            seen.emplace(p);
+            order.emplace_back(p);
+            if (order.size()==limit) full.store(true,std::memory_order_relaxed);
+        }
     } catch (...) {}
 }
 inline void finish() {
@@ -47,6 +64,7 @@ inline size_t save(const std::wstring& bin) {
         std::lock_guard guard(lock);
         order.swap(names);
         seen.clear();
+        full.store(false,std::memory_order_relaxed);
     }
     if (names.empty()) return 0;
     auto path=manifest(bin);
@@ -73,21 +91,33 @@ inline bool plain(const std::wstring& path) {
 struct Plan {
     std::wstring base;
     std::unordered_set<std::wstring> unique;
+    // Private to this plan. A new boot revalidates every directory.
+    std::unordered_map<std::wstring,bool> parents;
     std::unordered_set<std::string> packed;
     std::vector<ahead::Span> jobs;
     uint64_t remaining=32*ahead::MiB;
     explicit Plan(const std::wstring& root):base(root+L"\\garrysmod") {}
-    void add(std::string_view name) {
+    bool plainParents(const std::wstring& path) {
+        for (size_t i=base.size();i<path.size();++i) {
+            if (path[i]!=L'/') continue;
+            auto [entry,first]=parents.try_emplace(path.substr(0,i),false);
+            if (first) entry->second=plain(entry->first);
+            if (!entry->second) return false;
+        }
+        return true;
+    }
+    void add(std::string_view name,bool fromManifest=false) {
         if (!remaining || unique.size()>=768 || !valid(name)) return;
         std::wstring rel(name.begin(),name.end());
         if (!unique.insert(rel).second) return;
         auto path=base+L"/"+rel;
-        for (size_t i=base.size();i<path.size();++i)
-            if (path[i]==L'/' && !plain(path.substr(0,i))) return;
         WIN32_FILE_ATTRIBUTE_DATA info{};
-        if (!GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) ||
+        if (!plainParents(path) || !GetFileAttributesExW(path.c_str(),GetFileExInfoStandard,&info) ||
             info.dwFileAttributes&(FILE_ATTRIBUTE_DIRECTORY|FILE_ATTRIBUTE_REPARSE_POINT) ||
-            info.nFileSizeHigh || !info.nFileSizeLow) return;
+            info.nFileSizeHigh || !info.nFileSizeLow) {
+            if (fromManifest) packed.emplace(name);
+            return;
+        }
         auto bytes=std::min<uint64_t>({remaining,2*ahead::MiB,info.nFileSizeLow});
         jobs.push_back({path,0,bytes});
         remaining-=bytes;
@@ -95,7 +125,7 @@ struct Plan {
     void list(const char* dir,const wchar_t* pattern) {
         std::string prefix(dir);
         auto path=base+L"/"+std::wstring(prefix.begin(),prefix.end());
-        if (!plain(base) || !plain(base+L"/resource") || !plain(path)) return;
+        if (!plainParents(path)) return;
         WIN32_FIND_DATAW fd{};
         auto it=FindFirstFileW((path+L"/"+pattern).c_str(),&fd);
         if (it==INVALID_HANDLE_VALUE) return;
@@ -121,11 +151,7 @@ struct Plan {
         for (size_t i=0;i<limit && fgets(line,sizeof(line),f);++i) {
             auto n=strcspn(line,"\r\n");
             if (!line[n]) break;
-            std::string_view item(line,n);
-            if (!valid(item)) continue;
-            const auto count=jobs.size();
-            add(item);
-            if (jobs.size()==count) packed.emplace(item);
+            add(std::string_view(line,n),true);
         }
     }
 };

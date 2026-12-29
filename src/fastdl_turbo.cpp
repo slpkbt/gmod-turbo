@@ -152,12 +152,20 @@ static bool IsSafeRelativeGamePath(const char* p) {
 }
 
 static void EnsureParentDirsW(const std::wstring& filePath) {
-    for (size_t i = 3; i < filePath.size(); ++i) {
-        if (filePath[i] == L'\\' || filePath[i] == L'/') {
-            std::wstring sub = filePath.substr(0, i);
-            CreateDirectoryW(sub.c_str(), nullptr);
-        }
+    const auto end=filePath.find_last_of(L"\\/");
+    if (end==std::wstring::npos || end<=3) return;
+    // Hundreds of files may share one material directory. Probe the leaf
+    // first and walk down from the drive root only if it is missing.
+    auto parent=filePath.substr(0,end);
+    if (GetFileAttributesW(parent.c_str())!=INVALID_FILE_ATTRIBUTES) return;
+    for (size_t i=3;i<end;++i) {
+        if (parent[i]!=L'\\' && parent[i]!=L'/') continue;
+        const auto separator=parent[i];
+        parent[i]=0;
+        CreateDirectoryW(parent.c_str(),nullptr);
+        parent[i]=separator;
     }
+    CreateDirectoryW(parent.c_str(),nullptr);
 }
 
 // Read sv_downloadurl via VEngineCvar007/004 without linking tier1
