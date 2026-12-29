@@ -811,3 +811,5 @@ void TurboMenu_Shutdown() {
     g_menuOpen.store(false, std::memory_order_relaxed);
     g_menu.Shutdown();
 }
+
+bool TurboMenu_Input(HWND, UINT, WPARAM, LPARAM) { return false; }
