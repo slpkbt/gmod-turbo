@@ -1,11 +1,9 @@
-# Продолжение разработки
+# Reproducing the release
 
-Рабочая ветка codex/turbo-7 основана на 70c21a3. Публичная база сравнения 6.3.0 — 22a73fa, отдельная сборка в ../lab7/base630. Снимки пяти изменённых файлов родительского дерева в ../lab7/saved. Родительский main, установленную игру и облачные настройки не менять. Использовать только отмеченную отдельную копию Sandbox. Конфигурацию и результаты тестов не переносить в основную игру.
+Start from a clean checkout. Use a separate copy of the public x64 client and keep the originals outside the benchmark. Retain the game build ID, GPU driver, fixture hashes, adapter, frame cap and cache state. Do not apply fixture changes to the Steam installation.
 
-## Порядок восстановления
-
-- Проверить git status и git log. Для текущих ограничений читать RELEASE_CHECKLIST, REGRESSIONS, INDEPENDENT_REVIEW. Изменения разных направлений фиксировать по путям.
-- В pwsh собрать ./build.ps1 -Offline -OutRoot dist/recheck при готовом кэше зависимостей. Проверить ./tests/packaging.ps1 -OutRoot dist/recheck. Для нового запуска теста выбирать новый каталог.
-- Игровой стенд и определения метрик в BENCHMARKS. Хранить run.json, frames.json, фильтрованные логи и результаты неудачных запусков раздельно. Не совмещать нагрузочные сборки с финальным сравнением.
-- Базы baseline и backend сняты с прежней позицией камеры. Серия challenge меняет её для лучшего обзора сцены. Не сравнивать FPS разных позиций. В pilot-physics-v700 обнаружен аварийный выход до исправлений второго цикла.
-- Владелец исходных файлов и игрок решают, устанавливать ли RC в основную игру. Внешняя публикация в задачу не входит.
+1. Build the reference from 22a73fa. The intermediate 70c21a3 checkout used for component comparisons is a development build, not the public 6.3.0 release.
+2. Build twice in separate empty output directories. See [packaging](PACKAGING.md) and [signing](SIGNING.md). Verify the DLL exports and both archives. Run the setup suite on a mock directory first.
+3. Read [the test methodology](METHOD.md) and [public results](../BENCHMARKS.md). Record each process separately, including failed exits. Keep raw client logs private. Never mix different cameras, drivers, launch flags or builds in one result group.
+4. Review [regressions](REGRESSIONS.md), [the release checklist](RELEASE_CHECKLIST.md) and [update recovery](UPDATES.md). Repeat map, reconnect, D3D9 reset, user configuration and upgrade tests after any relevant change.
+5. Verify the published ZIP against its signed manifest, test a clean install and a previous compatible update client, then confirm that the current release no longer offers itself. Use a new version for any change to published binaries.

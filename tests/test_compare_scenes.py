@@ -66,6 +66,23 @@ class Comparisons(unittest.TestCase):
                 folder.mkdir()
                 fixture(folder, variant, 1 + (i - 1 + slot) % 3, duration, repeat)
 
+    def test_session_changed(self):
+        path=self.folder / "run.json"
+        obj=scenes.load(path)
+        obj["session"]=[[0,"unlocked"],[2,"locked"]]
+        write(path,obj)
+        with self.assertRaisesRegex(ValueError,"session changed"):
+            scenes.collect(self.raw)
+
+    def test_session_mismatch(self):
+        for folder in self.raw.iterdir():
+            path=folder/"run.json"
+            obj=scenes.load(path)
+            obj["session"]=[[0,"locked" if folder==self.folder else "unlocked"]]
+            write(path,obj)
+        with self.assertRaisesRegex(ValueError,"unmatched controls"):
+            scenes.collect(self.raw)
+
     def test_paired_median_is_not_ratio_of_medians(self):
         runs = {}
         for n, (x, y) in enumerate([(100, 110), (200, 220), (300, 150)], 1):

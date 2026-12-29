@@ -114,6 +114,7 @@ def read_run(folder, variant):
     check(not (meta["reconnect"] and meta["changelevel"]), "ambiguous repeat")
     check(meta["duration"] > 0 and meta["warm"] >= 0, "invalid duration")
     control = {k: meta[k] for k in CONTROLS}
+    control["session"]="unknown"
     check(meta["fixtures"] and meta["command"], "missing controls")
     if meta.get("session"):
         check(len(meta["session"])==1,"Windows session changed during the run")
@@ -270,7 +271,7 @@ def report(groups):
         "Прочерк означает пропуск измерения. При ↕ устойчивое направление не установлено. "
         "Даже пять побед из пяти не доказывают эффект на уровне 5% в двустороннем тесте знаков.",
         "",
-        "[Методика и ограничения](METHOD.md) · [Диапазоны разниц](scenes.csv) · [Все пары](pairs.csv)",
+        "[Методика и ограничения](../METHOD.md) · [Диапазоны разниц](scenes.csv) · [Все пары](pairs.csv)",
     ]
     summaries, all_pairs = [], []
     for scene, runs in sorted(groups.items()):

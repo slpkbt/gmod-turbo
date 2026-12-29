@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 184 112" role="img" aria-labelledby="title">
+  <title id="title">GMod Turbo</title>
+  <defs>
+    <linearGradient id="night" x2="0.9" y2="1">
+      <stop stop-color="#1b3046"/><stop offset="1" stop-color="#10141d"/>
+    </linearGradient>
+    <linearGradient id="ice" x2=".3" y2="1">
+      <stop stop-color="#8eeaff"/><stop offset="1" stop-color="#49c4ff"/>
+    </linearGradient>
+  </defs>
+  <rect x="1" y="1" width="182" height="110" rx="26" fill="url(#night)" stroke="#30455c" stroke-width="2"/>
+  <g transform="translate(23 18) scale(3.45)" fill="none" stroke-width="4.4" stroke-linecap="round" stroke-linejoin="round">
+    <path stroke="url(#ice)" d="M17 3 H9 L2 15 L4 19 H14 L18 11 H12"/>
+    <path stroke="#f0f5fc" d="M24 3 H38 M31 3 L23 19"/>
+  </g>
+</svg>
