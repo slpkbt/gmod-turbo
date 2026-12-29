@@ -6,8 +6,10 @@ TurboConfig g_cfg;
 TurboStats g_stats;
 WorkshopHudState g_hud;
 void TurboLog(const char*, ...) {}
-bool FastJoin_IsInProgress() { return false; }
-void FastJoin_OnFirstWorldFrame() {}
+static bool joining;
+static unsigned worldFrames;
+bool FastJoin_IsInProgress() { return joining; }
+void FastJoin_OnFirstWorldFrame() { ++worldFrames; joining=false; }
 DWORD_PTR EnginePatch_GetHiZWorkerMask() { return 0; }
 uint32_t EnginePatch_GetHiZWorkerCount() { return 4; }
 bool EnginePatch_HasAVX2() {
@@ -143,6 +145,9 @@ static void checkPropHook() {
     unsigned expectedBounds=0;
     for (size_t i=0;i<handles.size();++i) expectedBounds+=handles[i] && i%3==0;
     boundsCalls=0;
+    g_cfg.preset=TurboPreset::Quality;
+    assert(run()==handles && boundsCalls==0 && g_hiz.needsRaster);
+    g_cfg.preset=TurboPreset::Custom;
     const auto serial=run();
     assert(boundsCalls==expectedBounds);
     boundsCalls=0;
@@ -306,6 +311,14 @@ static void checkBoneHook() {
     assert(frame::poseHits.load()==1 && memcmp(serial,parallel,sizeof(serial)));
     assert(Hook_SetupBones(&ent,parallel,128,3,0));
     assert(setups==2 && !job.valid);
+    g_cfg.preset=TurboPreset::Quality;
+    assert(Hook_SetupBones(&ent,parallel,128,3,time) && setups==3 && receivedTime==time);
+    g_cfg.preset=TurboPreset::Custom;
+    std::thread outside([&] {
+        assert(Hook_SetupBones(&ent,parallel,128,3,next));
+    });
+    outside.join();
+    assert(setups==4 && receivedTime==next);
     g_poses.shutdown();
     g_poseStorage=nullptr;
     g_boneCache=nullptr;
@@ -313,8 +326,71 @@ static void checkBoneHook() {
     g_camValid=false;
 }
 
+static bool inGame;
+static unsigned pres, shadows;
+static bool isInGame(void*) { return inGame; }
+static void preRender(void*) { ++pres; }
+static void shadowDraw(void*,const void*,int,void*) { ++shadows; }
+static int particleDraw(void*,int flags) { return flags; }
+static void checkQuality() {
+    frame::owner=GetCurrentThreadId();
+    g_cfg.preset=TurboPreset::Quality;
+    g_cfg.enable_bone_cache=g_cfg.enable_staticprop_cull=g_cfg.enable_hiz_occlusion=true;
+    g_cfg.enable_particle_cull=g_cfg.enable_smart_shadows=g_cfg.enable_interp_throttle=true;
+    g_cfg.parallel_scene=true;
+    assert(ObserveOnly(g_cfg));
+    assert(!SmallForPreset({0,0,0},{1,1,1},1e8f,TurboPreset::Quality));
+    void* engine[27]{};
+    engine[26]=(void*)isInGame;
+    void** iface=engine;
+    g_pEngineClient=&iface;
+    g_origShadowPreRender=preRender;
+    g_origComputeShadows=shadowDraw;
+    g_origParticleDrawModel=particleDraw;
+    inGame=joining=true;
+    g_hud.queue_remaining=42;
+    Hook_ShadowPreRender(nullptr);
+    Hook_ShadowPreRender(nullptr);
+    assert(pres==2 && worldFrames==1 && g_hud.in_world && !g_hud.queue_remaining);
+    assert(!g_jobPool.WorkerCount() && !g_hiz.needsRaster && !g_boneCache && !g_poseStorage);
+    inGame=false;
+    Hook_ShadowPreRender(nullptr);
+    assert(pres==3 && !g_hud.in_world);
+    // Quality entered with the complete set of hooks from a Custom session.
+    // Nothing should dereference the dummy renderable or use old depth.
+    g_sceneReady=true;
+    g_camValid=true;
+    g_hiz.needsRaster=g_hiz.frameValid=true;
+    assert(!ShouldThrottleClientAnim(&engine));
+    assert(!ShouldThrottleSentThink(&engine,false));
+    assert(!ShouldThrottleInterpolate(&engine));
+    assert(!TryCullDrawModel(&engine,1,true,false));
+    assert(Hook_ParticleDrawModel(&engine,1)==1 && g_hiz.needsRaster);
+    for (int i=0;i<3;i++) Hook_ComputeShadowTextures(nullptr,nullptr,0,nullptr);
+    assert(shadows==3);
+    Hook_ShadowPreRender(nullptr);
+    assert(!g_camValid && !g_hiz.needsRaster && !g_hiz.frameValid);
+    g_cfg.preset=TurboPreset::Custom;
+    assert(!ObserveOnly(g_cfg));
+    g_camValid=true;
+    Hook_ComputeShadowTextures(nullptr,nullptr,0,nullptr);
+    Hook_ComputeShadowTextures(nullptr,nullptr,0,nullptr);
+    assert(shadows==4);
+    g_cfg.enable_smart_shadows=false;
+    Hook_ComputeShadowTextures(nullptr,nullptr,0,nullptr);
+    assert(shadows==5);
+    g_cfg.enable_smart_shadows=true;
+    g_camValid=false;
+    g_pEngineClient=nullptr;
+    g_origShadowPreRender=nullptr;
+    g_origComputeShadows=nullptr;
+    g_origParticleDrawModel=nullptr;
+    printf("quality observer, live switch, worker fallback and Custom controls passed\n");
+}
+
 int main(int argc, char** argv) {
     if (argc==3 && !strcmp(argv[1],"engine-image")) {checkEngineImage(argv[2]); return 0;}
+    checkQuality();
     checkPoses();
     checkBoneHook();
     frame::Benchmark ab;
@@ -336,6 +412,13 @@ int main(int argc, char** argv) {
     g_hiz.useAVX2=EnginePatch_HasAVX2() && (argc < 4 || !strstr(argv[3], "sse"));
     assert(!LoadBspOccluders(nullptr));
     if (argc < 2 || !LoadBspOccluders(argv[1])) return 2;
+    const auto loadedGeneration=g_mapGeneration;
+    assert(!LoadBspOccluders("missing-turbo-test.bsp"));
+    assert(!g_hiz.mapLoaded && !g_hiz.hasRasterMat && !g_hiz.frameValid && g_hiz.tris.empty());
+    assert(g_hiz.loadedMap=="missing-turbo-test.bsp" && g_mapGeneration==loadedGeneration+1);
+    ClearScene();
+    assert(g_hiz.loadedMap.empty());
+    assert(LoadBspOccluders(argv[1]));
     unsigned workers = argc > 2 ? unsigned(atoi(argv[2])) : 4;
     if (workers>4) return 3;
     // Optional inter-frame delay, worker mask and caller mask for testing
@@ -570,7 +653,7 @@ int main(int argc, char** argv) {
             for(size_t i=0;i<n;++i) {
                 const auto& it=g_spWork[i];
                 if (!g_filteredStaticProps[i]) continue;
-                if (IsSmallModelCulled(it.bmin,it.bmax,it.distSq) ||
+                if (SmallForPreset(it.bmin,it.bmax,it.distSq,g_cfg.preset) ||
                     (depth && IsRenderableOccludedByHiZ_Inner(it.org,it.bmin,it.bmax,it.distSq))) ++culled;
                 else expected.push_back(g_filteredStaticProps[i]);
             }
@@ -625,7 +708,9 @@ int main(int argc, char** argv) {
             g_hiz.tris.size(),workers,g_hiz.useAVX2,active,d.percentile(50)*1000,d.percentile(95)*1000,
             frame::totals[frame::Project].load()*1e6/freq.QuadPart/iterations,
             frame::totals[frame::Join].load()*1e6/freq.QuadPart/iterations);
-        printf("mode=%d parallel frames=%u bands=%u\n",mode,frame::parallelFrames.load(),frame::bandFrames.load());
+        printf("mode=%d parallel frames=%u bands=%u p99=%.2fus p99.9=%.2fus max=%.2fus\n",
+            mode,frame::parallelFrames.load(),frame::bandFrames.load(),d.percentile(99)*1000,
+            d.ms[(d.ms.size()*999+999)/1000-1]*1000,d.ms.back()*1000);
     }
     if (timer) CloseHandle(timer);
     g_jobPool.Shutdown();

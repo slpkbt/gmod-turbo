@@ -16,9 +16,9 @@
 #include <vector>
 
 // ---------------------------------------------------------------------------
-// GModTurbo v3.2 Native Engine & Render Optimizer:
+// GModTurbo scene accelerators (opt-in outside Quality):
 //   1. Adaptive C_BaseAnimating::SetupBones Distance Cache (IClientRenderable vt[16])
-//   2. Half-Rate Smart RTT Shadow Cache (CClientShadowMgr::ComputeShadowTextures vt[27])
+//   2. Optional half-rate RTT shadows in Custom (CClientShadowMgr::ComputeShadowTextures vt[27])
 //   3. Conservative BSP worldspawn Software Hi-Z Occlusion Culler (DrawModel vt[10])
 // All vtables discovered dynamically via RTTI & Source CreateInterface (zero hardcoded RVAs!).
 // ---------------------------------------------------------------------------
@@ -235,6 +235,14 @@ static std::atomic<bool>     g_camValid{false};
 // 0. v6.0 Hi-Z Visibility Feedback Table (links Hi-Z occlusion -> Bones/Anim/Interp/Think!)
 //    Cleared immediately on the first visible frame in DrawModel -> 0 corner-peek pop!
 // ---------------------------------------------------------------------------
+// Scene snapshots, camera state and queued work all have a single owner.
+// Source can call renderables from its own jobs. Forward those unmodified.
+static std::atomic<bool> g_sceneReady{false};
+static bool OptimizeScene(const TurboConfig& cfg) {
+    return g_sceneReady.load(std::memory_order_acquire) && cfg.preset != TurboPreset::Quality &&
+           GetCurrentThreadId() == frame::owner.load(std::memory_order_relaxed);
+}
+
 static constexpr size_t kVisTrackSlots = 2048; // power of 2
 struct VisTrackSlot {
     std::atomic<void*>    rend{nullptr};
@@ -336,7 +344,8 @@ static PoseTask* g_poseStorage = nullptr;
 // Queue only previously cached moving poses. SetupBones retains all original
 // distance, mask, age, local player, and visibility checks.
 static void PreparePose(void* rend, const Vec3& org, uint64_t pass) {
-    if (!g_poseStorage || !g_cfg.enable_bone_cache || !g_cfg.parallel_scene || !frame::mode() ||
+    const auto& cfg = g_cfg;
+    if (!g_poseStorage || !cfg.enable_bone_cache || !cfg.parallel_scene || !frame::mode() ||
         GetCurrentThreadId()!=frame::owner.load(std::memory_order_relaxed)) return;
     const auto key = HashPtr(rend);
     auto& slot = g_boneCache[key];
@@ -361,7 +370,8 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
     if (!pBoneToWorldOut)
         return g_origSetupBones(renderable,nullptr,nMaxBones,boneMask,currentTime);
 
-    if (!g_cfg.enable_bone_cache || !g_boneCache || !renderable ||
+    const auto& cfg = g_cfg;
+    if (!OptimizeScene(cfg) || !cfg.enable_bone_cache || !g_boneCache || !renderable ||
         nMaxBones <= 0 || nMaxBones > kMaxCachedBones || !g_camValid.load(std::memory_order_relaxed)) {
         return g_origSetupBones(renderable, pBoneToWorldOut, nMaxBones, boneMask, currentTime);
     }
@@ -394,7 +404,7 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
         }
     }
 
-    float closeDist = (g_cfg.preset == TurboPreset::Extreme) ? 450.0f : 700.0f;
+    float closeDist = (cfg.preset == TurboPreset::Extreme) ? 450.0f : 700.0f;
     // Close range, visible & in front of camera: always full 100% bone update rate!
     if (!behindCam && !behindWall && distSq < (closeDist * closeDist)) {
         return g_origSetupBones(renderable, pBoneToWorldOut, nMaxBones, boneMask, currentTime);
@@ -405,8 +415,8 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
     //   Visible in front: 700..1500u -> 2 frames; >1500u -> 4 frames
     uint64_t interval = 2ULL;
     if (behindCam || behindWall) {
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 12ULL : 8ULL;
-    } else if (g_cfg.preset == TurboPreset::Extreme) {
+        interval = (cfg.preset == TurboPreset::Extreme) ? 12ULL : 8ULL;
+    } else if (cfg.preset == TurboPreset::Extreme) {
         if (distSq >= (1500.0f * 1500.0f))      interval = 8ULL;
         else if (distSq >= (900.0f * 900.0f))   interval = 4ULL;
         else                                    interval = 2ULL;
@@ -432,7 +442,7 @@ static bool Hook_SetupBones(void* renderable, Matrix3x4* pBoneToWorldOut, int nM
                 return true;
             } else if (movedSq < (64.0f * 64.0f)) {
                 slot.lastDemand=curFrame;
-                if (slot.pose && g_cfg.parallel_scene && frame::mode() &&
+                if (slot.pose && cfg.parallel_scene && frame::mode() &&
                     slot.pose->copy(pBoneToWorldOut,nMaxBones,{mx,my,mz})) {
                     frame::poseHits.fetch_add(1,std::memory_order_relaxed);
                 } else {
@@ -605,10 +615,15 @@ static bool LoadBspOccluders(const char* levelName) {
     g_hiz.hasRasterMat = false;
     g_stats.hiz_occluder_tris.store(0, std::memory_order_relaxed);
 
+    g_hiz.loadedMap.clear();
     if (!g_pFileSystem || !levelName || !levelName[0]) return false;
+    // Negative cache until disconnect or a map change. Unsupported or
+    // compressed BSP files must not trigger disk I/O on every view.
+    g_hiz.loadedMap = levelName;
 
     void* baseFs = reinterpret_cast<uint8_t*>(g_pFileSystem) + 8;
     void** vt    = *reinterpret_cast<void***>(baseFs);
+    if (!vt || !vt[0] || !vt[2] || !vt[3] || !vt[4]) return false;
     auto fnRead  = reinterpret_cast<FnFS_Read> (vt[0]);
     auto fnOpen  = reinterpret_cast<FnFS_Open> (vt[2]);
     auto fnClose = reinterpret_cast<FnFS_Close>(vt[3]);
@@ -618,7 +633,7 @@ static bool LoadBspOccluders(const char* levelName) {
     if (!hFile) return false;
 
     BspHeader hdr{};
-    bool hdrOk = (fnRead(baseFs, &hdr, sizeof(hdr), hFile) == sizeof(hdr)) &&
+    const bool hdrOk = (fnRead(baseFs, &hdr, sizeof(hdr), hFile) == sizeof(hdr)) &&
                  hdr.ident == 0x50534256 && hdr.version >= 19 && hdr.version <= 21;
     if (!hdrOk) {
         fnClose(baseFs, hFile);
@@ -627,10 +642,12 @@ static bool LoadBspOccluders(const char* levelName) {
 
     auto readLump = [&](int lumpIdx, auto& vec) -> bool {
         const BspLump& l = hdr.lumps[lumpIdx];
-        if (l.filelen <= 0 || l.filelen > 64 * 1024 * 1024) return false;
+        if (l.fileofs < int(sizeof(BspHeader)) || l.fourCC[0] || l.fourCC[1] || l.fourCC[2] || l.fourCC[3] ||
+            l.filelen <= 0 || l.filelen > 64 * 1024 * 1024) return false;
         using T = typename std::remove_reference<decltype(vec)>::type::value_type;
         if (l.filelen % sizeof(T) != 0) return false;
-        vec.resize(size_t(l.filelen) / sizeof(T));
+        try { vec.resize(size_t(l.filelen) / sizeof(T)); }
+        catch (const std::bad_alloc&) { return false; }
         fnSeek(baseFs, hFile, l.fileofs, 0);
         return fnRead(baseFs, vec.data(), l.filelen, hFile) == l.filelen;
     };
@@ -652,11 +669,11 @@ static bool LoadBspOccluders(const char* levelName) {
               readLump(6,  texInfos)  &&
               readLump(14, models);
 
-    // Optional material name filtering lumps (if present, used for extra glass/grate filtering)
-    bool hasMatNames = readLump(2, texDatas) && readLump(44, strTable) && readLump(43, strData);
+    // Require material names. Unidentified surfaces must not hide models.
+    const bool hasMatNames = ok && readLump(2, texDatas) && readLump(44, strTable) && readLump(43, strData);
     fnClose(baseFs, hFile);
 
-    if (!ok || models.empty()) return false;
+    if (models.empty() || !hasMatNames) return false;
 
     // Extract ONLY LUMP_MODELS[0] (permanent static worldspawn brushes — never doors/breakables!)
     const BspModel& world = models[0];
@@ -669,8 +686,7 @@ static bool LoadBspOccluders(const char* levelName) {
     constexpr int32_t kRejectSurfMask = 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 | 0x200;
 
     const bool parallel = g_cfg.parallel_scene && frame::mode();
-    const auto opaque = hasMatNames ? ClassifyMaterials(strTable, strData, parallel)
-                                    : std::vector<uint8_t>{};
+    const auto opaque = ClassifyMaterials(strTable, strData, parallel);
     std::vector<OccluderTri> ranges[5];
     RunMapTask(parallel && faceCount >= 2048, [&](unsigned slice, unsigned total) {
         auto& candidates = ranges[slice];
@@ -681,17 +697,15 @@ static bool LoadBspOccluders(const char* levelName) {
             const BspFace& f = faces[fi];
             if (f.dispinfo >= 0) continue;           // Skip displacements
             if (f.numedges < 3 || f.numedges > 64) continue;
-            if (f.area < 8192.0f) continue;          // Only large solid walls/buildings (>= 90x90 units)
+            if (!std::isfinite(f.area) || f.area < 8192.0f) continue;          // Only large solid walls/buildings (>= 90x90 units)
             if (f.texinfo < 0 || size_t(f.texinfo) >= texInfos.size()) continue;
 
             const BspTexInfo& ti = texInfos[f.texinfo];
             if (ti.flags & kRejectSurfMask) continue;
 
-            if (hasMatNames) {
-                if (size_t(ti.texdata) >= texDatas.size()) continue;
-                const size_t id = size_t(texDatas[ti.texdata].nameStringTableID);
-                if (id >= opaque.size() || !opaque[id]) continue;
-            }
+            if (size_t(ti.texdata) >= texDatas.size()) continue;
+            const size_t id = size_t(texDatas[ti.texdata].nameStringTableID);
+            if (id >= opaque.size() || !opaque[id]) continue;
 
             // Collect face polygon vertices
             Vec3 poly[64];
@@ -704,7 +718,12 @@ static bool LoadBspOccluders(const char* levelName) {
                 if (edgeIdx >= edges.size()) { polyN = 0; break; }
                 uint16_t vIdx = (se >= 0) ? edges[edgeIdx].v[0] : edges[edgeIdx].v[1];
                 if (vIdx >= verts.size()) { polyN = 0; break; }
-                poly[polyN++] = verts[vIdx];
+                const Vec3 v = verts[vIdx];
+                if (!(std::abs(v.x)<=65536 && std::abs(v.y)<=65536 && std::abs(v.z)<=65536)) {
+                    polyN = 0;
+                    break;
+                }
+                poly[polyN++] = v;
             }
             if (polyN < 3) continue;
 
@@ -746,7 +765,6 @@ static bool LoadBspOccluders(const char* levelName) {
     }
 
     g_hiz.tris      = std::move(candidates);
-    g_hiz.loadedMap = levelName;
     g_hiz.mapLoaded = !g_hiz.tris.empty();
     g_stats.hiz_occluder_tris.store(g_hiz.tris.size(), std::memory_order_relaxed);
     TurboLog("HiZ v6.0: Loaded %zu solid worldspawn/func_detail occluder tris (%dx%d + %dx%d MinZ mip, %s, workers=%u) from %s",
@@ -1289,8 +1307,9 @@ static size_t FinishPropCommands(unsigned slices) {
     g_filteredStaticProps.resize(write);
     return culled;
 }
+static TurboPreset g_spJobPreset{};
+static inline bool SmallForPreset(const Vec3&,const Vec3&,float,TurboPreset);
 static bool                            g_spJobDoHiZ = false;
-static bool IsSmallModelCulled(const Vec3& bmin, const Vec3& bmax, float distSq);
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq);
 
 static void ExecuteHiZSlice(uint32_t sliceIdx, uint32_t totalSlices) {
@@ -1322,7 +1341,7 @@ static void ExecuteStaticPropSlice(uint32_t sliceIdx, uint32_t totalSlices) {
     for (size_t i = i0; i < i1; ++i) {
         const StaticPropWorkItem& it = g_spWork[i];
         if (it.distSq < 0) continue;
-        bool cull = it.distSq >= kNearSq && (IsSmallModelCulled(it.bmin, it.bmax, it.distSq) ||
+        bool cull = it.distSq >= kNearSq && (SmallForPreset(it.bmin,it.bmax,it.distSq,g_spJobPreset) ||
                     (doHiZ && IsRenderableOccludedByHiZ_Inner(it.org, it.bmin, it.bmax, it.distSq)));
         if (cull) ++range.culled;
         else {
@@ -1351,47 +1370,52 @@ public:
         if (numWorkers == 0) return;
 
         TurboLog("Visibility pool | workers=%u affinity=%llX (0=OS)", numWorkers, (unsigned long long)affinityMask);
-        workers_.reserve(numWorkers);
-        for (uint32_t i = 0; i < numWorkers; ++i) {
-            uint32_t sliceIdx = i + 1; // Slice 0 runs on Main Thread!
-            workers_.emplace_back([this, sliceIdx, affinityMask]() {
-                if (affinityMask != 0) SetThreadAffinityMask(GetCurrentThread(), affinityMask);
-                SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
-                uint64_t seenGen = 0;
-                for (;;) {
-                    uint64_t curGen = jobGen_.load(std::memory_order_acquire);
-                    if (curGen == seenGen) {
-                        for (int sp = 0; sp < 512; ++sp) {
+        try {
+            workers_.reserve(numWorkers);
+            for (uint32_t i = 0; i < numWorkers; ++i) {
+                uint32_t sliceIdx = i + 1; // Slice 0 runs on Main Thread!
+                workers_.emplace_back([this, sliceIdx, affinityMask]() {
+                    if (affinityMask != 0) SetThreadAffinityMask(GetCurrentThread(), affinityMask);
+                    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+                    uint64_t seenGen = 0;
+                    for (;;) {
+                        uint64_t curGen = jobGen_.load(std::memory_order_acquire);
+                        if (curGen == seenGen) {
+                            for (int sp = 0; sp < 512; ++sp) {
+                                curGen = jobGen_.load(std::memory_order_acquire);
+                                if (curGen != seenGen || stop_.load(std::memory_order_relaxed)) break;
+                                YieldProcessor();
+                            }
+                        }
+                        if (curGen == seenGen) {
+                            sleepingWorkers_.fetch_add(1, std::memory_order_seq_cst);
+                            std::unique_lock<std::mutex> lk(mtx_);
+                            cv_.wait(lk, [&]() {
+                                return jobGen_.load(std::memory_order_seq_cst) != seenGen ||
+                                       stop_.load(std::memory_order_acquire);
+                            });
+                            sleepingWorkers_.fetch_sub(1, std::memory_order_relaxed);
                             curGen = jobGen_.load(std::memory_order_acquire);
-                            if (curGen != seenGen || stop_.load(std::memory_order_relaxed)) break;
-                            YieldProcessor();
+                        }
+                        if (stop_.load(std::memory_order_acquire)) break;
+                        if (curGen == seenGen) continue;
+                        seenGen = curGen;
+
+                        if (!TrySlice(curGen,sliceIdx)) continue;
+                        // Pick up ranges assigned to late workers. Never touch
+                        // their snapshots unless we claimed this exact generation.
+                        uint32_t next = sliceIdx;
+                        for (unsigned n=1; n<workerCount_; ++n) {
+                            next = next==workerCount_ ? 1 : next+1;
+                            if (pending_[next].load(std::memory_order_relaxed)==curGen)
+                                TrySlice(curGen,next);
                         }
                     }
-                    if (curGen == seenGen) {
-                        sleepingWorkers_.fetch_add(1, std::memory_order_seq_cst);
-                        std::unique_lock<std::mutex> lk(mtx_);
-                        cv_.wait(lk, [&]() {
-                            return jobGen_.load(std::memory_order_seq_cst) != seenGen ||
-                                   stop_.load(std::memory_order_acquire);
-                        });
-                        sleepingWorkers_.fetch_sub(1, std::memory_order_relaxed);
-                        curGen = jobGen_.load(std::memory_order_acquire);
-                    }
-                    if (stop_.load(std::memory_order_acquire)) break;
-                    if (curGen == seenGen) continue;
-                    seenGen = curGen;
-
-                    if (!TrySlice(curGen,sliceIdx)) continue;
-                    // Pick up ranges assigned to late workers. Never touch
-                    // their snapshots unless we claimed this exact generation.
-                    uint32_t next = sliceIdx;
-                    for (unsigned n=1; n<workerCount_; ++n) {
-                        next = next==workerCount_ ? 1 : next+1;
-                        if (pending_[next].load(std::memory_order_relaxed)==curGen)
-                            TrySlice(curGen,next);
-                    }
-                }
-            });
+                });
+            }
+        } catch (...) {
+            Shutdown();
+            TurboLog("Visibility pool unavailable, using the calling thread.");
         }
     }
 
@@ -1419,6 +1443,7 @@ public:
     // consuming worker output. Only the caller can dereference handles.
     template<class Capture>
     size_t PrepareProps(size_t n, bool pipeline, Capture capture) {
+        g_spJobPreset = g_cfg.preset;
         g_spWork.resize(n);
         g_filteredStaticProps.resize(n);
         if (!pipeline || !workerCount_) {
@@ -1512,9 +1537,10 @@ private:
 
 static RenderJobPool g_jobPool;
 static inline bool SmallForPreset(const Vec3& bmin, const Vec3& bmax, float distSq, TurboPreset preset) {
+    if (preset == TurboPreset::Quality) return false;
     float minDistSq = 1400.0f * 1400.0f;
     float maxRadSq  = 42.0f * 42.0f;
-    float ratioSq   = 0.0028f * 0.0028f; // Quality: < ~3px @ 1080p, tiny props only
+    float ratioSq   = 0.0028f * 0.0028f; // Custom: < ~3px @ 1080p, tiny props only
     if (preset == TurboPreset::Balanced) {
         minDistSq = 1000.0f * 1000.0f;
         maxRadSq  = 56.0f * 56.0f;
@@ -1557,16 +1583,17 @@ static void RunMapTask(bool parallel, const Task& task) {
 }
 
 static void RasterizeHiZFrame(const VMatrix& mat) {
+    const auto& cfg = g_cfg;
     g_hiz.mat = mat;
     g_camClipRowW[0] = mat.m[3][0];
     g_camClipRowW[1] = mat.m[3][1];
     g_camClipRowW[2] = mat.m[3][2];
     g_camClipRowW[3] = mat.m[3][3];
     g_camClipRowValid.store(true, std::memory_order_release);
-    if (g_cfg.parallel_scene && frame::mode() && g_jobPool.WorkerCount() &&
-        g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
+    if (cfg.parallel_scene && frame::mode() && g_jobPool.WorkerCount() &&
+        cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
         g_propModels.advance();
-        g_propModels.collect = g_cfg.enable_staticprop_cull;
+        g_propModels.collect = cfg.enable_staticprop_cull;
         g_models.advance();
         g_models.collect = true;
     } else {
@@ -1574,7 +1601,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_propModels.clear();
     }
 
-    if (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
+    if (cfg.enable_hiz_occlusion && g_hiz.mapLoaded) {
         // Skip full software rasterization when camera matrix is unchanged!
         if (g_hiz.hasRasterMat && std::memcmp(&g_hiz.lastRasterMat, &mat, sizeof(VMatrix)) == 0) {
             g_hiz.frameValid = true;
@@ -1585,14 +1612,14 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         g_hiz.lastRasterMat = mat;
         g_hiz.hasRasterMat  = true;
 
-        const bool early = g_cfg.parallel_scene && frame::mode()==1 &&
+        const bool early = cfg.parallel_scene && frame::mode()==1 &&
             GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed);
         if (early && g_depth.consume(g_hiz,g_mapGeneration,g_jobPool.WorkerCount())) {
             g_hiz.frameValid=true;
             return;
         }
         frame::Scope project(frame::Project);
-        const auto mode = frame::mode();
+        const auto mode = cfg.parallel_scene ? frame::mode() : 0;
         // During a late raster we can still reuse the immutable projection.
         const bool projected = early && g_depth.copyProjection(g_hiz,g_mapGeneration,
             g_jobPool.WorkerCount(),g_projected[0]);
@@ -1617,7 +1644,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         project.finish();
         frame::Scope raster(frame::Raster);
         // Legacy multi-band draws keep their exact original edge origins.
-        const bool legacy = visible >= 1400 && g_jobPool.WorkerCount();
+        const bool legacy = cfg.parallel_scene && visible >= 1400 && g_jobPool.WorkerCount();
         const bool candidate = !legacy && mode && g_jobPool.WorkerCount() && pixels >= 24000;
         auto& policy = g_bandPolicy[pixels < 60000 ? 0 : pixels < 150000 ? 1 : 2];
         const bool extra = candidate && (mode == 2 || policy.choose());
@@ -1643,12 +1670,6 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
     g_hiz.frameValid = true;
 }
 
-// Projected Screen-Size Culler (3 cycles, zero sqrt!): skips tiny distant debris/props
-// that project smaller than N pixels on screen (never culls players/vehicles in Quality/Balanced/MaxFPS!)
-static inline bool IsSmallModelCulled(const Vec3& bmin,const Vec3& bmax,float distSq) {
-    return SmallForPreset(bmin,bmax,distSq,g_cfg.preset);
-}
-
 static bool IsRenderableOccludedByHiZ_Inner(const Vec3& org, const Vec3& bmin, const Vec3& bmax, float distSq) {
     if (distSq < kNearSq) return false;
     ProjectedBox box;
@@ -1668,6 +1689,7 @@ static bool TestCandidate(ModelCandidates& list, unsigned key, const Vec3& org,
 }
 
 static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& outSmallCulled) {
+    const auto& cfg = g_cfg;
     outSmallCulled = false;
     if (!g_hiz.frameValid || !g_pEngineClient) return false;
 
@@ -1685,11 +1707,11 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
     Vec3 bmin{}, bmax{};
     RenderableGetBounds(renderable, bmin, bmax);
 
-    if (allowSmallCull && g_cfg.enable_staticprop_cull && IsSmallModelCulled(bmin, bmax, distSq)) {
+    if (allowSmallCull && cfg.enable_staticprop_cull && SmallForPreset(bmin,bmax,distSq,cfg.preset)) {
         outSmallCulled = true;
         return true;
     }
-    if (!g_cfg.enable_hiz_occlusion || !g_hiz.mapLoaded) return false;
+    if (!cfg.enable_hiz_occlusion || !g_hiz.mapLoaded) return false;
 
     // Require valid non-degenerate bounds so custom Lua entities with empty bounds are NEVER falsely culled
     if (!allowSmallCull && (bmax.x - bmin.x) <= 1.0f && (bmax.y - bmin.y) <= 1.0f && (bmax.z - bmin.z) <= 1.0f) {
@@ -1711,7 +1733,8 @@ static FnDrawModel g_origNextBotDraw      = nullptr;
 static FnDrawModel g_origPlayerDraw       = nullptr;
 
 static inline bool TryCullDrawModel(void* renderable, int flags, bool allowSmallCull, bool isSentOrPlayer) {
-    if (!(g_cfg.enable_hiz_occlusion || (allowSmallCull && g_cfg.enable_staticprop_cull)) ||
+    const auto& cfg = g_cfg;
+    if (!OptimizeScene(cfg) || !(cfg.enable_hiz_occlusion || (allowSmallCull && cfg.enable_staticprop_cull)) ||
         !renderable || (flags & 1) == 0 || (flags & 0x48000000) != 0) {
         return false;
     }
@@ -1779,10 +1802,11 @@ static FnDrawStaticProps g_origDrawStaticProps = nullptr;
 static std::atomic<bool> g_staticPropHooked{false};
 
 static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bShadowDepth, bool bWireframe) {
+    const auto& cfg = g_cfg;
     static thread_local bool drawing=false;
     const auto owner=frame::owner.load(std::memory_order_relaxed);
-    if (drawing || (owner && GetCurrentThreadId()!=owner) ||
-        !g_cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
+    if (drawing || !OptimizeScene(cfg) ||
+        !cfg.enable_staticprop_cull || bShadowDepth || bWireframe || !pProps || count <= 0 || !g_pEngineClient) {
         frame::PassTimer timing(frame::StaticDraw);
         g_origDrawStaticProps(self, pProps, count, bShadowDepth, bWireframe);
         return;
@@ -1820,11 +1844,11 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     }
 
     uint64_t culled = 0;
-    const bool doHiZ = g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
-    const bool prepare = g_cfg.parallel_scene && frame::mode();
+    const bool doHiZ = cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
+    const bool prepare = cfg.parallel_scene && frame::mode();
     // Only replace the native array builder, never the model renderer.
     // Validate the full batch before publishing any work to the pool.
-    if (prepare && owner && g_cfg.native_prop_commands && g_propBackend.eligible(count)) {
+    if (prepare && owner && cfg.native_prop_commands && g_propBackend.eligible(count)) {
         g_propBatch.active=true;
         for (int i=0;i<count;++i) {
             if (!g_propBackend.accepts(pProps[i])) {
@@ -1906,7 +1930,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
             if (packet) { bmin=packet->items[i].lo; bmax=packet->items[i].hi; }
             else RenderableGetBounds(prop, bmin, bmax);
 
-            bool reject = IsSmallModelCulled(bmin,bmax,distSq);
+            bool reject = SmallForPreset(bmin,bmax,distSq,cfg.preset);
             if (!reject && doHiZ && prepare && g_propModels.collect) {
                 const auto id = reinterpret_cast<uintptr_t>(prop) >> 3;
                 const unsigned key = (id ^ (id >> 12)) & (ModelCandidates::capacity-1);
@@ -1954,8 +1978,9 @@ static FnDrawModel       g_origParticleDrawModel = nullptr;
 static std::atomic<bool> g_particleHooked{false};
 
 static int Hook_ParticleDrawModel(void* renderable, int flags) {
+    const auto& cfg = g_cfg;
     frame::PassTimer timing(frame::Particle);
-    if (g_cfg.enable_particle_cull && renderable && g_camValid.load(std::memory_order_relaxed)) {
+    if (OptimizeScene(cfg) && cfg.enable_particle_cull && renderable && g_camValid.load(std::memory_order_relaxed)) {
         if (g_hiz.needsRaster && g_pEngineClient) {
             g_hiz.needsRaster = false;
             RasterizeHiZFrame(EngWorldToScreen());
@@ -1979,9 +2004,9 @@ static int Hook_ParticleDrawModel(void* renderable, int flags) {
 
                 if (distSq > safeClose * safeClose) {
                     float maxDist = 3200.0f;
-                    if (g_cfg.preset == TurboPreset::Balanced)     maxDist = 2400.0f;
-                    else if (g_cfg.preset == TurboPreset::MaxFPS)  maxDist = 1600.0f;
-                    else if (g_cfg.preset == TurboPreset::Extreme) maxDist = 1100.0f;
+                    if (cfg.preset == TurboPreset::Balanced)     maxDist = 2400.0f;
+                    else if (cfg.preset == TurboPreset::MaxFPS)  maxDist = 1600.0f;
+                    else if (cfg.preset == TurboPreset::Extreme) maxDist = 1100.0f;
 
                     bool cull = (distSq > (maxDist * maxDist));
                     if (!cull && g_camClipRowValid.load(std::memory_order_acquire)) {
@@ -1991,7 +2016,7 @@ static int Hook_ParticleDrawModel(void* renderable, int flags) {
                             cull = true;
                         }
                     }
-                    if (!cull && g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded &&
+                    if (!cull && cfg.enable_hiz_occlusion && g_hiz.mapLoaded &&
                         IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq)) {
                         cull = true;
                     }
@@ -2018,7 +2043,8 @@ static FnInterpolate g_origBaseEntInterp  = nullptr;
 static FnInterpolate g_origBaseAnimInterp = nullptr;
 
 static inline bool ShouldThrottleInterpolate(void* ent) {
-    if (!g_cfg.enable_interp_throttle || !ent || !g_camValid.load(std::memory_order_relaxed)) {
+    const auto& cfg = g_cfg;
+    if (!OptimizeScene(cfg) || !cfg.enable_interp_throttle || !ent || !g_camValid.load(std::memory_order_relaxed)) {
         return false;
     }
     void* rend = reinterpret_cast<uint8_t*>(ent) + 8;
@@ -2052,14 +2078,14 @@ static inline bool ShouldThrottleInterpolate(void* ent) {
     if (behindWall) {
         interval = 6ULL;
     } else if (behindCam) {
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
+        interval = (cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
     } else {
-        float farDist = (g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme)
+        float farDist = (cfg.preset == TurboPreset::MaxFPS || cfg.preset == TurboPreset::Extreme)
                         ? 1200.0f : 1600.0f;
         if (distSq < (farDist * farDist)) {
             return false;
         }
-        if ((g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme) &&
+        if ((cfg.preset == TurboPreset::MaxFPS || cfg.preset == TurboPreset::Extreme) &&
             distSq >= (2200.0f * 2200.0f)) {
             interval = 4ULL;
         } else {
@@ -2103,7 +2129,8 @@ static FnUpdateClientSideAnim g_origHl2mpPlyUCSA = nullptr;
 static FnUpdateClientSideAnim g_origNextBotUCSA  = nullptr;
 
 static inline bool ShouldThrottleClientAnim(void* ent) {
-    if ((!g_cfg.enable_bone_cache && !g_cfg.enable_interp_throttle) || !ent || !g_camValid.load(std::memory_order_relaxed)) {
+    const auto& cfg = g_cfg;
+    if (!OptimizeScene(cfg) || (!cfg.enable_bone_cache && !cfg.enable_interp_throttle) || !ent || !g_camValid.load(std::memory_order_relaxed)) {
         return false;
     }
     void* rend = reinterpret_cast<uint8_t*>(ent) + 8;
@@ -2140,17 +2167,17 @@ static inline bool ShouldThrottleClientAnim(void* ent) {
 
     uint64_t interval = 1ULL;
     if (behindWall) {
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 10ULL : 8ULL;
+        interval = (cfg.preset == TurboPreset::Extreme) ? 10ULL : 8ULL;
     } else if (behindCam) {
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 8ULL : 6ULL;
+        interval = (cfg.preset == TurboPreset::Extreme) ? 8ULL : 6ULL;
     } else {
-        float nearDist = (g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme)
+        float nearDist = (cfg.preset == TurboPreset::MaxFPS || cfg.preset == TurboPreset::Extreme)
                          ? 500.0f : 700.0f;
         if (distSq < (nearDist * nearDist)) {
             return false; // Close & visible: always 100% full rate!
         }
         if (distSq >= (1400.0f * 1400.0f)) {
-            interval = (g_cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
+            interval = (cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
         } else {
             interval = 2ULL;
         }
@@ -2210,7 +2237,8 @@ static uint64_t        g_thinkPassFrame = 0;
 static uint64_t        g_thinkPassId    = 0;
 
 static inline bool ShouldThrottleSentThink(void* thinkable, bool isPointEntity) {
-    if (!g_cfg.enable_interp_throttle || !thinkable || !g_camValid.load(std::memory_order_relaxed)) {
+    const auto& cfg = g_cfg;
+    if (!OptimizeScene(cfg) || !cfg.enable_interp_throttle || !thinkable || !g_camValid.load(std::memory_order_relaxed)) {
         return false;
     }
     // Verified MI layout: IClientRenderable is at +8, IClientThinkable is at +24 -> delta = -16
@@ -2285,14 +2313,14 @@ static inline bool ShouldThrottleSentThink(void* thinkable, bool isPointEntity) 
     if (behindWall) {
         interval = 6ULL;
     } else if (behindCam) {
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
+        interval = (cfg.preset == TurboPreset::Extreme) ? 6ULL : 4ULL;
     } else {
-        float farDist = (g_cfg.preset == TurboPreset::MaxFPS || g_cfg.preset == TurboPreset::Extreme)
+        float farDist = (cfg.preset == TurboPreset::MaxFPS || cfg.preset == TurboPreset::Extreme)
                         ? 850.0f : 1100.0f;
         if (distSq < (farDist * farDist)) {
             return false;
         }
-        interval = (g_cfg.preset == TurboPreset::Extreme) ? 4ULL : 3ULL;
+        interval = (cfg.preset == TurboPreset::Extreme) ? 4ULL : 3ULL;
     }
 
     if (((pass + idx) % interval) != 0ULL) {
@@ -2329,7 +2357,7 @@ static void Hook_SentPointClientThink(void* thinkable) {
 // ---------------------------------------------------------------------------
 // 3. CClientShadowMgr Hooks:
 //    - PreRender (vt[14]): Updates per-frame camera + arms BSP Hi-Z raster ONCE per frame
-//    - ComputeShadowTextures (vt[27]): Half-rate smart RTT shadow cache in Quality preset!
+//    - ComputeShadowTextures (vt[27]): Optional shadow throttling for Custom only.
 // ---------------------------------------------------------------------------
 using FnShadowPreRender   = void (*)(void* self);
 using FnComputeShadows    = void (*)(void* self, const void* pView, int leafCount, void* pLeafList);
@@ -2339,31 +2367,42 @@ static FnComputeShadows  g_origComputeShadows  = nullptr;
 static uint64_t          g_lastShadowUpdateFrame = 0;
 static Vec3              g_lastShadowCamOrg{};
 
-static void Hook_ShadowPreRender(void* self) {
-    AcquireInterfaces();
+// Quality only observes world entry. Never start workers or load occlusion
+// data when a running Quality session requests a different profile.
+static bool ObserveOnly(const TurboConfig& cfg) {
+    return cfg.preset == TurboPreset::Quality ||
+        !(cfg.enable_bone_cache || cfg.enable_smart_shadows || cfg.enable_hiz_occlusion ||
+          cfg.enable_staticprop_cull || cfg.enable_particle_cull || cfg.enable_interp_throttle);
+}
 
-    // Configure adaptive Hi-Z resolution & persistent worker pool for this CPU tier
-    uint32_t hizWorkers = EnginePatch_GetHiZWorkerCount();
-    g_hiz.useAVX2 = EnginePatch_HasAVX2();
-    if (hizWorkers >= 2) {
-        g_hiz.w       = 256;
-        g_hiz.h       = 144;
-        g_hiz.mipW    = 64;
-        g_hiz.mipH    = 36;
-        g_hiz.maxTris = 4096;
-    } else {
-        g_hiz.w       = 160;
-        g_hiz.h       = 92;
-        g_hiz.mipW    = 40;
-        g_hiz.mipH    = 23;
-        g_hiz.maxTris = 1536;
+static void ClearScene() {
+    g_models.clear();
+    g_propModels.clear();
+    if (g_camValid.exchange(false, std::memory_order_relaxed)) {
+        std::fill_n(g_thinkTrack, kThinkTrackSlots, ThinkTrackEntry{});
+        g_thinkPassFrame = g_thinkPassId = 0;
+        for (auto& s : g_visTrack) s.culledFrame.store(0, std::memory_order_relaxed);
+        // Expire all borrowed poses without touching banks still in use.
+        g_renderFrame.fetch_add(16, std::memory_order_relaxed);
     }
-    g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
-    if (g_poseStorage && GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed))
-        g_poses.flush();
-    frame::beginPass(g_renderFrame.fetch_add(1, std::memory_order_relaxed)+1);
+    g_lastShadowUpdateFrame = 0;
+    g_camClipRowValid.store(false, std::memory_order_relaxed);
+    g_localRenderable.store(nullptr, std::memory_order_relaxed);
+    g_hiz.frameValid = g_hiz.needsRaster = false;
+    if (!g_hiz.loadedMap.empty()) {
+        g_hiz.loadedMap.clear();
+        g_hiz.hasRasterMat = g_hiz.mapLoaded = false;
+        g_hiz.tris.clear();
+        g_stats.hiz_occluder_tris.store(0, std::memory_order_relaxed);
+        ++g_mapGeneration;
+    }
+}
 
-    if (EngIsInGame()) {
+static void Hook_ShadowPreRender(void* self) {
+    const auto& cfg = g_cfg;
+    if (!g_pEngineClient) AcquireInterfaces();
+    const bool inGame = EngIsInGame();
+    if (inGame) {
         if (!g_hud.in_world.exchange(true, std::memory_order_acq_rel)) {
             g_hud.queue_remaining.store(0, std::memory_order_relaxed);
             g_hud.dl_active.store(0, std::memory_order_relaxed);
@@ -2374,17 +2413,38 @@ static void Hook_ShadowPreRender(void* self) {
         if (FastJoin_IsInProgress()) {
             FastJoin_OnFirstWorldFrame();
         }
+    } else {
+        g_hud.in_world.store(false, std::memory_order_release);
+    }
+
+    if (!g_sceneReady.load(std::memory_order_acquire) || GetCurrentThreadId()!=frame::owner.load(std::memory_order_relaxed)) {
+        g_origShadowPreRender(self);
+        return;
+    }
+    if (g_poseStorage) g_poses.flush();
+    frame::beginPass(g_renderFrame.fetch_add(1, std::memory_order_relaxed)+1);
+    if (inGame && cfg.preset != TurboPreset::Quality) {
+        if (!g_pEntityList || !g_pFileSystem) AcquireInterfaces();
         void* localEnt = GetLocalPlayerEntity();
         if (localEnt) {
             void* localRend = reinterpret_cast<uint8_t*>(localEnt) + 8;
             g_localRenderable.store(localRend, std::memory_order_relaxed);
             g_camOrigin = RenderableGetOrigin(localRend);
             g_camValid.store(true, std::memory_order_relaxed);
+        } else {
+            ClearScene();
+            g_origShadowPreRender(self);
+            return;
         }
 
-        if (g_cfg.enable_hiz_occlusion) {
+        if (cfg.enable_hiz_occlusion) {
             const char* lvl = EngGetLevelName();
-            if (lvl && lvl[0] && g_hiz.loadedMap != lvl) {
+            if (!lvl || !lvl[0]) {
+                ClearScene();
+                g_origShadowPreRender(self);
+                return;
+            }
+            if (g_hiz.loadedMap != lvl) {
                 g_models.clear();
                 g_propModels.clear();
                 g_projectionPolicy = {};
@@ -2393,40 +2453,33 @@ static void Hook_ShadowPreRender(void* self) {
             }
         }
         g_hiz.frameValid  = false;
-        g_hiz.needsRaster = (g_cfg.enable_hiz_occlusion && g_hiz.mapLoaded) ||
-                            g_cfg.enable_staticprop_cull ||
-                            g_cfg.enable_bone_cache ||
-                            g_cfg.enable_particle_cull ||
-                            g_cfg.enable_interp_throttle;
+        g_hiz.needsRaster = (cfg.enable_hiz_occlusion && g_hiz.mapLoaded) ||
+                            cfg.enable_staticprop_cull ||
+                            cfg.enable_bone_cache ||
+                            cfg.enable_particle_cull ||
+                            cfg.enable_interp_throttle;
     } else {
-        g_hud.in_world.store(false, std::memory_order_release);
-        g_models.clear();
-        g_propModels.clear();
-        if (g_camValid.exchange(false, std::memory_order_relaxed)) {
-            std::memset(g_thinkTrack, 0, sizeof(g_thinkTrack));
-            g_thinkPassFrame = 0;
-            g_thinkPassId    = 0;
-            for (auto& s : g_visTrack) s.culledFrame.store(0, std::memory_order_relaxed);
-        }
-        g_camClipRowValid.store(false, std::memory_order_relaxed);
-        g_localRenderable.store(nullptr, std::memory_order_relaxed);
-        g_hiz.frameValid  = false;
-        g_hiz.needsRaster = false;
+        ClearScene();
     }
 
     g_origShadowPreRender(self);
 }
 
 static void Hook_ComputeShadowTextures(void* self, const void* pView, int leafCount, void* pLeafList) {
+    const auto& cfg = g_cfg;
     frame::PassTimer timing(frame::Shadows);
+    if (!OptimizeScene(cfg)) {
+        g_origComputeShadows(self, pView, leafCount, pLeafList);
+        return;
+    }
     // At shadow preparation the engine can already supply the target view.
     // DrawModel revalidates against the authoritative view after this pass.
     if (pView && g_hiz.needsRaster && g_hiz.mapLoaded && g_pEngineClient &&
-        g_cfg.enable_hiz_occlusion && g_cfg.parallel_scene && frame::mode()==1 &&
+        cfg.enable_hiz_occlusion && cfg.parallel_scene && frame::mode()==1 &&
         GetCurrentThreadId()==frame::owner.load(std::memory_order_relaxed)) {
         g_depth.submit(g_hiz,EngWorldToScreen(),g_mapGeneration,g_jobPool.WorkerCount());
     }
-    if (g_cfg.enable_smart_shadows && g_cfg.preset == TurboPreset::Quality && g_camValid.load(std::memory_order_relaxed)) {
+    if (cfg.enable_smart_shadows && cfg.preset == TurboPreset::Custom && g_camValid.load(std::memory_order_relaxed)) {
         uint64_t curFrame = g_renderFrame.load(std::memory_order_relaxed);
         float dx = g_camOrigin.x - g_lastShadowCamOrg.x;
         float dy = g_camOrigin.y - g_lastShadowCamOrg.y;
@@ -2434,7 +2487,7 @@ static void Hook_ComputeShadowTextures(void* self, const void* pView, int leafCo
         float movedSq = dx * dx + dy * dy + dz * dz;
 
         // Refresh full RTT shadows every 2nd frame (or immediately if player moved > 48 units)
-        if ((curFrame - g_lastShadowUpdateFrame) < 2ULL && movedSq < (48.0f * 48.0f)) {
+        if (g_lastShadowUpdateFrame && (curFrame - g_lastShadowUpdateFrame) < 2ULL && movedSq < (48.0f * 48.0f)) {
             g_stats.shadows_throttled.fetch_add(1, std::memory_order_relaxed);
             return;
         }
@@ -2451,10 +2504,6 @@ static std::atomic<bool> g_renderHooked{false};
 
 void RenderTurbo_TryHook() {
     if (g_renderHooked.load(std::memory_order_acquire)) return;
-    if (!g_cfg.enable_bone_cache && !g_cfg.enable_smart_shadows &&
-        !g_cfg.enable_hiz_occlusion && !g_cfg.enable_staticprop_cull &&
-        !g_cfg.enable_particle_cull && !g_cfg.enable_interp_throttle) return;
-
     HMODULE hClient = GetModuleHandleA("client.dll");
     if (!hClient) return;
 
@@ -2463,7 +2512,34 @@ void RenderTurbo_TryHook() {
 
     AcquireInterfaces();
 
-    // Configure adaptive Hi-Z resolution & persistent worker pool for this CPU tier
+    const auto& cfg = g_cfg;
+    const bool observerOnly = ObserveOnly(cfg);
+    // Install the shared world-entry observer first. Without it we cannot
+    // establish a valid view lifetime, so leave every other hook disabled.
+    void** shadowVt = FindRttiVTableWithOffset(hClient, ".?AVCClientShadowMgr@@", 0);
+    const bool hookShadows = !observerOnly && cfg.enable_smart_shadows;
+    DWORD oldProt = 0;
+    const size_t span = sizeof(void*) * (hookShadows ? 14 : 1);
+    if (!shadowVt || !shadowVt[14] || (hookShadows && !shadowVt[27]) ||
+        !VirtualProtect(&shadowVt[14], span, PAGE_EXECUTE_READWRITE, &oldProt)) {
+        TurboLog("RenderTurbo: PreRender unavailable, native scene retained.");
+        g_renderHooked.store(true, std::memory_order_release);
+        return;
+    }
+    g_origShadowPreRender = reinterpret_cast<FnShadowPreRender>(shadowVt[14]);
+    shadowVt[14] = reinterpret_cast<void*>(&Hook_ShadowPreRender);
+    if (hookShadows) {
+        g_origComputeShadows = reinterpret_cast<FnComputeShadows>(shadowVt[27]);
+        shadowVt[27] = reinterpret_cast<void*>(&Hook_ComputeShadowTextures);
+    }
+    VirtualProtect(&shadowVt[14], span, oldProt, &oldProt);
+    if (observerOnly) {
+        TurboLog("RenderTurbo: native scene, world entry observer only.");
+        g_renderHooked.store(true, std::memory_order_release);
+        return;
+    }
+
+    // Configure the immutable CPU tier once, not on every view pass.
     uint32_t hizWorkers = EnginePatch_GetHiZWorkerCount();
     g_hiz.useAVX2 = EnginePatch_HasAVX2();
     if (hizWorkers >= 2) {
@@ -2479,18 +2555,20 @@ void RenderTurbo_TryHook() {
         g_hiz.mipH    = 23;
         g_hiz.maxTris = 1536;
     }
-    g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
+    if (cfg.parallel_scene && (cfg.enable_hiz_occlusion || cfg.enable_staticprop_cull))
+        g_jobPool.Start(hizWorkers, EnginePatch_GetHiZWorkerMask());
 
-    if (hizWorkers>=2 && g_cfg.parallel_scene && g_cfg.enable_hiz_occlusion &&
-        g_cfg.enable_smart_shadows) g_depth.start(hizWorkers>=4);
+    if (hizWorkers>=2 && cfg.parallel_scene && cfg.enable_hiz_occlusion &&
+        cfg.enable_smart_shadows) g_depth.start(hizWorkers>=4);
 
     // 1. Hook C_BaseAnimating IClientRenderable secondary vtable (voff=8):
     //    vt[16] = SetupBones, vt[10] = DrawModel -> patched across ALL .rdata subclasses!
     void** animRendVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseAnimating@@", 8);
     if (animRendVt) {
-        if (g_cfg.enable_bone_cache && !g_origSetupBones) {
-            g_boneCache = new BoneCacheSlot[kBoneCacheSlots]();
-            if (hizWorkers >= 2 && g_cfg.parallel_scene && g_poses.start()) {
+        if (cfg.enable_bone_cache && !g_origSetupBones && animRendVt[16])
+            g_boneCache = new (std::nothrow) BoneCacheSlot[kBoneCacheSlots]();
+        if (g_boneCache && !g_origSetupBones) {
+            if (hizWorkers >= 2 && cfg.parallel_scene && g_poses.start()) {
                 g_poseStorage = new (std::nothrow) PoseTask[kBoneCacheSlots];
                 if (!g_poseStorage) g_poses.shutdown();
             }
@@ -2500,7 +2578,7 @@ void RenderTurbo_TryHook() {
             TurboLog("RenderTurbo: Hooked C_BaseAnimating::SetupBones (vt[16], orig=%p) across %d entity vtables.",
                      g_origSetupBones, nBones);
         }
-        if ((g_cfg.enable_hiz_occlusion || g_cfg.enable_staticprop_cull) && !g_origDrawModel) {
+        if ((cfg.enable_hiz_occlusion || cfg.enable_staticprop_cull) && !g_origDrawModel && animRendVt[10]) {
             g_origDrawModel = reinterpret_cast<FnDrawModel>(animRendVt[10]);
             int nDraw = ReplaceAllRdataVTableRefs(hClient, reinterpret_cast<void*>(g_origDrawModel),
                                                   reinterpret_cast<void*>(&Hook_DrawModel));
@@ -2512,7 +2590,7 @@ void RenderTurbo_TryHook() {
     }
 
     // 1b. v5.2 Extend BSP Hi-Z Occlusion Culler to Scripted Entities & Players (previously bypassed C_BaseAnimating::DrawModel!)
-    if (g_cfg.enable_hiz_occlusion) {
+    if (cfg.enable_hiz_occlusion) {
         auto hookRendDraw = [&](const char* rtti, FnDrawModel& origSlot, FnDrawModel hookFn, const char* label) {
             if (origSlot) return;
             void** vt = FindRttiVTableWithOffset(hClient, rtti, 8);
@@ -2534,28 +2612,8 @@ void RenderTurbo_TryHook() {
         hookRendDraw(".?AVC_GMOD_Player@@", g_origPlayerDraw,   &Hook_PlayerDrawModel,   "C_GMOD_Player");
     }
 
-    // 2. Hook CClientShadowMgr (voff=0): vt[14] = PreRender, vt[27] = ComputeShadowTextures
-    void** shadowVt = FindRttiVTableWithOffset(hClient, ".?AVCClientShadowMgr@@", 0);
-    if (shadowVt) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(&shadowVt[14], sizeof(void*) * 14, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            g_origShadowPreRender = reinterpret_cast<FnShadowPreRender>(shadowVt[14]);
-            shadowVt[14] = reinterpret_cast<void*>(&Hook_ShadowPreRender);
-
-            if (g_cfg.enable_smart_shadows) {
-                g_origComputeShadows = reinterpret_cast<FnComputeShadows>(shadowVt[27]);
-                shadowVt[27] = reinterpret_cast<void*>(&Hook_ComputeShadowTextures);
-            }
-            VirtualProtect(&shadowVt[14], sizeof(void*) * 14, oldProt, &oldProt);
-            TurboLog("RenderTurbo: Hooked CClientShadowMgr::PreRender (vt[14]) & ComputeShadowTextures (vt[27], SmartShadows=%s).",
-                     g_cfg.enable_smart_shadows ? "ON" : "OFF");
-        }
-    } else {
-        TurboLog("RenderTurbo: .?AVCClientShadowMgr@@ vtable not found.");
-    }
-
     // 3. Hook StaticPropMgrClient004::DrawStaticProps (engine.dll vt[13]) for map static prop Hi-Z + small culler!
-    if (!g_staticPropHooked.load(std::memory_order_relaxed)) {
+    if (cfg.enable_staticprop_cull && !g_staticPropHooked.load(std::memory_order_relaxed)) {
         HMODULE hEng = GetModuleHandleA("engine.dll");
         if (hEng) {
             auto ci = reinterpret_cast<FnCreateInterface>(GetProcAddress(hEng, "CreateInterface"));
@@ -2567,7 +2625,7 @@ void RenderTurbo_TryHook() {
                         DWORD oldProt = 0;
                         if (VirtualProtect(&spVt[13], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
                             g_origDrawStaticProps = reinterpret_cast<FnDrawStaticProps>(spVt[13]);
-                            if (g_cfg.native_prop_commands) {
+                            if (cfg.native_prop_commands) {
                                 const bool supported=g_propBackend.bind(hEng,ci("VEngineModel016",nullptr),spVt[13]);
                                 TurboLog("Static model array | ABI=%s",supported ? "verified" : "fallback");
                             }
@@ -2584,7 +2642,7 @@ void RenderTurbo_TryHook() {
     }
 
     // 4. v4.1 Hook CNewParticleEffect::IClientRenderable::DrawModel (voff=16, vt[10]) for Particle Culler!
-    if (!g_particleHooked.load(std::memory_order_relaxed)) {
+    if (cfg.enable_particle_cull && !g_particleHooked.load(std::memory_order_relaxed)) {
         void** partVt = FindRttiVTableWithOffset(hClient, ".?AVCNewParticleEffect@@", 16);
         if (partVt && partVt[10]) {
             g_origParticleDrawModel = reinterpret_cast<FnDrawModel>(partVt[10]);
@@ -2599,7 +2657,7 @@ void RenderTurbo_TryHook() {
     }
 
     // 5. v4.1 Hook C_BaseEntity & C_BaseAnimating::Interpolate (voff=0, vt[100]) for Behind-Camera & Far Throttle!
-    if (!g_origBaseEntInterp) {
+    if (cfg.enable_interp_throttle && !g_origBaseEntInterp) {
         void** entVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseEntity@@", 0);
         if (entVt && entVt[100]) {
             g_origBaseEntInterp = reinterpret_cast<FnInterpolate>(entVt[100]);
@@ -2609,7 +2667,7 @@ void RenderTurbo_TryHook() {
                      g_origBaseEntInterp, nEnt);
         }
     }
-    if (!g_origBaseAnimInterp) {
+    if (cfg.enable_interp_throttle && !g_origBaseAnimInterp) {
         void** animVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseAnimating@@", 0);
         if (animVt && animVt[100] && reinterpret_cast<void*>(animVt[100]) != reinterpret_cast<void*>(g_origBaseEntInterp)) {
             g_origBaseAnimInterp = reinterpret_cast<FnInterpolate>(animVt[100]);
@@ -2621,7 +2679,7 @@ void RenderTurbo_TryHook() {
     }
 
     // 6. v5.2 Hook UpdateClientSideAnimation (voff=0, vt[236]) across C_BaseAnimating / Players / NextBots!
-    {
+    if (cfg.enable_bone_cache || cfg.enable_interp_throttle) {
         auto hookUcsa = [&](const char* rtti, FnUpdateClientSideAnim& origSlot, FnUpdateClientSideAnim hookFn, const char* label) {
             if (origSlot) return;
             void** vt = FindRttiVTableWithOffset(hClient, rtti, 0);
@@ -2649,7 +2707,7 @@ void RenderTurbo_TryHook() {
     }
 
     // 7. v5.2 Hook Scripted Entity ClientThink (IClientThinkable voff=24, vt[1]) with CLIENT_THINK_ALWAYS detector!
-    {
+    if (cfg.enable_interp_throttle) {
         void** baseAnimThinkVt = FindRttiVTableWithOffset(hClient, ".?AVC_BaseAnimating@@", 24);
         void* emptyBaseThink = (baseAnimThinkVt && baseAnimThinkVt[1]) ? baseAnimThinkVt[1] : nullptr;
         auto hookThink = [&](const char* rtti, FnClientThink& origSlot, FnClientThink hookFn, const char* label) {
@@ -2675,6 +2733,7 @@ void RenderTurbo_TryHook() {
         hookThink(".?AVC_SENT_point@@", g_origSentPointThink, &Hook_SentPointClientThink, "C_SENT_point");
     }
 
+    g_sceneReady.store(true, std::memory_order_release);
     g_renderHooked.store(true, std::memory_order_release);
 }
 
@@ -2683,9 +2742,14 @@ void RenderTurbo_OnPresent() {
 }
 
 void RenderTurbo_Shutdown() {
+    g_sceneReady.store(false, std::memory_order_release);
     g_hiz.frameValid = false;
     g_camValid.store(false, std::memory_order_relaxed);
     g_depth.shutdown();
     g_poses.shutdown();
     g_jobPool.Shutdown();
+    delete[] g_poseStorage;
+    g_poseStorage = nullptr;
+    delete[] g_boneCache;
+    g_boneCache = nullptr;
 }
