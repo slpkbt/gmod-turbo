@@ -1,7 +1,8 @@
 #include "config.h"
 #include "console.h"
 #include <commctrl.h>
-#include <richedit.h>
+#include "console_text.h"
+#include "console_rtf.h"
 #include <dwmapi.h>
 #include <algorithm>
 #include <deque>
@@ -10,55 +11,33 @@
 
 namespace console {
 namespace {
-using Text = std::wstring;
-constexpr COLORREF base=RGB(17,20,27), panel=RGB(30,35,46), ink=RGB(226,232,242),
-    muted=RGB(154,168,190), mint=RGB(98,226,193), error=RGB(255,124,130), warn=RGB(255,202,107);
-constexpr int limit=1500000;
-Text wide(const char* p) {
-    if (!p || !*p) return {};
-    int n=MultiByteToWideChar(CP_UTF8,0,p,-1,nullptr,0);
-    if (!n) return {};
-    Text t(n,0);
-    MultiByteToWideChar(CP_UTF8,0,p,-1,t.data(),n);
-    t.pop_back();
-    return t;
-}
-std::string utf8(const Text& t) {
-    int n=WideCharToMultiByte(CP_UTF8,0,t.data(),int(t.size()),nullptr,0,nullptr,nullptr);
-    std::string s(n,0);
-    WideCharToMultiByte(CP_UTF8,0,t.data(),int(t.size()),s.data(),n,nullptr,nullptr);
-    return s;
-}
-Text lower(Text t) {
-    CharLowerBuffW(t.data(),DWORD(t.size()));
-    return t;
-}
+using namespace detail;
 Text read(HWND h) {
     Text s(GetWindowTextLengthW(h)+1,0);
     s.resize(GetWindowTextW(h,s.data(),int(s.size())));
     return s;
 }
 
-struct Part { Text text; COLORREF color; };
-struct Line {
-    std::vector<Part> parts;
-    Text key;
-    int kind=0;
-    void classify() {
-        if (key.find(L"error")!=Text::npos || key.find(L"ошиб")!=Text::npos ||
-            key.find(L"failed")!=Text::npos || key.find(L"unknown command")!=Text::npos) kind=1;
-        else if (key.find(L"warn")!=Text::npos || key.find(L"missing")!=Text::npos) kind=2;
-    }
-    bool matches(int filter,const Text& term) const {
-        return (!filter || filter==kind || (filter==3 && key.find(L"lua")!=Text::npos))
-            && key.find(term)!=Text::npos;
-    }
-};
 std::mutex lock;
 std::deque<Part> pending;
 std::deque<std::string> commands;
-size_t pendingBytes=0;
-std::vector<Text> names,arguments;
+size_t pendingUnits=0;
+uint64_t pendingLoss=0;
+std::atomic<unsigned> choiceGeneration{};
+struct CommandName {
+    std::string original,folded;
+    explicit CommandName(const char* name):original(name) {
+        // Most engine keys are already lowercase ASCII. Only materialize
+        // an extra search key for mixed case and Unicode names.
+        if (std::any_of(original.begin(),original.end(),[](unsigned char c) {
+            return (c>='A' && c<='Z') || c>127;
+        })) folded=utf8(lower(wide(name)));
+    }
+    std::string_view key() const {return folded.empty()?original:folded;}
+};
+std::vector<CommandName> names;
+std::vector<unsigned> order;
+std::vector<Text> arguments;
 Text request,answer;
 unsigned revision=0;
 std::atomic<bool> ready{},visible{};
@@ -66,14 +45,21 @@ std::atomic<bool> queued{};
 
 // IConsoleDisplayFunc has three slots and no virtual destructor.
 struct Display {
-    void push(const char* msg,COLORREF color=ink) {
+    void push(const char* msg,COLORREF color=ink,bool local=false) {
         if (!msg || !*msg) return;
         auto s=wide(msg);
         std::lock_guard guard(lock);
-        pendingBytes+=s.size();
-        pending.push_back({std::move(s),color});
-        while (pending.size()>12000 || pendingBytes>limit) {
-            pendingBytes-=pending.front().text.size();
+        if (s.size()>limit) {
+            size_t cut=s.size()-limit;
+            if (IS_LOW_SURROGATE(s[cut])) ++cut;
+            s.erase(0,cut);
+            ++pendingLoss;
+        }
+        pendingUnits+=s.size();
+        pending.push_back({std::move(s),color,clockStamp(),local});
+        while (pending.size()>maxPending || pendingUnits>limit) {
+            ++pendingLoss;
+            pendingUnits-=pending.front().text.size();
             pending.pop_front();
         }
     }
@@ -114,24 +100,43 @@ bool connect() {
         memcmp(slot(vars,21),"\x48\x89\x54\x24\x10\x53",6)) return false;
     submit=reinterpret_cast<Submit>(slot(engine,106));
     reinterpret_cast<void(*)(void*,Display*)>(slot(vars,21))(vars,&display);
-    TurboLog("Turbo console: attached engine display and command buffer");
+    TurboLog("%s",tr("Turbo console: attached engine display and command buffer","Консоль Turbo: подключены вывод и буфер команд движка"));
     return true;
 }
 void indexCommands() {
     auto first=reinterpret_cast<Entry*(*)(void*)>(slot(vars,16));
-    std::vector<Text> list;
+    // Keep owned names, never pointers into add-ons that can unload between cycles.
+    std::vector<CommandName> list;
+    unsigned n=0;
     int count=0;
     for (auto p=first(vars); p && ++count<65536; p=p->next) {
-        if (p->name && *p->name && !(p->flags & (2|16))) list.push_back(wide(p->name));
+        if (!p->name || !*p->name || (p->flags & (2|16))) continue;
+        if (list.empty() && n<names.size() && names[n].original==p->name) {++n;continue;}
+        if (list.empty()) {
+            list.reserve(std::max<size_t>(4096,names.size()+64));
+            list.insert(list.end(),names.begin(),names.begin()+n);
+        }
+        list.emplace_back(p->name);
+        ++n;
     }
-    std::sort(list.begin(),list.end());
+    if (list.empty()) {
+        if (n==names.size()) return;
+        list.insert(list.end(),names.begin(),names.begin()+n);
+    }
+    std::vector<unsigned> sorted(n);
+    for (unsigned i=0;i<n;++i) sorted[i]=i;
+    std::sort(sorted.begin(),sorted.end(),[&](unsigned a,unsigned b){return list[a].key()<list[b].key();});
     std::lock_guard guard(lock);
     names.swap(list);
+    order.swap(sorted);
+    ++choiceGeneration;
 }
-void queue(const Text& t) {
+bool queue(const Text& t) {
     std::lock_guard guard(lock);
+    if (commands.size()>=128) return false;
     commands.push_back(utf8(t)+"\n");
     queued=true;
+    return true;
 }
 } // namespace
 
@@ -141,12 +146,12 @@ void cycle(void* lua,bool client,Complete complete) {
     if (!ready) {
         if (now<retry) return;
         retry=now+5000;
-        if (!connect()) { TurboLog("Turbo console: unavailable, retaining native key"); return; }
+        if (!connect()) { TurboLog("%s",tr("Turbo console unavailable, using native key","Консоль Turbo недоступна, клавиша открывает стандартную консоль")); return; }
         ready=true;
     }
     if (!visible && !queued) { lastIndex=0; return; }
     if (!visible) lastIndex=0;
-    if (visible && now-lastIndex>2500) { lastIndex=now; indexCommands(); }
+    if (visible && (!lastIndex || now-lastIndex>2500)) { lastIndex=now; indexCommands(); }
     static unsigned done[2]{};
     Text q;
     unsigned rev;
@@ -164,6 +169,7 @@ void cycle(void* lua,bool client,Complete complete) {
     if (values.empty()) return;
     std::lock_guard guard(lock);
     if (rev!=revision) return;
+    ++choiceGeneration;
     answer=q;
     for (size_t i=0;i<values.size() && arguments.size()<32;) {
         auto j=values.find(L'\n',i);
@@ -176,124 +182,235 @@ void cycle(void* lua,bool client,Complete complete) {
 }
 
 namespace {
-HWND window,logBox,input,search,suggest,buttons[7];
+HWND window,logBox,input,search,suggest,buttons[ActionCount];
 std::atomic<HWND> game{};
-HFONT normal,mono,title;
+HFONT normal,mono,title,small;
 HBRUSH field,background;
 std::atomic<WNDPROC> previous{};
-int filter=0;
-Text term,draft;
+int filter=All, hover=-1, dpi=96;
+Text term,draft,notice;
+COLORREF noticeColor;
+ULONGLONG noticeUntil=0;
 std::deque<Text> history;
 size_t pos=0;
-std::deque<Line> lines;
-Line tail;
-size_t length=0;
+Buffer buffer;
+Projection projection;
 std::vector<Text> choices;
-bool changing=false, dismissed=false;
-
-void append(const Text& t,COLORREF color) {
-    CHARFORMAT2W cf{};
-    cf.cbSize=sizeof(cf);
-    cf.dwMask=CFM_COLOR;
-    cf.crTextColor=color;
-    SendMessageW(logBox,EM_SETCHARFORMAT,SCF_SELECTION,LPARAM(&cf));
-    SendMessageW(logBox,EM_REPLACESEL,FALSE,LPARAM(t.c_str()));
+bool changing=false, dismissed=false, grouped=true, following=true, russian=false;
+unsigned seenChoiceGeneration=0;
+int px(int logical) {return MulDiv(logical,dpi,96);}
+int logical(int pixels) {return MulDiv(pixels,96,dpi);}
+void refreshFooter() {
+    RECT r{};
+    GetClientRect(window,&r);
+    r.top=r.bottom-px(30);
+    InvalidateRect(window,&r,TRUE);
 }
-void drawLine(const Line& l,bool newline) {
-    if (!l.matches(filter,term)) return;
-    for (auto& p:l.parts) append(p.text,l.kind==1?error:l.kind==2?warn:p.color);
-    if (newline) append(L"\r",ink);
+void feedback(Text msg,COLORREF color=good) {
+    notice=std::move(msg);
+    noticeUntil=GetTickCount64()+5000;
+    noticeColor=color;
+    refreshFooter();
+}
+void updateStatus() {
+    RECT r{};
+    GetClientRect(window,&r);
+    r.top=r.bottom-px(125);
+    r.bottom-=px(80);
+    InvalidateRect(window,&r,TRUE);
+    InvalidateRect(buttons[Live],nullptr,FALSE);
+}
+void page(Projection::Jump jump=Projection::Latest) {
+    projection.page(buffer,jump);
+    following=jump==Projection::Latest;
+    RichPage rtf;
+    for (size_t i=projection.first;i<projection.last;++i) {
+        if (i!=projection.first) rtf.body+="\\par ";
+        const auto& row=projection.rows[i];
+        rtf.row(buffer.at(row.line),row);
+    }
+    SendMessageW(logBox,WM_SETREDRAW,FALSE,0);
+    rtf.apply(logBox,24);
+    SendMessageW(logBox,WM_SETREDRAW,TRUE,0);
+    SendMessageW(logBox,WM_VSCROLL,following?SB_BOTTOM:SB_TOP,0);
+    InvalidateRect(logBox,nullptr,FALSE);
+    updateStatus();
+}
+bool reading() {
+    if (!projection.last) return false;
+    CHARRANGE selection{};
+    SendMessageW(logBox,EM_EXGETSEL,0,LPARAM(&selection));
+    SCROLLINFO si{};
+    si.cbSize=sizeof(si);
+    si.fMask=SIF_ALL;
+    if (selection.cpMin!=selection.cpMax) return true;
+    return IsWindowVisible(logBox) && GetScrollInfo(logBox,SB_VERT,&si) && si.nPage &&
+           si.nPos+int(si.nPage)<si.nMax-2;
 }
 void flush(bool reset=false) {
     std::deque<Part> parts;
+    uint64_t lost=0;
     {
         std::lock_guard guard(lock);
+        if (!reset && pending.empty()) return;
         parts.swap(pending);
-        pendingBytes=0;
+        pendingUnits=0;
+        lost=std::exchange(pendingLoss,0);
     }
-    if (!reset && parts.empty()) return;
-    CHARRANGE selection{};
-    SendMessageW(logBox,EM_EXGETSEL,0,LPARAM(&selection));
-    POINT scroll{};
-    SendMessageW(logBox,EM_GETSCROLLPOS,0,LPARAM(&scroll));
-    SCROLLINFO si{sizeof(si),SIF_ALL};
-    GetScrollInfo(logBox,SB_VERT,&si);
-    bool follow=selection.cpMin==selection.cpMax && si.nPos+int(si.nPage)>=si.nMax-2;
-    size_t start=lines.size();
-    int replace=tail.matches(filter,term)?int(tail.key.size()):0;
-    for (auto& p:parts) {
-        for (size_t i=0;i<p.text.size();) {
-            auto j=p.text.find(L'\n',i);
-            Text s=p.text.substr(i,j-i);
-            std::erase(s,L'\r');
-            tail.key+=lower(s);
-            if (!s.empty()) tail.parts.push_back({std::move(s),p.color});
-            if (j==Text::npos && tail.key.size()<65536) break;
-            tail.classify();
-            length+=tail.key.size()+1;
-            lines.emplace_back(std::move(tail));
-            tail={};
-            if (j==Text::npos) break;
-            i=j+1;
-        }
+    // Never splice independent messages together across an ingress gap.
+    if (lost && !buffer.tail.text.empty()) buffer.commit();
+    buffer.lostPieces+=lost;
+    for (const auto& p:parts) buffer.ingest(p);
+    if (!buffer.tail.text.empty()) buffer.tail.classify();
+    projection.rebuild(buffer,filter,term,grouped);
+    // Preserve the exact selection, including across eviction. Ctrl+End
+    // reattaches a frozen page to the live end of the journal.
+    if (!reset && (!following || reading())) {
+        following=false;
+        updateStatus();
+        return;
     }
-    LONG removed=0;
-    while (lines.size()>10000 || length>limit) {
-        auto& l=lines.front();
-        if (l.matches(filter,term)) removed+=LONG(l.key.size()+1);
-        length-=l.key.size()+1;
-        lines.pop_front();
-        if (start) --start;
-    }
-    SendMessageW(logBox,WM_SETREDRAW,FALSE,0);
-    if (reset) {
-        SetWindowTextW(logBox,L"");
-        start=0;
-        follow=true;
-    } else {
-        if (removed) {
-            SendMessageW(logBox,EM_SETSEL,0,removed);
-            SendMessageW(logBox,EM_REPLACESEL,FALSE,LPARAM(L""));
-            selection.cpMin=std::max(0L,selection.cpMin-removed);
-            selection.cpMax=std::max(0L,selection.cpMax-removed);
-        }
-        SendMessageW(logBox,EM_SETSEL,-1,-1);
-        CHARRANGE end{-1,-1};
-        SendMessageW(logBox,EM_EXSETSEL,0,LPARAM(&end));
-        SendMessageW(logBox,EM_EXGETSEL,0,LPARAM(&end));
-        if (replace) {
-            SendMessageW(logBox,EM_SETSEL,std::max(0L,end.cpMax-replace),-1);
-            SendMessageW(logBox,EM_REPLACESEL,FALSE,LPARAM(L""));
-        }
-    }
-    for (size_t i=start;i<lines.size();++i) drawLine(lines[i],true);
-    drawLine(tail,false);
-    if (follow) SendMessageW(logBox,WM_VSCROLL,SB_BOTTOM,0);
-    else {
-        SendMessageW(logBox,EM_EXSETSEL,0,LPARAM(&selection));
-        SendMessageW(logBox,EM_SETSCROLLPOS,0,LPARAM(&scroll));
-    }
-    SendMessageW(logBox,WM_SETREDRAW,TRUE,0);
-    InvalidateRect(logBox,nullptr,FALSE);
+    page();
+}
+void setFilter(int value) {
+    filter=value;
+    for (int id:{ShowAll,ShowErrors,ShowWarnings,ShowLua,ShowTurbo}) InvalidateRect(buttons[id],nullptr,FALSE);
+    flush(true);
+}
+void resetView() {
+    term.clear();
+    if (GetWindowTextLengthW(search)) SetWindowTextW(search,L"");
+    setFilter(All);
 }
 void clear() {
     {
         std::lock_guard guard(lock);
         pending.clear();
-        pendingBytes=0;
+        pendingUnits=pendingLoss=0;
     }
-    lines.clear();
-    tail={};
-    length=0;
-    SetWindowTextW(logBox,L"");
+    buffer={};
+    resetView();
     queue(L"clear");
+}
+
+// Copy without a selection works across virtual pages. Export deliberately
+// ignores the current category, search and display grouping.
+Text plainLog(bool filtered) {
+    Text out;
+    out.reserve(buffer.units+16*buffer.size());
+    if (!filtered && (buffer.expired || buffer.lostPieces)) {
+        out+=tr(L"[Turbo] Expired lines: ",L"[Turbo] Вытеснено строк: ")+std::to_wstring(buffer.expired);
+        out+=tr(L", lost fragments: ",L", потеряно фрагментов: ")+std::to_wstring(buffer.lostPieces)+L"\r\n";
+    }
+    for (size_t i=0;i<buffer.size();++i) {
+        const auto& line=buffer.at(i);
+        if (filtered && !line.matches(filter,term)) continue;
+        out+=clockText(line.time);
+        out+=L"  ";
+        out+=line.text;
+        out+=L"\r\n";
+    }
+    return out;
+}
+bool clipboard(Span text) {
+    if (text.empty()) return false;
+    auto memory=GlobalAlloc(GMEM_MOVEABLE,(text.size()+1)*sizeof(wchar_t));
+    if (!memory) return false;
+    auto dst=static_cast<wchar_t*>(GlobalLock(memory));
+    if (!dst) { GlobalFree(memory);return false; }
+    memcpy(dst,text.data(),text.size()*sizeof(wchar_t));
+    dst[text.size()]=0;
+    GlobalUnlock(memory);
+    bool ok=false;
+    if (OpenClipboard(window)) {
+        ok=EmptyClipboard() && SetClipboardData(CF_UNICODETEXT,memory);
+        CloseClipboard();
+    }
+    if (!ok) GlobalFree(memory);
+    return ok;
+}
+void copyLog() {
+    CHARRANGE sel{};
+    SendMessageW(logBox,EM_EXGETSEL,0,LPARAM(&sel));
+    if (sel.cpMin!=sel.cpMax) { SendMessageW(logBox,WM_COPY,0,0); return; }
+    if (!projection.hits) {feedback(tr(L"No matching messages",L"Нет подходящих сообщений"),warn);return;}
+    if (clipboard(plainLog(true))) feedback(tr(L"Matching messages copied",L"Найденные сообщения скопированы"));
+    else feedback(tr(L"Clipboard unavailable",L"Буфер обмена недоступен"),error);
+}
+bool exportLog(const Text& path) {
+    auto data=utf8(plainLog(false));
+    if (data.empty()) return false;
+    HANDLE file=CreateFileW(path.c_str(),GENERIC_WRITE,0,nullptr,CREATE_NEW,FILE_ATTRIBUTE_NORMAL,nullptr);
+    if (file==INVALID_HANDLE_VALUE) return false;
+    DWORD written=0;
+    bool ok=WriteFile(file,data.data(),DWORD(data.size()),&written,nullptr) && written==data.size();
+    return CloseHandle(file) && ok;
+}
+void saveLog() {
+    flush();
+    if (!buffer.size()) {feedback(tr(L"Log is empty",L"Журнал пуст"),warn);return;}
+    SYSTEMTIME now;
+    GetLocalTime(&now);
+    wchar_t name[96]{};
+    swprintf(name,std::size(name),L"turbo-console-%04u%02u%02u-%02u%02u%02u-%03u.log",
+        now.wYear,now.wMonth,now.wDay,now.wHour,now.wMinute,now.wSecond,now.wMilliseconds);
+    if (*g_moduleDir && exportLog(Text(g_moduleDir)+L"\\"+name))
+        feedback(tr(L"Saved next to the Turbo DLL: ",L"Сохранено рядом с DLL Turbo: ")+Text(name));
+    else feedback(tr(L"Could not save the log in the Turbo folder",L"Не удалось сохранить журнал в папке Turbo"),error);
+}
+void diagnostics(bool help) {
+    auto row=[](Text s) {display.push(utf8(L"[Turbo] "+s+L"\n").c_str(),mint,true);};
+    if (help) {
+        for (const auto& cmd:localCommands) row(Text(cmd.name)+L"    "+cmd.help.get());
+        row(tr(L"Ctrl+1…5   Filters     Ctrl+F   Search     Ctrl+G   Group repeats",
+               L"Ctrl+1…5   Категории     Ctrl+F   Поиск     Ctrl+G   Свернуть повторы"));
+        row(tr(L"Ctrl+PgUp / PgDn   Pages     Ctrl+Home / End   First / latest",
+               L"Ctrl+PgUp / PgDn   Страницы     Ctrl+Home / End   Начало / конец"));
+        row(tr(L"Ctrl+S   Save log     Ctrl+L   Clear     Ctrl+\x60   Native console",
+               L"Ctrl+S   Сохранить     Ctrl+L   Очистить     Ctrl+Ё   Стандартная консоль"));
+        row(tr(L"Ctrl+↑ / ↓   History     Tab   Complete     Ctrl+± / 0   Zoom / reset",
+               L"Ctrl+↑ / ↓   История     Tab   Подсказка     Ctrl+± / 0   Масштаб / сброс"));
+        return;
+    }
+    auto count=[](const auto& a){return std::to_wstring(a.load(std::memory_order_relaxed));};
+    auto state=[](bool b){return b?tr(L"on",L"вкл."):tr(L"off",L"выкл.");};
+    row(Text(g_stats.dxvk_active.load()?L"DXVK":L"Direct3D 9")+
+        tr(L"    Frames: ",L"    Кадров: ")+count(g_stats.frames)+
+        tr(L"    Draw calls: ",L"    Вызовов отрисовки: ")+count(g_stats.draw_calls));
+    row(Text(L"LuaJIT    ")+tr(L"Patched states: ",L"Настроено состояний: ")+count(g_stats.luajit_states_patched)+
+        tr(L"    GC steps: ",L"    Шагов GC: ")+count(g_stats.luajit_gc_steps));
+    row(Text(tr(L"File cache: ",L"Кеш файлов: "))+state(g_cfg.enable_filesystem_cache)+
+        tr(L"    Negative hits: ",L"    Отрицательных попаданий: ")+count(g_stats.fs_neg_cache_hits));
+    row(Text(L"Workshop: ")+state(g_cfg.enable_workshop_turbo)+
+        tr(L"    Extracted: ",L"    Распаковано: ")+count(g_stats.workshop_extracted));
+    row(Text(tr(L"Log lines: ",L"Строк в журнале: "))+std::to_wstring(buffer.size())+
+        tr(L"    Errors: ",L"    Ошибок: ")+std::to_wstring(buffer.errorCount())+
+        tr(L"    Warnings: ",L"    Предупреждений: ")+std::to_wstring(buffer.warningCount()));
+    row(Text(tr(L"Expired lines: ",L"Вытеснено строк: "))+std::to_wstring(buffer.expired)+
+        tr(L"    Lost fragments: ",L"    Потеряно фрагментов: ")+std::to_wstring(buffer.lostPieces));
+}
+void fitLog(int reserved) {
+    RECT r{};
+    GetClientRect(window,&r);
+    MoveWindow(logBox,px(21),px(110),r.right-px(42),std::max(1,int(r.bottom)-px(233)-reserved),TRUE);
+    if (following && projection.last) SendMessageW(logBox,WM_VSCROLL,SB_BOTTOM,0);
 }
 void hideChoices() {
     dismissed=true;
+    refreshFooter();
+    if (choices.empty()) return;
     choices.clear();
     ShowWindow(suggest,SW_HIDE);
+    fitLog(0);
 }
 void fill(const Text& t) {
+    {
+        std::lock_guard guard(lock);
+        arguments.clear();
+        answer.clear();
+        request.clear();
+        ++revision;
+    }
     changing=true;
     SetWindowTextW(input,t.c_str());
     SendMessageW(input,EM_SETSEL,-1,-1);
@@ -306,6 +423,9 @@ void accept() {
     if (index>=0 && index<int(choices.size())) fill(choices[index]+L" ");
 }
 void updateChoices(bool changed) {
+    const auto generation=choiceGeneration.load();
+    if (!changed && seenChoiceGeneration==generation) return;
+    seenChoiceGeneration=generation;
     if (changed) dismissed=false;
     Text t=read(input), q=lower(t);
     std::vector<Text> found;
@@ -315,11 +435,13 @@ void updateChoices(bool changed) {
         if (changed) {
             arguments.clear();
             answer.clear();
-            request=sep==Text::npos?L"":t;
+            request=sep==Text::npos || q.starts_with(L"/") || t.size()>1023?L"":t;
             ++revision;
         }
         if (answer==t) found=arguments;
         if (!q.empty() && found.empty()) {
+            for (const auto& c:localCommands)
+                if (Span(c.name).starts_with(q)) found.emplace_back(c.name);
             Text prefix;
             if (sep!=Text::npos) {
                 if (q.substr(0,sep)!=L"help" && q.substr(0,sep)!=L"find" && q.substr(0,sep)!=L"toggle")
@@ -327,41 +449,54 @@ void updateChoices(bool changed) {
                 prefix=t.substr(0,sep+1);
                 if (!q.empty()) q.erase(0,sep+1);
             }
-            for (auto& name:names) {
-                if (found.size()>=7 || q.empty()) break;
-                if (CompareStringOrdinal(name.data(),int(std::min(q.size(),name.size())),q.data(),int(q.size()),TRUE)==CSTR_EQUAL)
-                    found.push_back(prefix+name);
+            if (!q.empty()) {
+                auto bytes=utf8(q);
+                auto it=std::lower_bound(order.begin(),order.end(),bytes,
+                    [](unsigned i,const std::string& key){return names[i].key()<key;});
+                for (;it!=order.end() && found.size()<7 && names[*it].key().starts_with(bytes);++it)
+                    found.push_back(prefix+wide(names[*it].original.c_str()));
             }
         }
 
     }
     if (choices==found) return;
     choices=std::move(found);
+    refreshFooter();
     SendMessageW(suggest,LB_RESETCONTENT,0,0);
     for (auto& s:choices) SendMessageW(suggest,LB_ADDSTRING,0,LPARAM(s.c_str()));
     SendMessageW(suggest,LB_SETCURSEL,0,0);
     RECT r{};
     GetClientRect(window,&r);
     int h=int(std::min<size_t>(7,choices.size()))*int(SendMessageW(suggest,LB_GETITEMHEIGHT,0,0))+4;
-    SetWindowPos(suggest,HWND_TOP,22,r.bottom-77-h,r.right-44,h,
+    h=std::min(h,int(r.bottom)-px(237));
+    fitLog(choices.empty()?0:h+px(5));
+    SetWindowPos(suggest,HWND_TOP,px(18),r.bottom-px(125)-h,r.right-px(36),h,
         SWP_NOACTIVATE|(choices.empty()?SWP_HIDEWINDOW:SWP_SHOWWINDOW));
 }
 void run() {
     auto cmd=read(input);
-    if (utf8(cmd).size()>1023) {
-        display.push("Команда длиннее 1023 байт. Сократите текст.\n",error);
+    if (utf8(cmd).size()>1023 || cmd.find_first_of(L"\r\n")!=Text::npos) {
+        feedback(tr(L"Enter a single command up to 1023 bytes",L"Введите одну команду длиной до 1023 байт"),error);
         return;
     }
-    if (cmd.find_first_not_of(L" \t")==Text::npos) return;
+    auto end=cmd.find_last_not_of(L" \t");
+    if (end==Text::npos) return;
+    Text key=lower(cmd.substr(0,end+1));
+    bool local=key==L"/help" || key==L"/status" || key==L"/save";
+    if (!local && key!=L"clear" && !queue(cmd)) {
+        feedback(tr(L"Command queue full",L"Очередь команд заполнена"),error);
+        return;
+    }
     if (history.empty() || history.back()!=cmd) history.push_back(cmd);
     if (history.size()>500) history.pop_front();
     pos=history.size();
     draft.clear();
     fill(L"");
-    if (lower(cmd)==L"clear") { clear(); return; }
-    display.push(utf8(L"› "+cmd+L"\n").c_str(),mint);
-    queue(cmd);
-    flush();
+    if (key==L"clear") {clear();return;}
+    if (key==L"/save") {saveLog();return;}
+    display.push(utf8(L"› "+cmd+L"\n").c_str(),mint,true);
+    if (local) { diagnostics(key==L"/help"); resetView(); }
+    else flush();
 }
 void closeConsole(bool original=false) {
     visible=false;
@@ -374,7 +509,27 @@ void closeConsole(bool original=false) {
 bool grave(WPARAM key,LPARAM data) {
     return key==VK_OEM_3 || ((data>>16)&255)==0x29;
 }
+void label(HDC,RECT,HFONT,COLORREF,const wchar_t*,bool center=false);
+void emptyHint(HWND h,HDC dc) {
+    if (GetWindowTextLengthW(h)!=0) return;
+    RECT r{};
+    GetClientRect(h,&r);
+    r.left+=px(3);
+    if (h==search) label(dc,r,normal,muted,tr(L"Search log",L"Поиск по журналу"));
+    if (h==input) label(dc,r,mono,muted,tr(L"Command or /help",L"Команда или /help"));
+    if (h==logBox) label(dc,r,normal,muted,buffer.size()?tr(L"No matches. Try another category or search.",
+        L"Ничего не найдено. Измените категорию или запрос."):tr(L"Waiting for messages",L"Ожидание сообщений"),true);
+}
 LRESULT CALLBACK editProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR) {
+    if ((m==WM_PRINTCLIENT || m==WM_PAINT) && h!=suggest) {
+        auto result=DefSubclassProc(h,m,k,l);
+        auto dc=m==WM_PRINTCLIENT?HDC(k):GetDC(h);
+        if (dc) {
+            emptyHint(h,dc);
+            if (m==WM_PAINT) ReleaseDC(h,dc);
+        }
+        return result;
+    }
     if (m==WM_KEYDOWN) {
         bool ctrl=GetKeyState(VK_CONTROL)<0;
         if (grave(k,l)) { if (!(l&(1<<30))) closeConsole(ctrl); return 0; }
@@ -389,6 +544,16 @@ LRESULT CALLBACK editProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR) {
             zoom=k=='0'?100:std::clamp(zoom+((k==VK_OEM_PLUS || k==VK_ADD)?10:-10),60,200);
             SendMessageW(logBox,EM_SETZOOM,zoom,100);
             return 0;
+        }
+        if (ctrl && k>='1' && k<='5') {setFilter(int(k-'1')); return 0;}
+        if (ctrl && k=='S') {saveLog();return 0;}
+        if (ctrl && k=='G') {grouped=!grouped;InvalidateRect(buttons[Group],nullptr,FALSE);flush(true);return 0;}
+        if (ctrl && k==VK_END) {page();return 0;}
+        if (ctrl && k==VK_HOME) {page(Projection::Oldest);return 0;}
+        if (ctrl && k==VK_PRIOR) {page(Projection::Earlier);return 0;}
+        if (ctrl && k==VK_NEXT) {page(Projection::Later);return 0;}
+        if (!ctrl && (k==VK_PRIOR || k==VK_NEXT) && h!=logBox) {
+            SendMessageW(logBox,WM_VSCROLL,k==VK_PRIOR?SB_PAGEUP:SB_PAGEDOWN,0);return 0;
         }
         if (ctrl && k=='F') { SetFocus(search); SendMessageW(search,EM_SETSEL,0,-1); return 0; }
         if (ctrl && k=='L') { clear(); return 0; }
@@ -408,9 +573,10 @@ LRESULT CALLBACK editProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR) {
             return 0;
         }
         if (h==input && (k==VK_UP || k==VK_DOWN)) {
-            if (!choices.empty()) {
+            if (!ctrl && !choices.empty()) {
                 int i=int(SendMessageW(suggest,LB_GETCURSEL,0,0)), n=int(choices.size());
                 SendMessageW(suggest,LB_SETCURSEL,(i+n+(k==VK_UP?-1:1))%n,0);
+                refreshFooter();
             } else {
                 if (pos==history.size()) draft=read(input);
                 if (k==VK_UP && pos) --pos;
@@ -420,85 +586,286 @@ LRESULT CALLBACK editProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR) {
             return 0;
         }
     }
-    if (m==WM_CHAR && (k==1 || k==3 || k==6 || k==12 || k==13 || k==9 || k==22 || k==24 || k==27 || grave(0,l))) return 0;
+    if (m==WM_CHAR && (k==1 || k==3 || k==6 || k==7 || k==19 || k==12 || k==13 || k==9 || k==22 || k==24 || k==27 || grave(0,l))) return 0;
+    if (m==WM_SETFOCUS || m==WM_KILLFOCUS) InvalidateRect(window,nullptr,FALSE);
     if (m==WM_SETFOCUS && h==input && !changing && read(input).empty()) dismissed=false;
     if (m==WM_SETFOCUS && h!=input && h!=suggest) hideChoices();
     return DefSubclassProc(h,m,k,l);
 }
 
-constexpr const wchar_t* labels[]={L"Все",L"Ошибки",L"Предупреждения",L"Lua",L"Копировать",L"Очистить",L"Выполнить"};
-constexpr int widths[]={53,82,148,52,108,91};
+bool compact=false;
+constexpr int minWidth=680,minHeight=424;
 void layout(int w,int h) {
-    if (!input || !buttons[6]) return;
-    MoveWindow(search,w-300,20,270,24,TRUE);
+    if (!input || !buttons[Live]) return;
+    w=logical(w); h=logical(h);
+    compact=w<850;
+    auto place=[](HWND target,int x,int y,int width,int height) {
+        MoveWindow(target,px(x),px(y),px(width),px(height),TRUE);
+    };
     int x=18;
-    for (int i=0;i<6;i++) {
-        if (i==4) x=w-224;
-        MoveWindow(buttons[i],x,64,widths[i],30,TRUE);
-        x+=widths[i]+6;
-    }
-    MoveWindow(logBox,22,108,w-44,h-190,TRUE);
-    MoveWindow(input,45,h-59,w-198,25,TRUE);
-    MoveWindow(buttons[6],w-131,h-66,113,38,TRUE);
+    auto action=[&](int id,int width) {
+        place(buttons[id],x,64,width,31);
+        x+=width+5;
+    };
+    action(ShowAll,compact?45:55);
+    action(ShowErrors,compact?79:89);
+    action(ShowWarnings,compact?89:145);
+    action(ShowLua,compact?44:54);
+    action(ShowTurbo,compact?60:73);
+    x=w-18-(compact?258:365);
+    action(Group,compact?42:85);
+    action(Copy,compact?72:104);
+    action(Save,compact?57:84);
+    action(Clear,compact?72:77);
+    place(search,w-273,22,178,22);
+    fitLog(0);
+    place(buttons[Older],w-187,h-115,34,29);
+    place(buttons[Newer],w-148,h-115,34,29);
+    place(buttons[Live],w-109,h-115,91,29);
+    place(input,49,h-61,w-207,25);
+    place(buttons[Run],w-138,h-71,120,41);
     if (!choices.empty()) hideChoices();
     InvalidateRect(window,nullptr,TRUE);
 }
-void box(HDC dc,RECT r,COLORREF c) {
-    auto b=CreateSolidBrush(c);
-    auto old=SelectObject(dc,b);
+void box(HDC dc,RECT r,COLORREF c,int radius=8) {
+    if (!radius) {
+        SetDCBrushColor(dc,c);
+        FillRect(dc,&r,HBRUSH(GetStockObject(DC_BRUSH)));
+        return;
+    }
+    auto old=SelectObject(dc,GetStockObject(DC_BRUSH));
+    SetDCBrushColor(dc,c);
     auto pen=SelectObject(dc,GetStockObject(NULL_PEN));
-    RoundRect(dc,r.left,r.top,r.right,r.bottom,10,10);
+    RoundRect(dc,r.left,r.top,r.right,r.bottom,px(radius),px(radius));
     SelectObject(dc,pen);
     SelectObject(dc,old);
-    DeleteObject(b);
 }
-void label(HDC dc,RECT r,HFONT f,COLORREF c,const wchar_t* value,bool center=false) {
+void label(HDC dc,RECT r,HFONT f,COLORREF c,const wchar_t* value,bool center) {
     auto old=SelectObject(dc,f);
     SetBkMode(dc,TRANSPARENT);
     SetTextColor(dc,c);
-    DrawTextW(dc,value,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|(center?DT_CENTER:DT_LEFT));
+    DrawTextW(dc,value,-1,&r,DT_SINGLELINE|DT_VCENTER|DT_NOPREFIX|DT_END_ELLIPSIS|(center?DT_CENTER:DT_LEFT));
     SelectObject(dc,old);
+}
+const wchar_t* actionText(int i) {
+    if (compact) switch(i) {
+    case ShowWarnings: return tr(L"Warnings",L"Предупр.");
+    case Group: return L"×N";
+    case Save: return tr(L"Save",L"Лог");
+    case Clear: return tr(L"Clear",L"Стереть");
+    case Copy: return tr(L"Copy",L"Копия");
+    }
+    return labels[i].get();
+}
+void button(DRAWITEMSTRUCT& d,int i) {
+    bool category=i<=ShowLua || i==ShowTurbo;
+    bool on=(category && (i==ShowTurbo?Turbo:i)==filter) || (i==Group && grouped) || (i==Live && following);
+    bool over=i==hover || d.itemState&ODS_FOCUS;
+    COLORREF fill=i==Run?mint:on?ui::rgb(ui::selected):over?ui::rgb(ui::hover):category?base:panel;
+    COLORREF color=i==Run?base:on?mint:category&&!over?muted:ink;
+    if (d.itemState&ODS_SELECTED) {fill=ink;color=base;}
+    FillRect(d.hDC,&d.rcItem,background);
+    auto r=d.rcItem;
+    if (over) {
+        box(d.hDC,r,mint);
+        InflateRect(&r,-px(1),-px(1));
+    }
+    box(d.hDC,r,fill);
+    label(d.hDC,r,i==Older || i==Newer?title:normal,color,actionText(i),true);
+}
+void mark(HDC dc) {
+    auto stroke=[&](COLORREF c,const std::initializer_list<POINT>& points) {
+        auto pen=CreatePen(PS_SOLID,px(5),c);
+        auto old=SelectObject(dc,pen);
+        bool move=true;
+        for (auto p:points) {
+            int x=px(p.x+20),y=px(p.y+21);
+            if (move) MoveToEx(dc,x,y,nullptr); else LineTo(dc,x,y);
+            move=false;
+        }
+        SelectObject(dc,old);
+        DeleteObject(pen);
+    };
+    stroke(mint,{{17,3},{9,3},{2,15},{4,19},{14,19},{18,11},{12,11}});
+    stroke(ink,{{24,3},{38,3}});
+    stroke(ink,{{31,3},{23,19}});
+}
+Text footerText() {
+    if (noticeUntil) return notice;
+    if (hover>=0) return hints[hover].get();
+    if (!choices.empty()) {
+        return tr(L"↑ ↓   Select      Tab   Complete      Esc   Dismiss",L"↑ ↓   Выбрать      Tab   Подставить      Esc   Скрыть");
+    }
+    return tr(L"↑ ↓   History      Tab   Complete      Ctrl+F   Search      Ctrl+S   Save log      /help   Shortcuts",
+              L"↑ ↓   История      Tab   Подсказка      Ctrl+F   Поиск      Ctrl+S   Сохранить      /help   Клавиши");
+}
+void paint(HDC dc,RECT area) {
+    int w=logical(area.right), h=logical(area.bottom);
+    auto rect=[](int x,int y,int x2,int y2){return RECT{px(x),px(y),px(x2),px(y2)};};
+    FillRect(dc,&area,background);
+    mark(dc);
+    label(dc,rect(74,11,215,52),title,ink,tr(L"Console",L"Консоль"));
+    double fps=g_stats.last_avg_fps.load();
+    wchar_t backend[48]{};
+    swprintf(backend,std::size(backend),fps>0?L"%ls    %.0f FPS":L"%ls",
+        g_stats.dxvk_active.load()?L"DXVK":L"Direct3D 9",fps);
+    box(dc,rect(217,28,225,36),good);
+    label(dc,rect(234,12,w-315,53),small,muted,backend);
+    auto fieldBox=[&](RECT r,HWND fieldWindow) {
+        box(dc,r,GetFocus()==fieldWindow?mint:ui::rgb(ui::line),12);
+        InflateRect(&r,-px(1),-px(1));
+        box(dc,r,panel,10);
+    };
+    fieldBox(rect(w-304,13,w-18,51),search);
+    auto p=CreatePen(PS_SOLID,px(2),muted);
+    auto oldPen=SelectObject(dc,p);
+    auto oldBrush=SelectObject(dc,GetStockObject(NULL_BRUSH));
+    Ellipse(dc,px(w-293),px(25),px(w-281),px(37));
+    MoveToEx(dc,px(w-283),px(35),nullptr);
+    LineTo(dc,px(w-279),px(39));
+    SelectObject(dc,oldBrush);
+    SelectObject(dc,oldPen);
+    DeleteObject(p);
+    box(dc,rect(w-89,20,w-26,44),ui::rgb(ui::line));
+    label(dc,rect(w-89,20,w-26,44),small,muted,L"Ctrl F",true);
+    box(dc,rect(18,102,w-18,103),ui::rgb(ui::line),0);
+    box(dc,rect(18,h-122,w-18,h-121),ui::rgb(ui::line),0);
+    int y=h-101;
+    Text summary=std::to_wstring(projection.hits)+L" / "+std::to_wstring(buffer.size());
+    if (!following) summary+=tr(L"   •   Paused",L"   •   Пауза");
+    else if (!projection.rows.empty() && projection.first>0)
+        summary+=L"    "+std::to_wstring(projection.first+1)+L"–"+std::to_wstring(projection.last);
+    label(dc,rect(19,y-16,205,y+16),small,muted,summary.c_str());
+    Text errors=tr(L"Errors  ",L"Ошибки  ")+std::to_wstring(buffer.errorCount());
+    label(dc,rect(211,y-16,332,y+16),small,buffer.errorCount()?error:muted,errors.c_str());
+    if (buffer.lostPieces || buffer.expired) {
+        Text loss=tr(L"Expired  ",L"Вытеснено  ")+std::to_wstring(buffer.expired)+L" / "+std::to_wstring(buffer.lostPieces);
+        label(dc,rect(330,y-16,w-192,y+16),small,warn,loss.c_str());
+    } else if (!compact) {
+        Text warnings=tr(L"Warnings  ",L"Предупреждения  ")+std::to_wstring(buffer.warningCount());
+        label(dc,rect(330,y-16,w-192,y+16),small,buffer.warningCount()?warn:muted,warnings.c_str());
+    }
+    fieldBox(rect(18,h-71,w-148,h-30),input);
+    label(dc,rect(30,h-71,45,h-30),title,mint,L"›");
+    label(dc,rect(19,h-30,w-16,h),small,noticeUntil?noticeColor:muted,footerText().c_str());
+}
+void locale() {
+    russian=g_cfg.ui_russian;
+    SetWindowTextW(window,tr(L"GMod Turbo Console",L"Консоль GMod Turbo"));
+    for (int i=0;i<ActionCount;++i) SetWindowTextW(buttons[i],labels[i].get());
+    noticeUntil=0;
+    RedrawWindow(window,nullptr,nullptr,RDW_INVALIDATE|RDW_ALLCHILDREN);
+}
+void fonts() {
+    auto font=[](int size,int weight,const wchar_t* face) {
+        return CreateFontW(-px(size),0,0,0,weight,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,face);
+    };
+    auto old={title,normal,mono,small};
+    title=font(23,600,L"Segoe UI Semibold");
+    normal=font(15,500,L"Segoe UI");
+    mono=font(17,400,L"Consolas");
+    small=font(14,400,L"Segoe UI");
+    for (auto h:{input,search,logBox,suggest}) if (h) SendMessageW(h,WM_SETFONT,WPARAM(h==search?normal:mono),TRUE);
+    for (auto f:old) if (f) DeleteObject(f);
+}
+void action(int id) {
+    switch(id) {
+    case ShowAll:case ShowErrors:case ShowWarnings:case ShowLua:setFilter(id);break;
+    case ShowTurbo:setFilter(Turbo);break;
+    case Save:saveLog();break;
+    case Copy:copyLog();break;
+    case Group:grouped=!grouped;InvalidateRect(buttons[Group],nullptr,FALSE);flush(true);break;
+    case Clear:clear();break;
+    case Run:run();break;
+    case Older:page(Projection::Earlier);break;
+    case Newer:page(Projection::Later);break;
+    case Live:page();break;
+    }
+}
+LRESULT CALLBACK hoverProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR id) {
+    if (m==WM_MOUSEMOVE && hover!=int(id)) {
+        hover=int(id);
+        TRACKMOUSEEVENT t{sizeof(t),TME_LEAVE,h,0};
+        TrackMouseEvent(&t);
+        InvalidateRect(h,nullptr,FALSE);
+        refreshFooter();
+    }
+    if (m==WM_MOUSELEAVE && hover==int(id)) {
+        hover=-1;
+        InvalidateRect(h,nullptr,FALSE);
+        refreshFooter();
+    }
+    return DefSubclassProc(h,m,k,l);
 }
 LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l) {
     switch(m) {
     case WM_GETMINMAXINFO:
-        reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={640,390};
+        reinterpret_cast<MINMAXINFO*>(l)->ptMinTrackSize={px(minWidth),px(minHeight)};
         return 0;
+    case WM_DPICHANGED: {
+        dpi=LOWORD(w);
+        fonts();
+        auto r=reinterpret_cast<RECT*>(l);
+        SetWindowPos(h,nullptr,r->left,r->top,r->right-r->left,r->bottom-r->top,SWP_NOZORDER|SWP_NOACTIVATE);
+        return 0;
+    }
     case WM_SIZE: if (w!=SIZE_MINIMIZED) layout(LOWORD(l),HIWORD(l)); return 0;
     case WM_CLOSE: closeConsole(); return 0;
     case WM_DESTROY: visible=false; window=nullptr; return 0;
     case WM_CTLCOLOREDIT: case WM_CTLCOLORLISTBOX:
         SetTextColor(HDC(w),ink); SetBkColor(HDC(w),panel); return LRESULT(field);
-    case WM_DRAWITEM: {
-        auto& d=*reinterpret_cast<DRAWITEMSTRUCT*>(l);
-        int i=int(d.CtlID)-100;
-        if (i<0 || i>6) break;
-        bool active=i==filter || i==6;
-        FillRect(d.hDC,&d.rcItem,background);
-        box(d.hDC,d.rcItem,d.itemState&ODS_SELECTED?muted:active?mint:panel);
-        label(d.hDC,d.rcItem,normal,active?base:ink,labels[i],true);
+    case WM_MEASUREITEM: {
+        auto& d=*reinterpret_cast<MEASUREITEMSTRUCT*>(l);
+        if (d.CtlID!=4) break;
+        d.itemHeight=px(29);
         return TRUE;
     }
+    case WM_DRAWITEM: {
+        auto& d=*reinterpret_cast<DRAWITEMSTRUCT*>(l);
+        if (d.CtlID==4) {
+            auto r=d.rcItem;
+            bool on=d.itemState&ODS_SELECTED;
+            box(d.hDC,r,on?ui::rgb(ui::selected):panel,0);
+            if (d.itemID<choices.size()) {
+                r.left+=px(12);
+                const auto& name=choices[d.itemID];
+                label(d.hDC,r,mono,on?mint:ink,name.c_str());
+                r.left+=px(119);
+                for (auto& cmd:localCommands) if (name==cmd.name)
+                    label(d.hDC,r,normal,muted,cmd.help.get());
+            }
+            return TRUE;
+        }
+        int i=int(d.CtlID)-100;
+        if (i<0 || i>=ActionCount) break;
+        button(d,i);
+        return TRUE;
+    }
+    case WM_ERASEBKGND: return 1;
     case WM_PRINTCLIENT:
     case WM_PAINT: {
         PAINTSTRUCT ps;
         auto dc=m==WM_PRINTCLIENT?HDC(w):BeginPaint(h,&ps);
         RECT r{}; GetClientRect(h,&r);
-        int a=r.right,b=r.bottom;
-        box(dc,{18,16,23,44},mint);
-        label(dc,{34,10,290,50},title,ink,L"Turbo  /  Консоль");
-        box(dc,{a-312,12,a-18,50},panel);
-        label(dc,{a-411,12,a-322,50},normal,muted,L"Поиск  Ctrl+F",true);
-        box(dc,{18,b-66,a-139,b-28},panel);
-        label(dc,{29,b-66,45,b-28},mono,mint,L"›");
-        label(dc,{19,b-27,a-15,b},normal,muted,L"↑ ↓  История     Tab  Подсказка     Ctrl+F  Поиск     Ctrl+Ё  Стандартная консоль");
+        paint(dc,r);
         if (m==WM_PAINT) EndPaint(h,&ps);
         return 0;
     }
-    case WM_TIMER:
+    case WM_TIMER: {
+        if (!g_cfg.modernConsole) {closeConsole();return 0;}
+        if (russian!=g_cfg.ui_russian) locale();
+        auto now=GetTickCount64();
+        if (noticeUntil && now>=noticeUntil) {noticeUntil=0;refreshFooter();}
+        static ULONGLONG refresh=0;
+        if (now>=refresh) {
+            RECT r{px(205),px(11),px(385),px(54)};
+            InvalidateRect(h,&r,FALSE);
+            refresh=now+1000;
+        }
         flush();
         if (GetFocus()==input && !dismissed && !changing) updateChoices(false);
         return 0;
+    }
     case WM_COMMAND: {
         HWND from=HWND(l);
         if (from==input && HIWORD(w)==EN_CHANGE && !changing) {
@@ -507,20 +874,8 @@ LRESULT CALLBACK proc(HWND h,UINT m,WPARAM w,LPARAM l) {
         } else if (from==search && HIWORD(w)==EN_CHANGE) {
             term=lower(read(search)); flush(true);
         } else if (from==suggest && HIWORD(w)==LBN_SELCHANGE) accept();
-        else if (LOWORD(w)>=100 && LOWORD(w)<=106 && HIWORD(w)==BN_CLICKED) {
-            int i=LOWORD(w)-100;
-            if (i<4) {
-                filter=i;
-                for (int j=0;j<4;++j) InvalidateRect(buttons[j],nullptr,FALSE);
-                flush(true);
-            } else if (i==4) {
-                CHARRANGE sel{};
-                SendMessageW(logBox,EM_EXGETSEL,0,LPARAM(&sel));
-                if (sel.cpMin==sel.cpMax) SendMessageW(logBox,EM_SETSEL,0,-1);
-                SendMessageW(logBox,WM_COPY,0,0);
-                SendMessageW(logBox,EM_EXSETSEL,0,LPARAM(&sel));
-            } else if (i==5) clear();
-            else run();
+        else if (LOWORD(w)>=100 && LOWORD(w)<100+ActionCount && HIWORD(w)==BN_CLICKED) {
+            action(LOWORD(w)-100);
             SetFocus(input);
         }
         return 0;
@@ -535,12 +890,6 @@ bool create(HWND owner) {
     if (!background) {
         background=CreateSolidBrush(base);
         field=CreateSolidBrush(panel);
-        auto font=[](int size,int weight,const wchar_t* face) {
-            return CreateFontW(-size,0,0,0,weight,0,0,0,DEFAULT_CHARSET,0,0,CLEARTYPE_QUALITY,0,face);
-        };
-        title=font(22,600,L"Segoe UI");
-        normal=font(15,500,L"Segoe UI");
-        mono=font(17,400,L"Consolas");
         WNDCLASSW wc{};
         wc.lpfnWndProc=proc;
         wc.hInstance=app;
@@ -549,9 +898,13 @@ bool create(HWND owner) {
         wc.lpszClassName=L"GModTurbo.Console";
         if (!RegisterClassW(&wc)) return false;
     }
+    dpi=std::max(96,int(GetDpiForWindow(owner)));
+    input=search=logBox=suggest=nullptr;
+    std::fill_n(buttons,ActionCount,nullptr);
+    fonts();
     RECT r{}; GetWindowRect(owner,&r);
-    int w=std::clamp(int(r.right-r.left)-80,640,1080);
-    int h=std::clamp(int(r.bottom-r.top)-100,390,730);
+    int w=std::clamp(int(r.right-r.left)-px(80),px(minWidth),px(1080));
+    int h=std::clamp(int(r.bottom-r.top)-px(100),px(minHeight),px(730));
     window=CreateWindowExW(WS_EX_TOOLWINDOW,L"GModTurbo.Console",L"GMod Turbo",
         WS_POPUP|WS_CAPTION|WS_SYSMENU|WS_THICKFRAME|WS_MAXIMIZEBOX|WS_CLIPCHILDREN,
         (r.left+r.right-w)/2,(r.top+r.bottom-h)/2,w,h,owner,nullptr,app,nullptr);
@@ -563,20 +916,21 @@ bool create(HWND owner) {
         HWND c=CreateWindowExW(0,cls,L"",WS_CHILD|style,0,0,1,1,window,HMENU(INT_PTR(id)),app,nullptr);
         SendMessageW(c,WM_SETFONT,WPARAM(font),0);
         if (id<100 && !SetWindowSubclass(c,editProc,1,0)) return HWND(nullptr);
+        if (id>=100 && !SetWindowSubclass(c,hoverProc,1,id-100)) return HWND(nullptr);
         return c;
     };
     logBox=child(L"RICHEDIT50W",1,WS_VISIBLE|ES_MULTILINE|ES_READONLY|ES_NOHIDESEL|WS_VSCROLL|ES_AUTOVSCROLL,mono);
     search=child(L"EDIT",2,WS_VISIBLE|ES_AUTOHSCROLL,normal);
     input=child(L"EDIT",3,WS_VISIBLE|ES_AUTOHSCROLL,mono);
-    suggest=child(L"LISTBOX",4,LBS_NOTIFY|LBS_NOINTEGRALHEIGHT|WS_VSCROLL,mono);
-    for (int i=0;i<7;++i) buttons[i]=child(L"BUTTON",100+i,WS_VISIBLE|BS_OWNERDRAW,normal);
-    if (!logBox || !input || !search || !suggest || std::find(buttons,buttons+7,nullptr)!=buttons+7) {
+    suggest=child(L"LISTBOX",4,LBS_NOTIFY|LBS_OWNERDRAWFIXED|LBS_HASSTRINGS|LBS_NOINTEGRALHEIGHT|WS_VSCROLL,mono);
+    for (int i=0;i<ActionCount;++i) buttons[i]=child(L"BUTTON",100+i,WS_VISIBLE|BS_OWNERDRAW,normal);
+    if (!logBox || !input || !search || !suggest || std::find(buttons,buttons+ActionCount,nullptr)!=buttons+ActionCount) {
         DestroyWindow(window);
         return false;
     }
-    SendMessageW(input,EM_SETLIMITTEXT,1023,0);
-    SendMessageW(search,EM_SETCUEBANNER,TRUE,LPARAM(L"Фильтр сообщений"));
-    SendMessageW(input,EM_SETCUEBANNER,TRUE,LPARAM(L"Введите команду"));
+    SendMessageW(input,EM_SETLIMITTEXT,16384,0);
+    SendMessageW(search,EM_SETLIMITTEXT,256,0);
+    locale();
     SendMessageW(logBox,EM_SETBKGNDCOLOR,0,base);
     SendMessageW(logBox,EM_EXLIMITTEXT,0,limit*3);
     SendMessageW(logBox,EM_SETUNDOLIMIT,0,0);
@@ -600,6 +954,7 @@ LRESULT CALLBACK gameProc(HWND h,UINT m,WPARAM k,LPARAM l) {
         if (ctrl) { queue(L"showconsole"); return 0; }
         if (window || create(h)) {
             ClipCursor(nullptr);
+            if (russian!=g_cfg.ui_russian) locale();
             visible=true;
             ShowWindow(window,SW_SHOW);
             SetForegroundWindow(window);
