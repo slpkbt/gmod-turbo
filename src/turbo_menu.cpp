@@ -6,7 +6,7 @@
 
 namespace {
 // The game thread only publishes requests. The render thread owns all GDI and
-// D3D state. A completed close has exactly one atomic read in Present.
+// D3D state. A closed menu only checks whether a passive notice is due.
 enum class Visibility : unsigned char { Hidden, Visible, Closing };
 std::atomic<Visibility> requested{Visibility::Hidden};
 ui::Input input;
@@ -26,6 +26,8 @@ struct Overlay {
     ui::Canvas canvas;
     ui::History frames;
     bool shown=false,leaving=false;
+    bool toast=false;
+    uint64_t viewed=UINT64_MAX;
     uint64_t transition=0,lastPaint=0,nextCounter=0;
     int dpi=96;
     uint64_t nextDpi=0;
@@ -43,7 +45,7 @@ struct Overlay {
         controls.dirty=true;
     }
     void finish() {
-        shown=leaving=false;
+        shown=leaving=toast=false;
         input.reset(controls);
         controls.closing=false;
         controls.prompt=ui::Prompt::No;
@@ -59,7 +61,10 @@ struct Overlay {
     bool update(bool open,uint64_t tick) {
         if(open && (!shown || leaving)) {
             transition=tick;shown=true;leaving=false;
-            controls.go(controls.page==ui::Search?controls.beforeSearch:controls.page);
+            bool details=toast || (updates::notify() && controls.update.offered() &&
+                                    controls.update.revision!=viewed);
+            toast=false;
+            controls.go(details?ui::Updates:controls.page==ui::Search?controls.beforeSearch:controls.page);
             input.reset(controls);
             ui::ClickSound::play();
         } else if(!open && !leaving) {
@@ -72,8 +77,10 @@ struct Overlay {
     }
 
     bool prepare(IDirect3DDevice9* dev,const ui::Layout& layout) {
-        if(device!=dev || layout.scale!=canvas.s) {reset();device=dev;}
-        if(!canvas.init(layout.scale)) return false;
+        if(device!=dev || layout.scale!=canvas.s || canvas.w!=layout.w || canvas.h!=layout.h) {
+            reset();device=dev;
+        }
+        if(!canvas.init(layout.scale,toast?ui::toastWidth:ui::width,toast?ui::toastHeight:ui::height))return false;
         if(!tex) {
             if(FAILED(dev->CreateTexture(canvas.w,canvas.h,1,D3DUSAGE_DYNAMIC,
                 D3DFMT_A8R8G8B8,D3DPOOL_DEFAULT,&tex,nullptr)) || !tex)return false;
@@ -99,18 +106,19 @@ struct Overlay {
             if(tick>=controls.slideEnd)controls.moving=ui::None;
             controls.dirty=true;
         }
-        if(controls.page==ui::Overview && !leaving) {
+        if(!toast && controls.page==ui::Overview && !leaving) {
             if(frames.sample(tick))controls.dirty=true;
         } else if(frames.count || frames.start) frames={};
 
-        if(!controls.dirty && !leaving && !controls.general() && controls.count && tick>=nextCounter &&
+        if(!toast && !controls.dirty && !leaving && !controls.general() && controls.count && tick>=nextCounter &&
            controls.prompt==ui::Prompt::No) {
             nextCounter=tick+1000;
             wchar_t measured[96]{};
             if(ui::counter(ui::entries[controls.list[controls.cursor]],measured))controls.dirty=true;
         }
         if(controls.dirty && (tick-lastPaint>=16 || controls.drag==ui::None || !lastPaint)) {
-            ui::View{canvas,controls,frames,g_cfg,TurboRestartPending()}.paint();
+            if(toast)ui::paintToast(canvas,controls.update.data);
+            else ui::View{canvas,controls,frames,g_cfg,TurboRestartPending()}.paint();
             controls.dirty=false;lastPaint=tick;nextCounter=tick+1000;needsUpload=true;
         }
         if(needsUpload) {
@@ -206,10 +214,15 @@ struct Overlay {
         stateBlock->Apply();
 
     }
-    // Keep the D3D call frame out of Present while F11 is closed.
-    __declspec(noinline) void render(IDirect3DDevice9* dev,HWND hWnd,bool open) {
+    __declspec(noinline) void render(IDirect3DDevice9* dev,HWND hWnd,Visibility state) {
         uint64_t tick=GetTickCount64();
-        if(!update(open,tick))return;
+        // While open, route queued events against the buttons that were
+        // actually visible. sendUpdate rejects a stale revision.
+        if(state!=Visibility::Visible || !shown || leaving)controls.syncUpdates();
+        if(state==Visibility::Hidden) {
+            if(!controls.update.offered())return;
+            if(!toast) {toast=true;transition=tick;controls.dirty=true;}
+        } else if(!update(state==Visibility::Visible,tick))return;
         IDirect3DSurface9* surface=nullptr;
         if(FAILED(dev->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&surface)) || !surface)return;
         D3DSURFACE_DESC bb{};
@@ -220,9 +233,12 @@ struct Overlay {
                 nextDpi=tick+1000;
             }
             auto layout=ui::fit(int(bb.Width),int(bb.Height),dpi);
+            if(toast)layout=ui::toastFit(int(bb.Width),int(bb.Height),layout.scale);
             controls.now=tick;
-            if(!leaving) {
+            if(!toast && !leaving) {
                 input.poll(controls,hWnd,layout,int(bb.Width),int(bb.Height));
+                controls.syncUpdates();
+                if(controls.page==ui::Updates)viewed=controls.update.revision;
                 if(controls.closing) {
                     controls.closing=false;
                     requested.store(Visibility::Closing,std::memory_order_release);
@@ -254,8 +270,16 @@ bool TurboMenu_Input(HWND window,UINT msg,WPARAM key,LPARAM flags) {
 }
 void TurboMenu_Render(void* device,HWND window) {
     const auto state=requested.load(std::memory_order_acquire);
-    if(state==Visibility::Hidden)return;
-    if(device)overlay.render(static_cast<IDirect3DDevice9*>(device),window,state==Visibility::Visible);
+    if(state==Visibility::Hidden &&
+       (!updates::notify() || !g_cfg.enable_hotkeys || overlay.viewed==updates::revision())) {
+        if(overlay.toast) {
+            overlay.toast=false;
+            overlay.reset();
+            overlay.canvas.release();
+        }
+        return;
+    }
+    if(device)overlay.render(static_cast<IDirect3DDevice9*>(device),window,state);
 }
 void TurboMenu_OnReset() {overlay.reset();}
 void TurboMenu_Shutdown() {

@@ -32,6 +32,19 @@ wchar_t g_moduleDir[MAX_PATH]{};
 void EnginePatch_RequestApplyCVars() {}
 void TurboLog(const char*,...) {}
 
+// Deterministic backend. Linking the UI fixture never starts a downloader.
+namespace updates {
+View fixture;
+bool visible=false, accept=true;
+uint64_t epoch=0;
+int sent=0;
+Action last{};
+bool notify() noexcept {return visible;}
+uint64_t revision() noexcept {return epoch;}
+View view() noexcept {return fixture;}
+bool request(Action a) noexcept {++sent;last=a;return accept;}
+}
+
 #define CHECK(x) do{if(!(x)){std::printf("FAILED line %d: %s\n",__LINE__,#x);std::fflush(stdout);std::exit(2);}}while(false)
 #define HR(x) do{HRESULT hres=(x);if(FAILED(hres)){std::printf("HRESULT %08lx line %d: %s\n",hres,__LINE__,#x);std::exit(3);}}while(false)
 
@@ -460,6 +473,9 @@ void screens() {
     c.release();
 }
 
+void mockRelease(ui::Phase phase,bool ru);
+constexpr int phaseCount=1+int(ui::Phase::Cancelled);
+
 unsigned measureCopy() {
     unsigned overflow=0,shrunk=0,checks=0;
     ui::Canvas c;
@@ -484,7 +500,7 @@ unsigned measureCopy() {
             };
             for(int page=0;page<=int(ui::Active);++page) {
                 u.go(ui::Page(page));
-                if(page>ui::Profiles && page<ui::PageCount) {
+                if(!u.general() && page<ui::PageCount) {
                     for(int i=0;i<u.count;i++) {
                         u.cursor=i;u.offset=i/ui::rows*ui::rows;
                         u.focus=true;
@@ -496,6 +512,17 @@ unsigned measureCopy() {
                         }
                     }
                 } else show();
+            }
+            u.go(ui::Updates);
+            for(int i=0;i<phaseCount;++i) {
+                mockRelease(ui::Phase(i),ru);
+                updates::fixture.experimental=true;
+                u.syncUpdates();
+                show();
+                if(i==int(ui::Phase::Ready)) {
+                    u.activate(u.update.index(ui::UpdateAction::Restart));
+                    show();u.key(VK_ESCAPE);
+                }
             }
             u.go(ui::Search);
             for(int i=0;i<69;i++) u.edit(L'W');
@@ -518,6 +545,234 @@ unsigned measureCopy() {
     }
     std::printf("Copy matrix: %u screens, %u overflow, %u compact font\n",checks,overflow,shrunk);
     return overflow;
+}
+
+void mockRelease(ui::Phase phase,bool ru) {
+    using P=ui::Phase;
+    auto& v=updates::fixture;
+    v={};v.phase=phase;
+    if(phase==P::Available || phase==P::Ready || phase==P::Downloading || phase==P::Later ||
+       phase==P::Skipped || phase==P::Scheduled) {
+        std::strcpy(v.version,"7.0.1");
+        std::strcpy(v.date,"2026-12-29");
+        v.size=12540000;
+        std::strcpy(v.notes,ru?
+            "• Обновлён график времени кадра.\r\n"
+            "• Добавлено переключение языка прямо в меню.\n"
+            "• Изменения профиля сохраняются при переустановке. Профили из старых версий можно импортировать через меню настроек.\n"
+            "• Исправлена отрисовка коротких серий на графике.\n\nПодробности в журнале."
+            :
+            "• Revised the frame time chart.\r\n"
+            "• Switch languages without leaving the menu.\n"
+            "• Keep profile changes across reinstalls. You can also import profiles from older versions through Preferences.\n"
+            "• Fixed rendering of short sequences in the frame time chart.\n\nSee the log for details.");
+    }
+    ++updates::epoch;
+}
+
+void updateMatrix() {
+    using namespace ui;
+    using A=UpdateAction;
+    using P=Phase;
+    int screens=0,buttons=0;
+    auto& v=updates::fixture;
+    for(bool ru:{false,true})for(int h:{1080,1440}) {
+        int w=h*16/9;
+        auto layout=fit(w,h,h==1080?96:120);
+        locale(ru);
+        auto configEpoch=g_configEpoch.load();
+        Canvas c;
+        Controls u;
+        History frames;
+        Input in;
+        CHECK(c.init(layout.scale));
+        auto click=[&](Rect box) {
+            int x=layout.x+c.p(box.x+box.w/2),y=layout.y+c.p(box.y+box.h/2);
+            for(UINT m:{WM_LBUTTONDOWN,WM_LBUTTONUP})in.send({m,int(MAKELONG(x,y)),false,false});
+            in.drain(u,layout,w,h,w,h);
+        };
+        u.go(Overview);click(side(Updates));CHECK(u.page==Updates);
+        u.key(VK_TAB);CHECK(u.page==Overview);
+        u.key(VK_TAB,false,true);CHECK(u.page==Updates);
+        u.key('F',true);CHECK(u.page==Search);
+        u.key(VK_ESCAPE);CHECK(u.page==Updates);
+        for(int i=0;i<phaseCount;i++) {
+            mockRelease(P(i),ru);
+            bool available=v.phase==P::Available,ready=v.phase==P::Ready;
+            bool busy=v.phase==P::Checking || v.phase==P::Downloading || v.phase==P::Scheduled ||
+                      v.phase==P::Unmanaged || v.phase==P::Recovering;
+            if(i%2)v.experimental=true;
+            if(i%3==0)v.automatic=false;
+            u.syncUpdates();
+            CHECK(u.count==(available?6:busy?0:3));
+            CHECK((u.update.index(A::Check)!=None)==(!ready && !busy));
+            CHECK((u.update.index(A::Download)!=None)==available);
+            CHECK((u.update.index(A::Restart)!=None)==ready);
+            CHECK((u.update.index(A::AfterExit)!=None)==ready);
+            auto render=[&](const char* suffix=nullptr) {
+                if(suffix) {
+                    char name[128]{};
+                    std::snprintf(name,sizeof(name),"update-%s-%d-%s",ru?"ru":"en",h,suffix);
+                    capture(c,u,frames,name);
+                } else View{c,u,frames,g_cfg,true}.paint();
+                ++screens;
+            };
+            render(available?"available":ready?"ready":v.phase==P::Offline?"offline":
+                   v.phase==P::Recovering?"recovering":v.phase==P::Cancelled?"cancelled":nullptr);
+            if(available || ready || v.phase==P::Downloading) {
+                CHECK(u.update.lines.size()>=7 && u.update.lines[0].starts_with(L"• "));
+                CHECK(u.update.lines.back()==(ru?L"Подробности в журнале.":L"See the log for details."));
+                CHECK(u.update.first==0 && u.update.more());
+                click(notesNext);CHECK(u.update.first==5);render();
+                click(notesPrev);CHECK(!u.update.first);
+                in.send({WM_MOUSEWHEEL,-120,false,false});
+                in.drain(u,layout,w,h,w,h);
+                CHECK(u.update.first==5);
+                u.key(VK_PRIOR);CHECK(!u.update.first);
+                u.key(VK_NEXT);CHECK(u.update.first==5);
+                u.key(VK_PRIOR);
+            }
+            for(int id=0;id<u.count;id++) {
+                auto [action,r]=u.update.buttons[id];
+                CHECK(u.hit(r.x+1,r.y+1)==id && u.hit(r.x+r.w-1,r.y+r.h-1)==id);
+                int before=updates::sent;
+                click(r);
+                if(action==A::Restart) {
+                    CHECK(u.prompt==Prompt::Restart && !u.confirm && updates::sent==before);
+                    render("restart");
+                    u.key(VK_RETURN);CHECK(u.prompt==Prompt::No && updates::sent==before);
+                    click(r);u.key(VK_ESCAPE);CHECK(updates::sent==before);
+                    click(r);click(yesBox);
+                }
+                CHECK(updates::sent==before+1 && updates::last==action);
+                ++buttons;
+                u.key(VK_RIGHT);u.key(VK_LEFT);
+                CHECK(u.cursor==id);
+                render();
+                u.key(VK_RETURN);
+                if(action==A::Restart){u.key(VK_RIGHT);u.key(VK_RETURN);}
+                CHECK(updates::sent==before+2 && updates::last==action);
+            }
+        }
+        mockRelease(P::Available,ru);
+        updates::accept=false;
+        u.syncUpdates();u.activate(u.update.index(A::Download));
+        CHECK(u.notice==Notice::FailedRequest);
+        View{c,u,frames,g_cfg,true}.paint();
+        updates::accept=true;
+        int before=updates::sent;
+        auto r=u.update.buttons[u.update.index(A::Skip)].box;
+        u.pointer(r.x+1,r.y+1,true,false);
+        mockRelease(P::Ready,ru);u.syncUpdates();
+        u.pointer(r.x+1,r.y+1,false,true);
+        CHECK(updates::sent==before);
+        u.pointer(0,0,false,false);
+        u.key(VK_RETURN);
+        CHECK(u.focus && updates::sent==before);
+        u.activate(u.update.index(A::Restart));
+        CHECK(u.prompt==Prompt::Restart);
+        mockRelease(P::Checking,ru);
+        u.activate(Accept);CHECK(updates::sent==before);
+        u.syncUpdates();CHECK(!u.count);
+        u.key(VK_RETURN);CHECK(updates::sent==before);
+        mockRelease(P::Available,ru);
+        std::memset(v.version,'W',sizeof(v.version)-1);
+        std::memset(v.notes,'W',sizeof(v.notes)-1);
+        u.syncUpdates();
+        View{c,u,frames,g_cfg,false}.paint();
+        size_t letters=0;
+        for(auto& s:u.update.lines)letters+=s.size();
+        CHECK(letters==8192 && u.update.more());
+        while(u.update.more()) {
+            u.key(VK_NEXT);
+            View{c,u,frames,g_cfg,false}.paint();
+        }
+        CHECK(u.update.first+5>=int(u.update.lines.size()));
+        *v.notes=0;++updates::epoch;
+        u.syncUpdates();
+        View{c,u,frames,g_cfg,false}.paint();
+        CHECK(!u.update.first && !u.update.more() && u.update.lines.empty());
+        CHECK(g_configEpoch==configEpoch);
+        CHECK(!c.overflow && !c.shrunk);
+        c.release();
+    }
+    mockRelease(P::Idle,false);
+    std::printf("Updates: %d phases x RU/EN x 1080/1440, %d layouts and %d button pairs (mouse + keys), wrapping, paging, stale and rejected requests passed\n",
+                phaseCount,screens,buttons);
+}
+
+void updateOverlay(HWND wnd,IDirect3DDevice9* dev,D3DPRESENT_PARAMETERS& pp) {
+    using namespace ui;
+    constexpr D3DCOLOR base=0xFF293446;
+    int notices=0;
+    CHECK(!TurboMenu_IsOpen() && !overlay.tex);
+    auto cfg=g_cfg;
+    cfg.enable_hotkeys=false;CHECK(TurboApplyConfig(cfg));
+    mockRelease(Phase::Available,false);
+    updates::visible=true;
+    TurboMenu_Render(reinterpret_cast<void*>(1),wnd);
+    CHECK(!overlay.toast && !overlay.tex);
+    cfg.enable_hotkeys=true;CHECK(TurboApplyConfig(cfg));
+    for(int h:{1080,1440}) {
+        int w=h*16/9, dpi=h==1080?96:120;
+        pp.BackBufferWidth=w;pp.BackBufferHeight=h;
+        TurboMenu_OnReset();HR(dev->Reset(&pp));
+        for(bool ru:{false,true})for(auto phase:{Phase::Available,Phase::Ready}) {
+            locale(ru);
+            mockRelease(phase,ru);
+            overlay.controls.go(Overview);
+            HR(dev->Clear(0,nullptr,D3DCLEAR_TARGET,base,1,0));
+            int sent=updates::sent;
+            auto layout=fit(w,h,dpi),box=toastFit(w,h,layout.scale);
+            auto render=[&]() {
+                overlay.dpi=dpi;overlay.nextDpi=GetTickCount64()+30000;
+                TurboMenu_Render(dev,wnd);
+            };
+            updates::visible=true;
+            render();
+            CHECK(!TurboMenu_IsOpen() && !overlay.shown && overlay.toast);
+            CHECK(!TurboMenu_Input(wnd,WM_KEYDOWN,VK_RETURN,0));
+            CHECK(!TurboMenu_Input(wnd,WM_MOUSEWHEEL,MAKEWPARAM(0,WHEEL_DELTA),0));
+            CHECK(!TurboMenu_Input(wnd,WM_LBUTTONDOWN,MK_LBUTTON,0));
+            CHECK(!input.pressWindow && !input.held && !input.ready);
+            CHECK(overlay.canvas.w==box.w && overlay.canvas.h==box.h);
+            CHECK(!overlay.canvas.overflow && !overlay.canvas.shrunk);
+            auto paint=overlay.lastPaint;
+            overlay.transition=GetTickCount64()-300;
+            render();CHECK(overlay.lastPaint==paint);
+            IDirect3DSurface9 *surface=nullptr,*copy=nullptr;
+            HR(dev->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&surface));
+            HR(dev->CreateOffscreenPlainSurface(w,h,pp.BackBufferFormat,D3DPOOL_SYSTEMMEM,&copy,nullptr));
+            HR(dev->GetRenderTargetData(surface,copy));
+            D3DLOCKED_RECT pixels{};
+            HR(copy->LockRect(&pixels,nullptr,D3DLOCK_READONLY));
+            auto row=[&](int y){return reinterpret_cast<uint32_t*>(static_cast<char*>(pixels.pBits)+pixels.Pitch*y);};
+            CHECK((row(h/2)[w/2]&0xFFFFFF)==(base&0xFFFFFF));
+            CHECK((row(box.y+10)[box.x+box.w/2]&0xFFFFFF)==rail);
+            CHECK((row(box.y+box.h)[box.x+box.w/2]&0xFFFFFF)==(base&0xFFFFFF));
+            char name[120]{};
+            std::snprintf(name,sizeof(name),"toast-%s-%d-%s",ru?"ru":"en",h,phase==Phase::Available?"available":"ready");
+            png(name,box.w,box.h,row(box.y)+box.x,pixels.Pitch,false);
+            HR(copy->UnlockRect());copy->Release();surface->Release();
+            ++notices;
+            // An expired card must free the texture without opening F11.
+            updates::visible=false;render();CHECK(!overlay.tex && !overlay.canvas.dc && !overlay.toast);
+            updates::visible=true;render();CHECK(overlay.toast);
+            TurboMenu_Toggle();render();
+            CHECK(TurboMenu_IsOpen() && !overlay.toast && overlay.controls.page==Updates);
+            CHECK(overlay.canvas.w==layout.w && overlay.canvas.h==layout.h);
+            CHECK(overlay.controls.update.data.phase==phase);
+            CHECK(!overlay.canvas.overflow && !overlay.canvas.shrunk);
+            TurboMenu_Toggle();render();
+            overlay.transition=GetTickCount64()-300;
+            render();CHECK(!overlay.shown && !overlay.tex);
+            render();CHECK(!overlay.toast && !overlay.tex && !TurboMenu_IsOpen());
+            CHECK(updates::sent==sent);
+        }
+    }
+    updates::visible=false;
+    mockRelease(Phase::Idle,false);
+    std::printf("Updates: %d D3D9 notice readbacks, no input capture, expiry, F11 details, duplicate suppression and disabled F11 passed\n",notices);
 }
 
 void d3d() {
@@ -606,6 +861,7 @@ void d3d() {
     DWORD end=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
     std::printf("40 D3D9 open/close cycles, GDI handles %lu -> %lu\n",start,end);
     CHECK(end<=start+1);
+    updateOverlay(wnd,dev,pp);
     TurboMenu_Shutdown();
     dev->Release();api->Release();DestroyWindow(wnd);
 }
@@ -618,7 +874,7 @@ int main(int argc,char** argv) {
     CHECK(CreateDirectoryW(temp,nullptr));
     auto n=GetFullPathNameW(temp,MAX_PATH,g_moduleDir,nullptr);CHECK(n && n<MAX_PATH);
     CHECK(TurboReloadConfig());
-    actions();mouseRelay();catalog();screens();d3d();CHECK(!measureCopy());
+    actions();mouseRelay();catalog();screens();updateMatrix();d3d();CHECK(!measureCopy());
     CoUninitialize();
     std::puts("UI tests passed");
 }

@@ -5,7 +5,7 @@
 
 namespace ui {
 
-enum Page { Overview, Profiles, Graphics, Engine, Cpu, Lua, Loading, Network, Preferences, PageCount, Search=PageCount, Active };
+enum Page { Overview, Profiles, Graphics, Engine, Cpu, Lua, Loading, Network, Preferences, Updates, PageCount, Search=PageCount, Active };
 struct Place { Icon glyph; Label name; };
 inline constexpr Place pages[]={
     {Icon::Home,{L"Overview",L"Обзор"}},
@@ -17,6 +17,7 @@ inline constexpr Place pages[]={
     {Icon::Rocket,{L"Loading",L"Загрузка"}},
     {Icon::Network,{L"Network",L"Сеть"}},
     {Icon::Tune,{L"Preferences",L"Настройки"}},
+    {Icon::Download,{L"Updates",L"Обновления"}},
     {Icon::Search,{L"Search",L"Поиск"}},
     {Icon::Bolt,{L"Enabled in profile",L"Включено в профиле"}}
 };
@@ -426,9 +427,9 @@ inline constexpr Entry entries[]={
     {Preferences,Preference,{L"Turbo console",L"Консоль Turbo"},
         {L"Use the Turbo console for commands and message filtering.",
          L"Использует консоль Turbo для команд и фильтрации сообщений."},&TurboConfig::modernConsole},
-    {Preferences,Live,{L"Group duplicate messages",L"Объединение повторов"},
-        {L"Reduce repeated console output. Individual duplicate lines may be grouped.",
-         L"Сокращает повторный вывод в консоли. Одинаковые строки могут группироваться."},&TurboConfig::enable_console_dedup},
+    {Preferences,Live,{L"Suppress duplicates",L"Фильтр повторов"},
+        {L"Suppress repeated console messages. Errors are always shown.",
+         L"Пропускает повторные сообщения консоли. Ошибки выводятся всегда."},&TurboConfig::enable_console_dedup},
     {Preferences,Preference,{L"Startup message",L"Сообщение при запуске"},
         {L"Show a startup summary in the console after 30 frames. Disabling it also skips the startup reading.",
          L"Выводит сводку в консоль через 30 кадров. При отключении время запуска не записывается."},&TurboConfig::print_console_banner},

@@ -8,7 +8,7 @@ try {
     $out = "dist/ui/run-$PID-$(Get-Date -Format yyyyMMddHHmmss)"
     New-Item -ItemType Directory -Path "$out/shots","$out/legacy" | Out-Null
     $libs = @('-lgdi32','-luser32','-lwinmm')
-    & $zig @flags '-DTURBO_RUNTIME' tests/ui.cpp src/config.cpp @libs -lwindowscodecs -lole32 -ld3d9 -luuid -o "$out/test.exe"
+    & $zig @flags '-DTURBO_RUNTIME' '-DTURBO_UPDATES' tests/ui.cpp src/config.cpp @libs -lwindowscodecs -lole32 -ld3d9 -luuid -o "$out/test.exe"
     if ($LASTEXITCODE) {throw 'UI test build failed'}
     & "$out/test.exe" "$out/shots" | Tee-Object -FilePath "$out/test.txt"
     if ($LASTEXITCODE) {throw 'UI smoke failed'}

@@ -61,11 +61,11 @@ struct Canvas {
     }
 
     int p(float x) const {return int(x*s+0.5f);}
-    bool init(float scale) {
-        if (dc && s==scale) return true;
+    bool init(float scale,int logicalWidth=width,int logicalHeight=height) {
+        if (dc && s==scale && w==p(logicalWidth) && h==p(logicalHeight)) return true;
         release();
         s=scale;
-        w=p(width); h=p(height);
+        w=p(logicalWidth); h=p(logicalHeight);
         dc=CreateCompatibleDC(nullptr);
         if (!dc) { release(); return false; }
         BITMAPINFO info{};

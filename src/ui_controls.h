@@ -1,13 +1,13 @@
 #pragma once
-#include "ui_catalog.h"
+#include "ui_updates.h"
 #include <cwchar>
 
 namespace ui {
 
 enum Action { None=-1, Find=100, Close, Back, Forward, Lang, Accept, Cancel, Explain, Nav=120 };
 static_assert(entryCount<=Find);
-enum class Prompt { No, Custom, Export, Import, Reset, Hotkeys };
-enum class Notice { No, Saved, Imported, Exported, Reset, FailedSave, FailedImport, FailedExport };
+enum class Prompt { No, Custom, Export, Import, Reset, Hotkeys, Restart };
+enum class Notice { No, Saved, Imported, Exported, Reset, FailedSave, FailedImport, FailedExport, FailedRequest };
 inline constexpr Label noticeText[]={
     {L"",L""},
     {L"Settings saved",L"Настройки сохранены"},
@@ -16,14 +16,15 @@ inline constexpr Label noticeText[]={
     {L"Defaults restored",L"Настройки восстановлены"},
     {L"Save failed. Reload the INI or check write access.",L"Ошибка записи. Перечитайте INI или проверьте права."},
     {L"Import failed. Check gmod_turbo.profile.ini.",L"Ошибка импорта. Проверьте gmod_turbo.profile.ini."},
-    {L"Export failed. Check write access to the game folder.",L"Ошибка экспорта. Проверьте доступ к папке игры."}
+    {L"Export failed. Check write access to the game folder.",L"Ошибка экспорта. Проверьте доступ к папке игры."},
+    {L"Update action unavailable. Try again.",L"Действие недоступно. Повторите попытку."}
 };
 
 inline constexpr int rows=6;
 inline constexpr Rect pageArea{242,90,690,494}, searchBox{580,25,292,40},
     closeBox{894,26,38,38}, langBox{18,589,178,40}, prevBox{845,92,38,34}, nextBox{894,92,38,34},
     yesBox{594,388,186,46},noBox{394,388,181,46};
-inline constexpr Rect side(int i) { return {16,91+i*46+(i>=Graphics?12:0)+(i>=Preferences?12:0),182,42}; }
+inline constexpr Rect side(int i) { return {16,82+i*43+(i>=Graphics?10:0)+(i>=Preferences?10:0),182,41}; }
 static_assert(side(PageCount-1).y+side(PageCount-1).h<=536);
 inline Rect row(int i) { return {244,140+i*50,686,49}; }
 inline Rect choice(int i) { return {242,99+i*116,690,101}; }
@@ -88,6 +89,28 @@ struct Controls {
     uint64_t feedbackUntil=0,slideEnd=0;
     int moving=None;
     int enabled=0,conflicts=0;
+    UpdatePanel update;
+
+    void syncUpdates() {
+        auto phase=update.data.phase;
+        if(!update.sync())return;
+        dirty=true;
+        if(page!=Updates)return;
+        count=update.count;
+        if(phase!=update.data.phase) {
+            cursor=0;
+            focus=false;
+        }
+        hover=held=feedback=None;
+        prompt=Prompt::No;
+    }
+    void sendUpdate(UpdateAction action) {
+        notice=Notice::No;
+        if(update.revision!=updates::revision() || !updates::request(action)) {
+            notice=Notice::FailedRequest;deadline=now+4800;
+        } else click=true;
+        dirty=true;
+    }
 
     void refresh(const TurboConfig& cfg) {
         count=enabled=conflicts=0;
@@ -108,6 +131,7 @@ struct Controls {
             }
         }
         if(page==Overview || page==Profiles) count=4;
+        if(page==Updates)count=update.count;
         cursor=std::clamp(cursor,0,std::max(0,count-1));
         offset=cursor/rows*rows;
         if(page==Active)cancelPointer();
@@ -131,13 +155,14 @@ struct Controls {
         go(entries[target].page);
         for(int i=0;i<count;++i)if(list[i]==target){move(i);return;}
     }
-    bool general() const { return page==Overview || page==Profiles; }
+    bool general() const { return page==Overview || page==Profiles || page==Updates; }
     void go(Page p,bool returning=false) {
         if(p==Search && page!=Search) {beforeSearch=page;beforeCursor=cursor;}
         if(p!=Search) *query=0;
         page=p; typing=p==Search; entering=false; feedback=moving=None;
         cursor=returning?beforeCursor:0;offset=0;hover=held=drag=None;
         focus=false; dirty=true; prompt=Prompt::No;
+        if(page==Updates)syncUpdates();
         refresh(g_cfg);
     }
     void beginEntry() {
@@ -211,6 +236,7 @@ struct Controls {
         prompt=Prompt::No;dirty=true;hover=held=drag=None;
         typing=page==Search;
         if(!accepted) return;
+        if(current==Prompt::Restart)sendUpdate(UpdateAction::Restart);
         if(current==Prompt::Hotkeys && g_cfg.enable_hotkeys) saveValue(pending);
         if(current==Prompt::Custom) saveValue(pending,0,true);
         if(current==Prompt::Export) message(TurboExportConfig(),Notice::Exported,Notice::FailedExport);
@@ -224,6 +250,10 @@ struct Controls {
         focus=true;hover=held=drag=None;dirty=true;
     }
     void step(int delta) {
+        if(page==Updates && prompt==Prompt::No && held==None) {
+            if(update.step(delta))dirty=true;
+            return;
+        }
         if (general() || entering || drag!=None || held!=None || prompt!=Prompt::No || count<=rows) return;
         int target=offset+delta*rows;
         if (target<0 || target>=count)return;
@@ -248,6 +278,12 @@ struct Controls {
         }
         if(id<0 || id>=count)return;
         cursor=id;
+        if(page==Updates) {
+            auto action=update.buttons[id].action;
+            if(action==UpdateAction::Restart)ask(Prompt::Restart,id);
+            else sendUpdate(action);
+            return;
+        }
         if(page==Overview) {
             constexpr Page targets[]={Profiles,Active,Loading,Preferences};
             go(targets[id]);return;
@@ -313,6 +349,10 @@ struct Controls {
                 activate(cursor,delta);
             }
         } else if(vk==VK_RETURN || (vk==VK_SPACE && !typing)) {
+            if(page==Updates && count && !focus && hover!=cursor) {
+                // A new phase may have just replaced the focused button.
+                focus=true;dirty=true;return;
+            }
             if(count) activate(cursor);
         }
     }
@@ -327,6 +367,12 @@ struct Controls {
         if(closeBox.contains(x,y))return Close;
         if(langBox.contains(x,y))return Lang;
         for(int i=0;i<PageCount;i++) if(side(i).contains(x,y))return Nav+i;
+        if(page==Updates) {
+            if(update.first && notesPrev.contains(x,y))return Back;
+            if(update.more() && notesNext.contains(x,y))return Forward;
+            for(int i=0;i<update.count;++i)if(update.buttons[i].box.contains(x,y))return i;
+            return None;
+        }
         if(offset && prevBox.contains(x,y))return Back;
         if(offset+rows<count && nextBox.contains(x,y))return Forward;
         for(int i=0;i<rows && offset+i<count;++i) {

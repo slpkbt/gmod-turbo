@@ -80,10 +80,11 @@ struct View {
             bool on=ui.page==i || (ui.page==Active && i==Overview);
             uint32_t ink=on?accent:ui.hover==Nav+i?text:muted;
             c.box(r,fill(Nav+i,on?selected:rail),9);
-            icon(c,pages[i].glyph,r.x+15,r.y+11,ink);
+            icon(c,pages[i].glyph,r.x+15,r.y+10,ink);
             c.label({r.x+49,r.y,132,r.h},pages[i].name.get(),Medium,ink);
+            if(i==Updates && !on && ui.update.offered())c.dot(r.x+166,r.y+20,4,accent);
         }
-        for(int y:{side(Graphics).y-8,side(Preferences).y-8})c.box({27,y,159,1},line);
+        for(int y:{side(Graphics).y-7,side(Preferences).y-7})c.box({27,y,159,1},line);
         bool dxvk=g_stats.dxvk_active.load(std::memory_order_relaxed);
         c.dot(33,551,4,good);
         c.label({45,536,158,30},dxvk?L"7.0   /   DXVK":L"7.0   /   Direct3D 9",Tag,muted);
@@ -321,22 +322,104 @@ struct View {
                 caution && issue.status!=Entry::Idle?warn:muted);
         if(haveCount)c.label({586,548,340,31},measured,Tag,accent,DT_RIGHT);
     }
+    void updatesPage() {
+        using A=UpdateAction;
+        auto& panelState=ui.update;
+        const auto& data=panelState.data;
+        auto status=updateStatus(data.phase);
+        ReleaseText release(data);
+        const bool detail=panelState.offered() || data.phase==Phase::Downloading;
+        c.panelBox({242,90,690,90},panel,line);
+        c.dot(268,120,5,status.ink);
+        c.label({284,103,451,34},status.title.get(),Heading,status.ink);
+        releaseLabel(c,{264,137,470,30},release.versions,Body,text);
+        if(detail) {
+            panelState.wrap(c);
+            c.panelBox({242,196,690,185},panel,line);
+            c.label({264,204,172,32},tr(L"Release notes",L"Список изменений"),Medium);
+            c.label({436,204,252,32},release.metadata,Body,muted);
+            if(panelState.more() || panelState.first) {
+                wchar_t page[32]{};
+                int n=panelState.rows;
+                swprintf(page,32,L"%d  /  %d",panelState.first/n+1,(int(panelState.lines.size())+n-1)/n);
+                c.label({689,204,120,32},page,Tag,muted,DT_RIGHT);
+                iconButton(notesPrev,Back,Icon::Prev,panelState.first>0);
+                iconButton(notesNext,Forward,Icon::Next,panelState.more());
+            }
+            if(panelState.lines.empty())
+                c.label({264,249,644,49},tr(L"No release notes provided.",L"Описание релиза отсутствует."),Body,muted);
+            for(int i=0;i<panelState.rows;++i) {
+                int lineId=panelState.first+i;
+                if(lineId>=int(panelState.lines.size()))break;
+                c.label({264,244+i*25,646,25},panelState.lines[lineId].c_str(),Body);
+            }
+            c.label({248,447,680,29},status.description.get(),Small,muted);
+        } else {
+            c.panelBox({242,196,690,274},panel,line);
+            c.box({264,218,46,46},bg,11);
+            icon(c,status.ink==good?Icon::Check:status.ink==warn?Icon::Clock:
+                   status.ink==error?Icon::Cross:Icon::Download,277,231,status.ink);
+            c.label({264,277,646,33},L"GitHub Releases",Heading);
+            c.label({264,319,646,74},status.description.get(),Body,text,DT_LEFT,true);
+            c.box({264,398,646,1},line);
+            c.label({264,410,646,44},data.experimental?
+                tr(L"Experimental includes pre-releases. These may be unstable.",
+                   L"Экспериментальный канал включает предварительные версии. Возможны сбои."):
+                tr(L"Stable releases only. Alpha, beta and RC builds are excluded.",
+                   L"Только стабильные версии. Сборки Alpha, Beta и RC пропускаются."),Body,muted);
+        }
+        for(int i=0;i<panelState.count;++i) {
+            auto [action,r]=panelState.buttons[i];
+            if(action==A::ToggleAuto || action==A::ToggleExperimental)continue;
+            bool primary=action==A::Download || action==A::AfterExit || (action==A::Check && !detail);
+            c.panelBox(r,fill(i,primary?selected:action==A::Check?bg:panel),focused(i)?accent:primary?0x34789E:line,9);
+            c.label(r,updateLabel(action),Medium,primary?accent:text,DT_CENTER);
+        }
+        c.panelBox({242,488,690,96},panel,line);
+        c.box({264,536,646,1},line);
+        for(auto action:{A::ToggleAuto,A::ToggleExperimental}) {
+            int id=panelState.index(action);
+            int y=action==A::ToggleAuto?513:559;
+            if(id!=None) {
+                auto r=panelState.buttons[id].box.inset(2);
+                if(focused(id))c.panelBox(r,fill(id,panel),accent,9);
+                else c.box(r,fill(id,panel),9);
+            }
+            c.label({264,y-17,394,34},updateLabel(action),Medium,id!=None?text:muted);
+            if(action==A::ToggleAuto) {
+                c.box({871,y-11,40,22},data.automatic?(id!=None?accent:muted):0x43516A,11);
+                c.dot(data.automatic?900:882,y,8,data.automatic?bg:text);
+            } else {
+                auto ink=id==None?muted:data.experimental?warn:accent;
+                c.label({661,y-17,215,34},data.experimental?tr(L"Experimental",L"Экспериментальный"):
+                        tr(L"Stable",L"Стабильный"),Medium,ink,DT_RIGHT);
+                if(id!=None)icon(c,Icon::Next,891,y-10,ink);
+            }
+        }
+    }
     void dialog() {
-        auto& e=entries[ui.pending];
+        bool quit=ui.prompt==Prompt::Restart;
         bool custom=ui.prompt==Prompt::Custom;
         c.panelBox({242,201,690,262},panel);
-        c.label({278,230,624,42},custom?tr(L"Switch to Custom?",L"Перейти на свой профиль?"):e.title.get(),Heading);
-        if(custom) {
-            c.label({278,279,624,25},e.title.get(),Medium,accent);
+        c.label({278,230,624,42},quit?tr(L"Restart the game?",L"Перезапустить игру?"):
+                custom?tr(L"Switch to Custom?",L"Перейти на свой профиль?"):entries[ui.pending].title.get(),Heading);
+        if(quit) {
+            c.label({278,285,624,81},tr(
+                L"Your session will end. The game will close normally, install the update and restart through Steam.",
+                L"Сеанс завершится. Игра штатно закроется, а после установки обновления снова запустится через Steam."),
+                Body,muted,DT_LEFT,true);
+        } else if(custom) {
+            c.label({278,279,624,25},entries[ui.pending].title.get(),Medium,accent);
             c.label({278,313,624,62},
                 tr(L"This may change graphics or content. Switch profiles to enable this setting?",
                    L"Настройка может изменить графику или контент. Сменить профиль?"),
                 Body,muted,DT_LEFT,true);
-        } else c.label({278,285,624,81},e.desc.get(),Body,muted,DT_LEFT,true);
+        } else c.label({278,285,624,81},entries[ui.pending].desc.get(),Body,muted,DT_LEFT,true);
         c.panelBox(noBox,fill(Cancel,bg),!ui.confirm?accent:line,9);
         c.label(noBox,tr(L"Cancel",L"Отмена"),Medium,text,DT_CENTER);
         c.panelBox(yesBox,fill(Accept,selected),ui.confirm?accent:line,9);
-        const auto* action=custom?tr(L"Switch and enable",L"Сменить и включить"):
+        const auto* action=quit?tr(L"Restart",L"Перезапустить"):
+            custom?tr(L"Switch and enable",L"Сменить и включить"):
             ui.prompt==Prompt::Hotkeys?tr(L"Disable F11",L"Отключить F11"):
             ui.prompt==Prompt::Export?tr(L"Export",L"Экспортировать"):
             ui.prompt==Prompt::Import?tr(L"Import",L"Импортировать"):tr(L"Restore defaults",L"Сбросить");
@@ -363,6 +446,9 @@ struct View {
                     tr(L"Type a number     Enter   Save     Esc   Cancel",
                        L"Введите число     Enter   Сохранить     Esc   Отмена");
         }
+        if(ui.page==Updates && ui.prompt==Prompt::No && (ui.update.more() || ui.update.first))
+            label=tr(L"Arrows   Select     Enter   Activate     PgUp / PgDn   Notes",
+                     L"Стрелки   Выбор     Enter   Нажать     PgUp / PgDn   Описание");
         if(!cfg.enable_hotkeys && !ui.entering && ui.prompt==Prompt::No)
             label=tr(L"F11 is off. To reopen, enable F11 shortcuts in Preferences.",
                      L"Чтобы открыть меню снова, включите F11 в настройках.");
@@ -380,6 +466,7 @@ struct View {
         if(ui.prompt!=Prompt::No) dialog();
         else if(ui.page==Overview) overview();
         else if(ui.page==Profiles) presets();
+        else if(ui.page==Updates) updatesPage();
         else options();
         footer();
         GdiFlush();
