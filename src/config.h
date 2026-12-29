@@ -130,6 +130,7 @@ struct TurboConfig {
 
 struct TurboStats {
     std::atomic<uint64_t> frames{0};
+    std::atomic<unsigned> startupPresents{0};
     std::atomic<uint64_t> draw_calls{0};
     std::atomic<uint64_t> state_calls_total{0};
     std::atomic<uint64_t> state_calls_filtered{0};

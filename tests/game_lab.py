@@ -3,6 +3,7 @@ import argparse, ctypes as ct, hashlib, json, os, re, shutil, subprocess, time
 from ctypes import wintypes as wt
 from pathlib import Path
 import psutil
+from session_status import lock_state
 
 HERE=Path(__file__).resolve().parent
 def sha(path):
@@ -35,7 +36,7 @@ def run(args):
     data.mkdir(exist_ok=True)
     out=args.out.resolve()
     out.mkdir(parents=True,exist_ok=False)
-    private=root/'bench_archive'/out.name
+    private=root/'bench_archive'/(out.name if out.parent.name=='raw' else out.parent.name+'.'+out.name)
     private.mkdir(parents=True,exist_ok=False)
     targets=[dll/n for n in ['d3d9.dll','gmod_turbo.ini','dxvk.conf','d3d9_dxvk.dll','gmod_turbo.log','gmodturbo_probe.exe']]
     if args.reuse:
@@ -71,6 +72,14 @@ def run(args):
     expected=(args.duration+args.warm)*(2 if args.changelevel or args.reconnect else 1)
     meta.update(cache='warm',order=args.order,capture=args.capture,reconnect=args.reconnect,changelevel=args.changelevel,
                 fixtures={p.name:sha(p) for p in (clean,HERE/'lab_server.lua',HERE/'lab_client.lua',HERE/'lab_menu.lua')})
+    if args.addon:
+        if args.server or args.scene!='lua': raise ValueError('Add-on fixture requires a local Lua scene')
+        addon=gm/'addons/turbo_lab/lua/autorun/client/turbo_load.lua'
+        addon.parent.mkdir(parents=True,exist_ok=True)
+        if any(x.name!='turbo_lab' for x in (gm/'addons').iterdir()): raise ValueError('Unexpected addons')
+        if addon.exists() and sha(addon)!=sha(HERE/'lab_addon.lua'): raise ValueError('Unexpected add-on file')
+        if not addon.exists(): shutil.copyfile(HERE/'lab_addon.lua',addon)
+        meta['fixtures']['addon']=sha(addon)
     if args.installed:
         if args.variant!='v700' or args.setting: raise ValueError('Expected managed package without overrides')
         for f in ('d3d9.dll','d3d9_dxvk.dll','gmodturbo_probe.exe','GModTurbo.Update.exe'):
@@ -129,6 +138,7 @@ def run(args):
             if (server/'garrysmod/lua/autorun'/side/'t7_lab.lua').read_text(encoding='utf-8-sig').strip()!=content.strip():
                 raise ValueError('Start lab server with matching templates and timings first')
     cmd=['gmod_win64.exe','-steam','-novid','-windowed','-w','1920','-h','1080','-nosound','-noaddons','-noworkshop','-condebug','-nocrashdialog','+fps_max','0','+mat_vsync','0','+fps_max_nofocus','0','+gamemode',args.mode,'+sv_lan','1','+maxplayers','1']
+    if args.addon:cmd.remove('-noaddons')
     if args.server:
         if not args.auto_bind: cmd.extend(['-ip',host])
         if args.trace_server:
@@ -148,6 +158,7 @@ def run(args):
     kernel.CreateFileW.restype=wt.HANDLE
     guard=kernel.CreateFileW(str(gm/'cfg/config.cfg'),0x80000000,1,None,3,0,None)
     if guard==wt.HANDLE(-1).value: raise ct.WinError(ct.get_last_error())
+    meta["session"]=[[0,lock_state()]]
     start=time.perf_counter()
     try:
         p=subprocess.Popen([str(root/cmd[0]),*cmd[1:]],cwd=root,startupinfo=si)
@@ -162,6 +173,12 @@ def run(args):
     events=[]
     monitor=[]
     hwnd=None
+    started_scene=interaction_thread=None
+    if args.interaction:
+        import threading
+        from interaction_lab import exercise
+        def interact():
+            meta['interaction']=exercise(root,p.pid,hwnd)
     while p.poll() is None:
         t=time.perf_counter()-start
         if not hwnd:
@@ -174,8 +191,15 @@ def run(args):
                 if qpc:
                     events.append([label,t,qpc])
                     seen+=1
+                    if label=='first_render': started_scene=t
                     print(label,round(t,3),flush=True)
+        if args.interaction and hwnd and started_scene and t-started_scene>=3 and interaction_thread is None:
+            interaction_thread=threading.Thread(target=interact,daemon=True)
+            interaction_thread.start()
         if not monitor or t-monitor[-1][0]>.25:
+            if len(monitor)%4==0:
+                status=lock_state()
+                if status!=meta['session'][-1][1]: meta['session'].append([round(t,3),status])
             try:
                 cpu=proc.cpu_times()
                 mem=proc.memory_info()
@@ -194,6 +218,8 @@ def run(args):
             break
         time.sleep(.012 if len(events)<5 else .045)
     kernel.CloseHandle(wt.HANDLE(guard))
+    if interaction_thread: interaction_thread.join(timeout=3)
+    if args.interaction: print('Interaction',meta.get('interaction','unverified'))
     meta['thread_samples']=threads
     logs=dll/'gmod_turbo.log'
     if logs.exists():
@@ -213,6 +239,9 @@ def run(args):
         info=json.loads(result.read_text())
         print(info['mode'],len(info['ms']),info['pos'],info['angles'],info['w'],info['h'],info['cv'])
     print('exit',meta['exit'],'wall',round(meta['wall'],3))
+    if args.addon:
+        if not any(k=='addon_ready' for k,_,_ in events): raise RuntimeError('Addon not active')
+        addon.rename(private/'turbo_load.lua')
     if result.exists() and info.get('mode')!=args.mode: raise RuntimeError('Wrong gamemode')
     if args.reconnect or args.changelevel:
         if sum(1 for label,_,_ in events if label=='complete') != 2:
@@ -233,6 +262,8 @@ if __name__=='__main__':
     a.add_argument('--reuse',action='store_true')
     a.add_argument('--installed',action='store_true')
     a.add_argument('--qhd',action='store_true')
+    a.add_argument('--addon',action='store_true')
+    a.add_argument('--interaction',action='store_true')
     a.add_argument('--order',type=int,default=0)
     a.add_argument('--mode',choices=['sandbox','darkrp'],default='sandbox')
     a.add_argument('--scene',choices=['empty','props','physics','npc','lua'],default='empty')
@@ -245,4 +276,6 @@ if __name__=='__main__':
     if args.warm<0 or args.duration<1: a.error('Expected nonnegative warmup and positive duration')
     if (args.reconnect and args.changelevel) or (args.changelevel and args.server) or ((args.reconnect or args.changelevel) and args.map!='gm_construct'):
         a.error('reconnect or changelevel require gm_construct, changelevel needs listen server')
+    if args.interaction and (args.addon or args.server or args.duration<23 or args.variant!='v700'):
+        a.error('Interaction tests require a local Turbo 7 game with at least 23 seconds')
     run(args)

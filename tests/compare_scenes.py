@@ -115,6 +115,9 @@ def read_run(folder, variant):
     check(meta["duration"] > 0 and meta["warm"] >= 0, "invalid duration")
     control = {k: meta[k] for k in CONTROLS}
     check(meta["fixtures"] and meta["command"], "missing controls")
+    if meta.get("session"):
+        check(len(meta["session"])==1,"Windows session changed during the run")
+        control["session"]=meta["session"][0][1]
     build = {} if variant == "stock" else {k: meta[k] for k in ("ini", "dll", "overrides")}
     if variant == "stock":
         check(not any(meta.get(k) for k in ("ini", "dll", "overrides")), "unexpected stock overrides")

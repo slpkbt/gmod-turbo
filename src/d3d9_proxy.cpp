@@ -593,6 +593,14 @@ static void RenderOverlays(IDirect3DDevice9* dev, HWND wnd) {
 #endif
 }
 
+// A call issued to a lost device does not confirm a successful update.
+static HRESULT RecordPresentResult(HRESULT result) {
+    if(result==D3D_OK && g_stats.startupPresents.load(std::memory_order_relaxed)<30 &&
+       g_stats.startupPresents.fetch_add(1,std::memory_order_relaxed)==29)
+        TurboLog("[Updates] 30 successful presents version=%s",TURBO_VERSION);
+    return result;
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
     MaterialCommand command(dev);
     g_calls.flush(g_stats);
@@ -600,7 +608,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
     RenderOverlays(dev,wnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
-    return g_origPresent(dev, src, dst, wnd, dirty);
+    return RecordPresentResult(g_origPresent(dev, src, dst, wnd, dirty));
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty, DWORD flags) {
@@ -610,7 +618,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     RenderOverlays(dev,wnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
-    return g_origPresentEx(dev, src, dst, wnd, dirty, flags);
+    return RecordPresentResult(g_origPresentEx(dev, src, dst, wnd, dirty, flags));
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWORD idx, IDirect3DSurface9* rt) {

@@ -110,6 +110,7 @@ if __name__ == "__main__":
     parser.add_argument("--tests-only", action="store_true")
     args = parser.parse_args()
     out.mkdir(exist_ok=True, parents=True)
+    if args.tests_only: raw = out
     raw.mkdir(exist_ok=True, parents=True)
     run("zig", "cc", *flags, "-DNDEBUG", "-c", "third_party/lzma/LzmaDec.c", "-o", out / "LzmaDec.o")
     if not args.tests_only:

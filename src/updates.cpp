@@ -149,7 +149,7 @@ BOOL CALLBACK closeGame(HWND wnd,LPARAM) {
 void collect() {
     bool done=WaitForSingleObject(child,0)==WAIT_OBJECT_0;
     if(!done && (state.phase==Phase::Scheduled || state.phase==Phase::Recovering))return;
-    if(!done && watching && !healthSent && g_stats.frames.load()>=30)
+    if(!done && watching && !healthSent && g_stats.startupPresents.load(std::memory_order_relaxed)>=30)
         healthSent=write(token+L".health",TURBO_VERSION);
     std::string payload=load(token+L".out");
     if(done) {
@@ -197,6 +197,10 @@ void setup() {
     vault=std::wstring(g_moduleDir)+L"\\_gmod_turbo_v7";
     auto journal=vault+L"\\state.json";
     if(!regular(vault,true) || !regular(journal)){publish(Phase::Unmanaged);return;}
+    auto json=load(journal,1024*1024);
+    const auto h=json.find("\"History\"");
+    const auto first=h==std::string::npos?std::string::npos:json.find_first_not_of(": [\n\r\t",h+9);
+    if(first==std::string::npos || json[first]!='{'){publish(Phase::Unmanaged);return;}
     work=vault+L"\\updates";
     CreateDirectoryW(work.c_str(),nullptr);
     if(!regular(work,true)){publish(Phase::Failed);return;}
@@ -210,7 +214,6 @@ void setup() {
     ignored.assign(buf,buf+wcslen(buf));
     GetPrivateProfileStringW(L"Updates",L"Later",L"0",buf,128,ini.c_str());
     deferred=std::wcstoull(buf,nullptr,10);
-    auto json=load(journal,1024*1024);
     auto active=[&](const char* key){
         auto start=json.find(key);
         if(start==std::string::npos)return false;
@@ -269,7 +272,7 @@ void poll() noexcept {
         if(child && now>=next){next=now+125;collect();}
         const auto cmd=command.exchange(-1);
         if(cmd>=0){handle(Action(cmd));return;}
-        if(automaticChecked || child || !managed || !state.automatic || g_stats.frames.load()<30 ||
+        if(automaticChecked || child || !managed || !state.automatic || g_stats.startupPresents.load(std::memory_order_relaxed)<30 ||
            now-g_bootAttachTickMs<4000)return;
         automaticChecked=true;
         if(deferred>uint64_t(std::time(nullptr)))publish(Phase::Later);

@@ -32,7 +32,7 @@ int main(int argc, char** argv) {
     if (!proxy) return 2;
     const auto version = reinterpret_cast<int(*)()>(GetProcAddress(proxy, "revision"));
     if (!version || version() != 0) return 3;
-    g_stats.frames = 30;
+    g_stats.startupPresents = 30;
     if (!std::strcmp(argv[1], "interrupt")) {
         return waitPhase(Phase::Recovering) ? 0 : 4;
     }

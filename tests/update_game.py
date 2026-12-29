@@ -98,6 +98,7 @@ def main():
         assert 'first_render' in [key for key,*_ in run['events']]
         log=(folder/'turbo.txt').read_text(encoding='utf8')
         assert ('GMod Turbo x64 '+('7.0.0-rc.1' if pkg==old else '7.0.0')+' |') in log,log[:270]
+        assert '30 successful presents version=' in log
         if plan:
             assert 'toast=1 notified=1' in log and 'details=1 choice='+plan+' accepted=1' in log,log[-640:]
             if plan=='exit':

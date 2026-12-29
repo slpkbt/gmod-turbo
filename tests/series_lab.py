@@ -14,11 +14,12 @@ def main():
     p.add_argument('base630',type=Path)
     p.add_argument('candidate',type=Path)
     p.add_argument('--out',type=Path,default=Path('release7/raw'))
-    p.add_argument('--scenes',nargs='+',choices=SCENES,default=SCENES)
+    p.add_argument('--scenes',nargs='+',choices=SCENES+('addon','rejoin','dedicated'),default=SCENES)
     p.add_argument('--rounds',type=int,default=6)
     p.add_argument('--warm',type=int,default=5)
     p.add_argument('--duration',type=int,default=12)
     p.add_argument('--label',default='final',choices=['final','pilot7','rc-trial'])
+    p.add_argument('--server',type=Path)
     p.add_argument('--capture',action='store_true')
     args=p.parse_args()
     pkgs={'v630':args.base630,'v700':args.candidate}
@@ -34,9 +35,14 @@ def main():
                 if not folder.exists():
                     cmd=[sys.executable,'-X','utf8',exe,args.game,folder,variant,
                          '--warm-backend','--mode','darkrp' if scene=='darkrp' else 'sandbox',
-                         '--scene','empty' if scene in ('darkrp','qhd') else scene,
+                         '--scene','empty' if scene in ('darkrp','qhd','rejoin','dedicated') else ('lua' if scene=='addon' else scene),
                          '--duration',str(args.duration),'--warm',str(args.warm),'--order',str(order)]
                     if variant!='stock':cmd.extend(['--package',pkgs[variant]])
+                    if scene=='addon': cmd.append('--addon')
+                    if scene in ('rejoin','dedicated'): cmd.append('--reconnect')
+                    if scene=='dedicated':
+                        if not args.server: raise ValueError('Specify the marked local server root')
+                        cmd.extend(['--server',args.server])
                     if scene=='qhd':cmd.append('--qhd')
                     if args.capture:cmd.append('--capture')
                     print(time.strftime('%H:%M:%S'),name,flush=True)
