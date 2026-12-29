@@ -232,6 +232,10 @@ void page(Projection::Jump jump=Projection::Latest) {
     SendMessageW(logBox,WM_SETREDRAW,FALSE,0);
     rtf.apply(logBox,24);
     SendMessageW(logBox,WM_SETREDRAW,TRUE,0);
+    if (following) {
+        SendMessageW(logBox,EM_SETSEL,-1,-1);
+        SendMessageW(logBox,EM_SCROLLCARET,0,0);
+    }
     SendMessageW(logBox,WM_VSCROLL,following?SB_BOTTOM:SB_TOP,0);
     InvalidateRect(logBox,nullptr,FALSE);
     updateStatus();
