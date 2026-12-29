@@ -11,20 +11,9 @@
 #include <mutex>
 
 // ---------------------------------------------------------------------------
-// GModTurbo v4.1 VFileSystem022 Lock-Free Negative-Lookup Cache
-//   Hooks filesystem_stdio.dll VFileSystem022 (primary IFileSystem + secondary
-//   IBaseFileSystem at +8) to eliminate repeated 700-path VPK/Workshop disk
-//   scans. During play, model, material and particle files can appear after
-//   any Lua mount, even without an AddSearchPath notification.
-//
-//   Safety & Zero-Stall Design:
-//   - 16,384-slot direct-mapped cache with per-slot lock-free seqlock (0 mutexes!)
-//   - Exact 128-bit dual hash + length + pathID hash + normalized key sample check
-//   - Only caches read-only misses for safe game asset directories; NEVER caches
-//     data/, cache/, download/, .bsp, .gma, .txt, .json, .db, DATA/DOWNLOAD pathIDs
-//   - Auto-invalidates instantly on AddSearchPath / RemoveSearchPath / RemoveAll /
-//     RemoveFile / AddPackFile / write OpenEx, plus a 15-second fail-safe TTL
-// ---------------------------------------------------------------------------
+// A busy slot always falls through to Source. No blocking, spinning or
+// allocations on a miss. Cache only exact queries from the same mount epoch.
+// Never cache streamed assets in play or during Workshop/FastDL mounts.
 
 namespace {
 
@@ -63,17 +52,38 @@ static constexpr size_t   kNegCacheSize  = 16384; // power of 2
 static constexpr size_t   kNegCacheMask  = kNegCacheSize - 1;
 static constexpr uint64_t kNegCacheTtlMs = 15000ULL;
 
-struct NegCacheSlot {
-    std::atomic<uint32_t> seq{0}; // even = stable, odd = writer active
-    uint64_t hash1      = 0;
-    uint64_t hash2      = 0;
-    uint32_t pathIdHash = 0;
-    uint32_t gen        = 0;
-    uint64_t tickMs     = 0;
-    uint16_t pathLen    = 0;
+// Keep the entire key. Source's archive lookups need not have the same
+// case, slash, path-ID or mode semantics as Win32 loose files.
+enum class Query : uint8_t { Exists, Time, ReadBinary, ReadText };
+struct Probe {
+    const char* name;
+    size_t index;
+    uint32_t generation;
+    uint8_t length, kind;
 };
+struct Entry {
+    uint64_t tick;
+    uint32_t generation;
+    uint8_t length, kind;
+    char name[240];
 
-static NegCacheSlot g_negCache[kNegCacheSize];
+    bool matches(const Probe& q,uint64_t now,uint64_t ttl) const {
+        return generation==q.generation && kind==q.kind && length==q.length &&
+               now-tick<ttl && !std::memcmp(name,q.name,q.length);
+    }
+    void store(const Probe& q,uint64_t now) {
+        generation=q.generation;
+        kind=q.kind;
+        length=q.length;
+        tick=now;
+        std::memcpy(name,q.name,length);
+    }
+};
+struct NegCacheSlot {
+    Entry entry;
+    std::atomic_flag busy{};
+};
+static NegCacheSlot g_negCache[kNegCacheSize]{};
 
 static inline char ToLowerSlash(char c) {
     if (c == '\\') return '/';
@@ -88,15 +98,6 @@ static inline bool StartsWithCI(const char* s, const char* prefix) {
     return true;
 }
 
-static inline bool EndsWithCI(const char* s, size_t len, const char* suffix, size_t sufLen) {
-    if (len < sufLen) return false;
-    const char* p = s + (len - sufLen);
-    for (size_t i = 0; i < sufLen; ++i) {
-        if (ToLowerSlash(p[i]) != suffix[i]) return false;
-    }
-    return true;
-}
-
 static inline bool StrEqCI(const char* a, const char* b) {
     if (!a || !b) return false;
     while (*a && *b) {
@@ -105,130 +106,61 @@ static inline bool StrEqCI(const char* a, const char* b) {
     return *a == '\0' && *b == '\0';
 }
 
-static bool IsSafeCacheableAssetPath(const char* rawPath, const char* pathID,
-                                     uint64_t& outH1, uint64_t& outH2,
-                                     uint32_t& outPidH, uint16_t& outLen) {
-    if (!rawPath || !rawPath[0]) return false;
+static bool makeProbe(const char* name,const char* pathID,Query query,Probe& q) {
+    if (!name || !*name) return false;
+    auto* p=name;
+    if (*p=='.' && (p[1]=='/' || p[1]=='\\')) p+=2;
+    const bool streamed=StartsWithCI(p,"materials/") || StartsWithCI(p,"models/") ||
+                        StartsWithCI(p,"particles/");
+    if (streamed) {
+        if (EnginePatch_ClientActive()) return false;
+    } else if (!StartsWithCI(p,"scripts/") && !StartsWithCI(p,"resource/") &&
+               !StartsWithCI(p,"shaders/") && !StartsWithCI(p,"scenes/")) return false;
 
-    // Never cache writable/dynamic pathIDs
-    if (pathID && pathID[0]) {
-        if (StrEqCI(pathID, "DATA") || StrEqCI(pathID, "DOWNLOAD") ||
-            StrEqCI(pathID, "MOD_WRITE") || StrEqCI(pathID, "DEFAULT_WRITE_PATH") ||
-            StrEqCI(pathID, "THIRDPARTY") || StrEqCI(pathID, "LUA")) {
-            return false;
-        }
+    // Unknown and writable search paths bypass the cache.
+    uint8_t kind=static_cast<uint8_t>(query)*3;
+    if (pathID) {
+        if (!std::strcmp(pathID,"GAME")) ++kind;
+        else if (!std::strcmp(pathID,"MOD")) kind+=2;
+        else return false;
     }
-
-    // Skip leading "./" or "/"
-    const char* p = rawPath;
-    while (*p == '/' || *p == '\\') ++p;
-    if (p[0] == '.' && (p[1] == '/' || p[1] == '\\')) p += 2;
-    while (*p == '/' || *p == '\\') ++p;
-    if (!p[0]) return false;
-
-    // A Lua-side mount can happen minutes after FastJoin has completed.
-    // Bypass even previously cached menu misses, for all three query types.
-    const bool streamed = StartsWithCI(p, "materials/") || StartsWithCI(p, "models/") ||
-                          StartsWithCI(p, "particles/");
-    if (streamed && EnginePatch_ClientActive()) return false;
-
-    // Whitelist non-audio game asset roots.
-    // NEVER cache sound/ or maps/soundcache/: Source's audio engine caches failed
-    // CSfxTable lookups permanently for the entire session and uses OpenEx flags!
-    bool allowedRoot =
-        streamed ||
-        StartsWithCI(p, "scripts/")   ||
-        StartsWithCI(p, "resource/")  ||
-        StartsWithCI(p, "shaders/")   ||
-        StartsWithCI(p, "scenes/");
-    if (!allowedRoot) return false;
-
-    // Dual independent 64-bit hashes (FNV-1a + Murmur-style avalanche) + wildcard/traversal reject
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x9E3779B97F4A7C15ULL;
-    size_t len = 0;
-    char prev = 0;
-    for (; p[len] != '\0'; ++len) {
-        if (len >= 240) return false;
-        char c = ToLowerSlash(p[len]);
-        if (c == '*' || c == '?' || (c == '.' && prev == '.')) return false;
-        h1 ^= static_cast<uint8_t>(c);
-        h1 *= 1099511628211ULL;
-        h2 = (h2 ^ static_cast<uint8_t>(c)) * 0xBF58476D1CE4E5B9ULL;
-        h2 ^= (h2 >> 31);
-        prev = c;
-    }
-    if (len < 6) return false;
-
-    // Never cache mutable / dynamic / archive extensions
-    if (EndsWithCI(p, len, ".txt", 4) || EndsWithCI(p, len, ".dat", 4) ||
-        EndsWithCI(p, len, ".json", 5) || EndsWithCI(p, len, ".db", 3) ||
-        EndsWithCI(p, len, ".bsp", 4) || EndsWithCI(p, len, ".gma", 4) ||
-        EndsWithCI(p, len, ".dem", 4) || EndsWithCI(p, len, ".cfg", 4)) {
-        return false;
-    }
-
-    // Hash pathID (case-insensitive; NULL == "*")
-    uint32_t pidH = 2166136261u;
-    if (pathID && pathID[0]) {
-        for (const char* q = pathID; *q; ++q) {
-            pidH ^= static_cast<uint8_t>(ToLowerSlash(*q));
-            pidH *= 16777619u;
-        }
-    }
-
-    outH1   = h1;
-    outH2   = h2;
-    outPidH = pidH;
-    outLen  = static_cast<uint16_t>(len);
+    const auto n=std::strlen(name);
+    if (n>240) return false;
+    const std::string_view key(name,n);
+    const auto index=(std::hash<std::string_view>{}(key) ^ (kind*0x9e37u)) & kNegCacheMask;
+    q={name,index,g_fsGen.load(std::memory_order_acquire),uint8_t(n),kind};
     return true;
 }
 
-static bool NegCacheLookup(uint64_t h1, uint64_t h2, uint32_t pidH, uint16_t len, uint64_t nowMs) {
-    size_t idx = static_cast<size_t>((h1 ^ (h1 >> 19) ^ pidH) & kNegCacheMask);
-    NegCacheSlot& slot = g_negCache[idx];
-    uint32_t gen = g_fsGen.load(std::memory_order_acquire);
-
-    uint32_t s1 = slot.seq.load(std::memory_order_acquire);
-    if (s1 & 1u) return false; // writer active -> bypass lock-free
-
-    uint64_t ch1  = slot.hash1;
-    uint64_t ch2  = slot.hash2;
-    uint32_t cpid = slot.pathIdHash;
-    uint32_t cgen = slot.gen;
-    uint64_t ctik = slot.tickMs;
-    uint16_t clen = slot.pathLen;
-
-    std::atomic_thread_fence(std::memory_order_acquire);
-    uint32_t s2 = slot.seq.load(std::memory_order_relaxed);
-    if (s1 != s2) return false;
-
-    if (cgen == gen && clen == len && cpid == pidH && ch1 == h1 && ch2 == h2 &&
-        (nowMs - ctik) < kNegCacheTtlMs) {
-        g_stats.fs_neg_cache_hits.fetch_add(1, std::memory_order_relaxed);
-        return true;
-    }
-    return false;
+// Only exact, previously admitted keys can hit. Expensive filters are
+// needed once on insertion, including for boot-only positive entries.
+static bool cacheable(const Probe& q) {
+    const std::string_view key(q.name,q.length);
+    for (const std::string_view suffix:{".txt",".dat",".json",".db",".bsp",".gma",".dem",".cfg"})
+        if (key.size()>=suffix.size() && key[key.size()-suffix.size()]=='.' &&
+            StrEqCI(q.name+key.size()-suffix.size(),suffix.data())) return false;
+    return key.find('*')==key.npos && key.find('?')==key.npos &&
+           key.find(':')==key.npos && key.find("..")==key.npos;
 }
 
-static void NegCacheStore(uint64_t h1, uint64_t h2, uint32_t pidH, uint16_t len, uint64_t nowMs) {
-    size_t idx = static_cast<size_t>((h1 ^ (h1 >> 19) ^ pidH) & kNegCacheMask);
-    NegCacheSlot& slot = g_negCache[idx];
+static bool NegCacheLookup(const Probe& q,uint64_t now) {
+    auto& slot=g_negCache[q.index];
+    if (slot.busy.test_and_set(std::memory_order_acquire)) return false;
+    const bool hit=slot.entry.matches(q,now,kNegCacheTtlMs);
+    slot.busy.clear(std::memory_order_release);
+    if (!hit || g_fsGen.load(std::memory_order_acquire)!=q.generation) return false;
+    g_stats.fs_neg_cache_hits.fetch_add(1,std::memory_order_relaxed);
+    return true;
+}
 
-    uint32_t s = slot.seq.load(std::memory_order_relaxed);
-    if (s & 1u) return; // another writer owns this slot right now -> skip (zero spinning!)
-    if (!slot.seq.compare_exchange_strong(s, s + 1u, std::memory_order_acquire, std::memory_order_relaxed)) {
-        return;
-    }
-
-    slot.hash1      = h1;
-    slot.hash2      = h2;
-    slot.pathIdHash = pidH;
-    slot.gen        = g_fsGen.load(std::memory_order_relaxed);
-    slot.tickMs     = nowMs;
-    slot.pathLen    = len;
-
-    slot.seq.store(s + 2u, std::memory_order_release);
+static void NegCacheStore(const Probe& q,uint64_t now) {
+    // Remember the generation observed BEFORE Source ran. A mount may
+    // invalidate this query inside the original callback.
+    if (!cacheable(q)) return;
+    auto& slot=g_negCache[q.index];
+    if (slot.busy.test_and_set(std::memory_order_acquire)) return;
+    if (g_fsGen.load(std::memory_order_acquire)==q.generation) slot.entry.store(q,now);
+    slot.busy.clear(std::memory_order_release);
 }
 
 static inline bool IsWriteOptions(const char* opts) {
@@ -281,33 +213,22 @@ static bool Hook_AddPackFile(void* self, const char* fullpath, const char* pathI
 // --- Cached negative-lookup hooks ---
 static void* CachedOpenEx(void* self, const char* pFileName, const char* pOptions,
                          unsigned flags, const char* pathID, char** ppszResolvedFilename) {
+    auto original=[&]{return g_origOpenEx(self,pFileName,pOptions,flags,pathID,ppszResolvedFilename);};
     if (IsWriteOptions(pOptions)) {
-        g_fsGen.fetch_add(1, std::memory_order_release);
-        return g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
+        g_fsGen.fetch_add(1,std::memory_order_acq_rel);
+        void* result=original();
+        g_fsGen.fetch_add(1,std::memory_order_release);
+        return result;
     }
+    if (!g_cfg.enable_filesystem_cache || flags || ppszResolvedFilename || FastJoin_IsInProgress() ||
+        !pOptions || (std::strcmp(pOptions,"rb") && std::strcmp(pOptions,"r"))) return original();
 
-    // Never cache when flags != 0 (e.g. FSOPEN_NEVERINPACK / async flags) or while
-    // FastJoin is actively mounting Workshop GMAs / FastDL / BSPs!
-    if (!g_cfg.enable_filesystem_cache || flags != 0 || ppszResolvedFilename != nullptr || FastJoin_IsInProgress()) {
-        return g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
-    }
-
-    uint64_t h1 = 0, h2 = 0;
-    uint32_t pidH = 0;
-    uint16_t len = 0;
-    if (!IsSafeCacheableAssetPath(pFileName, pathID, h1, h2, pidH, len)) {
-        return g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
-    }
-
-    uint64_t nowMs = GetTickCount64();
-    if (NegCacheLookup(h1, h2, pidH, len, nowMs)) {
-        return nullptr;
-    }
-
-    void* handle = g_origOpenEx(self, pFileName, pOptions, flags, pathID, ppszResolvedFilename);
-    if (!handle) {
-        NegCacheStore(h1, h2, pidH, len, nowMs);
-    }
+    Probe q;
+    if (!makeProbe(pFileName,pathID,pOptions[1]?Query::ReadBinary:Query::ReadText,q)) return original();
+    const auto now=GetTickCount64();
+    if (NegCacheLookup(q,now)) return nullptr;
+    void* handle=original();
+    if (!handle) NegCacheStore(q,now);
     return handle;
 }
 
@@ -328,40 +249,25 @@ static bool Hook_FileExists(void* baseFs, const char* pFileName, const char* pPa
         return g_origFileExists(baseFs, pFileName, pPathID);
     }
 
-    uint64_t h1 = 0, h2 = 0;
-    uint32_t pidH = 0;
-    uint16_t len = 0;
-    if (!IsSafeCacheableAssetPath(pFileName, pPathID, h1, h2, pidH, len)) {
-        return g_origFileExists(baseFs, pFileName, pPathID);
-    }
-
-    uint64_t nowMs = GetTickCount64();
-    if (NegCacheLookup(h1, h2, pidH, len, nowMs)) {
-        return false;
-    }
+    Probe q;
+    if (!makeProbe(pFileName,pPathID,Query::Exists,q)) return g_origFileExists(baseFs,pFileName,pPathID);
+    const auto now=GetTickCount64();
+    if (NegCacheLookup(q,now)) return false;
 
     // Positive metadata only, same thread and search-path generation, during boot.
+    Entry* positive=nullptr;
     if (boot4::recording.load(std::memory_order_relaxed)) {
-        struct Entry {uint64_t a,b,stamp; uint32_t pid,gen;};
-        static thread_local Entry slots[256]{};
-        auto& e=slots[(h1^pidH)&255];
-        const auto gen=g_fsGen.load();
-        if (e.a==h1 && e.b==h2 && e.pid==pidH && e.gen==gen && nowMs-e.stamp<32) {
-            ++boot4::hits;
+        static thread_local Entry slots[64]{};
+        positive=&slots[q.index&63];
+        if (positive->matches(q,now,32) && q.generation==g_fsGen.load(std::memory_order_acquire)) {
+            boot4::hits.fetch_add(1,std::memory_order_relaxed);
             return true;
         }
-        if (g_origFileExists(baseFs,pFileName,pPathID)) {
-            e={h1,h2,nowMs,pidH,gen};
-            return true;
-        }
-        if (gen==g_fsGen.load()) NegCacheStore(h1,h2,pidH,len,nowMs);
-        return false;
     }
-    bool exists = g_origFileExists(baseFs, pFileName, pPathID);
-    if (!exists) {
-        NegCacheStore(h1, h2, pidH, len, nowMs);
-    }
-    return exists;
+    const bool result=g_origFileExists(baseFs,pFileName,pPathID);
+    if (!result) NegCacheStore(q,now);
+    else if (positive && cacheable(q)) positive->store(q,now);
+    return result;
 }
 
 static long Hook_GetFileTime(void* baseFs, const char* pFileName, const char* pPathID) {
@@ -372,23 +278,13 @@ static long Hook_GetFileTime(void* baseFs, const char* pFileName, const char* pP
         return g_origGetFileTime(baseFs, pFileName, pPathID);
     }
 
-    uint64_t h1 = 0, h2 = 0;
-    uint32_t pidH = 0;
-    uint16_t len = 0;
-    if (!IsSafeCacheableAssetPath(pFileName, pPathID, h1, h2, pidH, len)) {
-        return g_origGetFileTime(baseFs, pFileName, pPathID);
-    }
-
-    uint64_t nowMs = GetTickCount64();
-    if (NegCacheLookup(h1, h2, pidH, len, nowMs)) {
-        return 0;
-    }
-
-    long t = g_origGetFileTime(baseFs, pFileName, pPathID);
-    if (t == 0) {
-        NegCacheStore(h1, h2, pidH, len, nowMs);
-    }
-    return t;
+    Probe q;
+    if (!makeProbe(pFileName,pPathID,Query::Time,q)) return g_origGetFileTime(baseFs,pFileName,pPathID);
+    const auto now=GetTickCount64();
+    if (NegCacheLookup(q,now)) return 0;
+    const long result=g_origGetFileTime(baseFs,pFileName,pPathID);
+    if (!result) NegCacheStore(q,now);
+    return result;
 }
 
 } // namespace
@@ -418,16 +314,22 @@ void FileSystemTurbo_TryHook() {
     //   IBaseFileSystem::Open forwards straight to `call qword ptr [rax + disp32]` (OpenEx):
     //   public win64: disp32 == 0x228 -> OpenEx vt[69], shift = -4
     //   x86-64 beta:  disp32 == 0x248 -> OpenEx vt[73], shift = 0
-    int slotOpenEx = 73;
+    int slotOpenEx = 0;
     const auto* openBytes = reinterpret_cast<const uint8_t*>(vt8[2]);
     for (size_t off = 0; off + 6 <= 64; ++off) {
         if (openBytes[off] == 0xFF && openBytes[off + 1] == 0x90) {
-            uint32_t disp = *reinterpret_cast<const uint32_t*>(openBytes + off + 2);
-            if ((disp % 8u) == 0 && disp >= 0x200u && disp <= 0x280u) {
+            uint32_t disp;
+            std::memcpy(&disp,openBytes+off+2,sizeof(disp));
+            if (disp==0x228u || disp==0x248u) {
                 slotOpenEx = static_cast<int>(disp / 8u);
                 break;
             }
         }
+    }
+    if (!slotOpenEx) {
+        g_fsHooked.store(true,std::memory_order_release);
+        TurboLog("FileSystemTurbo: Unknown VFileSystem022 layout. Keeping engine callbacks.");
+        return;
     }
     int shift = slotOpenEx - 73;
     int sAddSearch   = 11 + shift;
@@ -458,15 +360,16 @@ void FileSystemTurbo_TryHook() {
     ok &= patchSlot(vt0, sRemPaths,  reinterpret_cast<void*>(Hook_RemoveSearchPaths),    reinterpret_cast<void**>(&g_origRemoveSearchPaths));
     ok &= patchSlot(vt0, sAddPack,   reinterpret_cast<void*>(Hook_AddPackFile),          reinterpret_cast<void**>(&g_origAddPackFile));
     ok &= patchSlot(vt0, sRemFile,   reinterpret_cast<void*>(Hook_RemoveFile),           reinterpret_cast<void**>(&g_origRemoveFile));
-    ok &= patchSlot(vt0, slotOpenEx, reinterpret_cast<void*>(Hook_OpenEx),               reinterpret_cast<void**>(&g_origOpenEx));
-    ok &= patchSlot(vt8, 10,         reinterpret_cast<void*>(Hook_FileExists),           reinterpret_cast<void**>(&g_origFileExists));
-    ok &= patchSlot(vt8, 13,         reinterpret_cast<void*>(Hook_GetFileTime),          reinterpret_cast<void**>(&g_origGetFileTime));
+    // Never install cached reads without every mount and write invalidator.
+    ok = ok && patchSlot(vt0,slotOpenEx,reinterpret_cast<void*>(Hook_OpenEx),reinterpret_cast<void**>(&g_origOpenEx));
+    ok = ok && patchSlot(vt8,10,reinterpret_cast<void*>(Hook_FileExists),reinterpret_cast<void**>(&g_origFileExists));
+    ok = ok && patchSlot(vt8,13,reinterpret_cast<void*>(Hook_GetFileTime),reinterpret_cast<void**>(&g_origGetFileTime));
 
     g_fsHooked.store(true, std::memory_order_release);
     if (ok) {
-        TurboLog("FileSystemTurbo v6.0: Hooked VFileSystem022 (OpenEx vt[%d] + FileExists/GetFileTime + invalidators vt[%d..%d,%d,%d]).",
+        TurboLog("FileSystemTurbo: Hooked VFileSystem022 (OpenEx vt[%d] + FileExists/GetFileTime + invalidators vt[%d..%d,%d,%d]).",
                  slotOpenEx, sAddSearch, sRemPaths, sAddPack, sRemFile);
-    }
+    } else TurboLog("FileSystemTurbo: Partial initialization. Unavailable queries use engine callbacks.");
 }
 
 void FileSystemTurbo_Invalidate() {
