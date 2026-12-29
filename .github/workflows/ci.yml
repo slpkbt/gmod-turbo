@@ -16,29 +16,17 @@ jobs:
       - name: Install Zig
         shell: pwsh
         run: |
-          winget install --id zig.zig --exact --silent --accept-source-agreements --accept-package-agreements
+          winget install --id zig.zig --version 0.17.1 --exact --silent --accept-source-agreements --accept-package-agreements
           $zigDir = Split-Path (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "zig.exe" | Select-Object -First 1).FullName
           echo $zigDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build GModTurbo x64
+      - name: Build Release twice and check the shipped files
         shell: pwsh
         run: |
-          zig version
           .\build.ps1
-
-      - name: Audit compiled d3d9.dll PE exports & standalone imports
-        shell: pwsh
-        run: |
-          python -m pip install --quiet pefile
-          python -c "
-          import pefile
-          pe = pefile.PE(r'dist\GModTurbo-x64\bin\win64\d3d9.dll')
-          assert pe.FILE_HEADER.Machine == 0x8664, 'Not x86-64!'
-          exps = {e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name}
-          req = {'Direct3DCreate9', 'Direct3DCreate9Ex', 'D3DPERF_SetOptions', 'D3DPERF_BeginEvent', 'D3DPERF_EndEvent'}
-          assert req.issubset(exps), f'Missing exports: {req - exps}'
-          imps = [e.dll.decode() for e in pe.DIRECTORY_ENTRY_IMPORT]
-          bad = [d for d in imps if any(k in d.lower() for k in ('libgcc', 'libstdc', 'winpthread', 'mingw'))]
-          assert not bad, f'Non-standalone imports: {bad}'
-          print('CI PE AUDIT PASSED:', len(exps), 'exports, imports=', imps)
-          "
+          .\build.ps1 -Offline -OutRoot dist/repeat
+          python -m pip install --quiet pefile==2024.8.26
+          if ($LASTEXITCODE) { throw "pefile installation failed" }
+          python tests/release_pe.py dist/GModTurbo-x64.zip dist/repeat/GModTurbo-x64.zip
+          if ($LASTEXITCODE) { throw "PE or reproducibility check failed" }
+          .\tests\packaging.ps1

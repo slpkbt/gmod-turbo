@@ -19,75 +19,28 @@ jobs:
       - name: Install Zig
         shell: pwsh
         run: |
-          winget install --id zig.zig --exact --silent --accept-source-agreements --accept-package-agreements
+          winget install --id zig.zig --version 0.17.1 --exact --silent --accept-source-agreements --accept-package-agreements
           $zigDir = Split-Path (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "zig.exe" | Select-Object -First 1).FullName
           echo $zigDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
 
-      - name: Build GModTurbo x64 & bundle DXVK 3.2
+      - name: Build Release twice and check the shipped files
         shell: pwsh
         run: |
-          zig version
           .\build.ps1
-          if (-not (Test-Path "dist\GModTurbo-x64.zip")) {
-            throw "dist\GModTurbo-x64.zip not produced!"
-          }
-          $hash = (Get-FileHash -Path "dist\GModTurbo-x64.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  GModTurbo-x64.zip" | Set-Content "dist\GModTurbo-x64.zip.sha256" -Encoding ASCII
-          Get-Content "dist\GModTurbo-x64.zip.sha256"
+          .\build.ps1 -Offline -OutRoot dist/repeat
+          python -m pip install --quiet pefile==2024.8.26
+          if ($LASTEXITCODE) { throw "pefile installation failed" }
+          python tests/release_pe.py dist/GModTurbo-x64.zip dist/repeat/GModTurbo-x64.zip
+          if ($LASTEXITCODE) { throw "PE or reproducibility check failed" }
+          .\tests\packaging.ps1
 
-      - name: Audit compiled d3d9.dll PE exports & standalone imports
-        shell: pwsh
-        run: |
-          python -m pip install --quiet pefile
-          python -c "
-          import pefile
-          pe = pefile.PE(r'dist\GModTurbo-x64\bin\win64\d3d9.dll')
-          assert pe.FILE_HEADER.Machine == 0x8664
-          exps = {e.name.decode() for e in pe.DIRECTORY_ENTRY_EXPORT.symbols if e.name}
-          req = {'Direct3DCreate9', 'Direct3DCreate9Ex', 'D3DPERF_SetOptions', 'D3DPERF_BeginEvent', 'D3DPERF_EndEvent'}
-          assert req.issubset(exps)
-          imps = [e.dll.decode() for e in pe.DIRECTORY_ENTRY_IMPORT]
-          bad = [d for d in imps if any(k in d.lower() for k in ('libgcc', 'libstdc', 'winpthread', 'mingw'))]
-          assert not bad
-          print('RELEASE PE AUDIT PASSED:', len(exps), 'exports')
-          "
-
-      - name: Publish GitHub Release
+      - name: Prepare draft from a version tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
           name: "GModTurbo x64 ${{ github.ref_name }}"
+          draft: true
           files: |
             dist/GModTurbo-x64.zip
             dist/GModTurbo-x64.zip.sha256
-          body: |
-            ## GModTurbo x64 ${{ github.ref_name }}
-
-            Native C++20 `d3d9.dll` proxy + DXVK 3.2 optimizer for **Garry's Mod (public `win64` & `x86-64` beta)**.
-
-            ### What's New in v6.3.0
-            - **Full Public Garry's Mod `win64` (`buildid 27128702`) Compatibility:** Single `d3d9.dll` now auto-detects and adapts at runtime to both the default public `win64` release and `x86-64` beta:
-              - `tier0.dll` `CommandLine_Tier0` fallback & `VEngineCvar004` direct field/setter support
-              - `VMaterialSystem080` prologue auto-detection (`vt[66]/vt[67]` public vs `vt[70]/vt[71]` beta)
-              - `VGUI_Surface030` `-4` vtable shift + dynamic `m_DrawTextColor.a` offset extraction
-              - `VFileSystem022` `vt0` shift + `OpenEx` slot detection via `IBaseFileSystem::Open`
-              - `shaderapidx9.dll` transition dedup signature + `GameUI.dll` `CConsolePanel` `voff=0x210` fallback
-              - `CServerAddons` dynamic workshop slot decode, `GModDataPack::vt[0]` `[rbp-0x21]` LZMA extract hook, and `LuaCacheTurbo` signature adaptation
-            - **`ServerBrowserTurbo v6.3` & Stall-Free Join:** Paced UDP A2S pool (`SIO_UDP_CONNRESET` storm fix), memoized Chromium JS server-list batcher, optional `gmodturbo_probe.exe` VPN split-tunnel route probe, accurate A2S `netVersion` extraction (`versionStr` instead of `ver:` keyword, eliminating false "Outdated" badges and `+300` rank penalties), and `CNetChan` Lua download stall fixes.
-
-            ### Highlights from v6.0 – v6.1
-            - **Auto `fps_max` Uncap (`FpsMax=-1`):** Automatically lifts stock `fps_max` caps while preserving custom caps.
-            - **Anti-Atomic LuaJIT GC Drain (`GCPause=165`, `GCBudgetUs=450`) + Spike Catcher (`Alt+F11` / `>=25 ms`):** Drains GC within strict QPC budgets (`0.45 ms` / `0.15 ms` combat) and logs native + Lua call stacks of hitches.
-            - **Parallel AVX2/SSE2 Hi-Z Occlusion & Visibility Feedback:** `256x144` + `64x36` Min-Z pyramid with runtime CPUID+XGETBV AVX2/SSE2 dispatch and `g_visTrack` entity throttling.
-            - **Pre-Addon Lua, `MemTurbo v2` (512 MB slab), Universal 3-Tier CPU Scheduler + MMCSS, `bgIO=1` GMA Prewarm, and `r_queued_decals 0` crash fix.**
-
-            ### Measured Live DarkRP Reference (`x86-64` beta, `rp_bangclaw_umb_v1a`, `i5-13600KF + RTX 5060 @ 1440p`, `Preset=Quality`)
-            - City (`610-770` draw calls/f): `105-140 FPS` -> **`198-221 FPS`** (`1% Low 25-45` -> **`60-74 FPS`**)
-            - Dense Hub (`~1,400` draw calls/f): `92.2 FPS` (`1% Low 26.3`, `81.3 ms` peak) -> **`122.5 FPS`** (`1% Low 47.1`, `31.5 ms` peak)
-            - Mid-game streaming spikes: `173-754 ms` -> **`16-38 ms`**
-
-            ### Install (Windows PowerShell)
-            ```powershell
-            irm https://raw.githubusercontent.com/slpkbt/gmod-turbo/main/scripts/web_install.ps1 | iex
-            ```
-            Or extract `GModTurbo-x64.zip` below and run `install.ps1`.
+          body_path: release7/CHANGELOG.md
