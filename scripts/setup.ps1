@@ -263,7 +263,9 @@ function Invoke-TurboSetup($Game, $Action, $Preset) {
             $restore = $history[$index]
             Assert-TurboSnapshot $vault $restore
             $source = "$vault\$($restore.Id)"
-            $after = $restore.Files
+            # Pending is saved with the original history. Keep its snapshot
+            # hashes intact if rollback is interrupted before the final commit.
+            $after = $restore.Files.PSObject.Copy()
             if ($Action -eq 'Rollback' -and ($restore.UpdateVersion -or $state.AwaitingHealth)) {
                 foreach ($name in $configs) { $after.$name = $before.$name }
             }

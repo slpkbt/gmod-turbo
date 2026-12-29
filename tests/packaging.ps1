@@ -124,6 +124,27 @@ Preset=Original
     Assert-True ([IO.File]::ReadAllText($ini) -ceq $custom.Replace('MaxFPS','Balanced')) 'update keeps all tuning'
     & $remove -GModPath $game -Rollback
     Assert-True ((Get-Sum $ini) -eq $settings -and (Get-Sum "$bin\d3d9.dll") -eq $dll) 'one-step rollback'
+    # A manual rollback of a confirmed auto-update must survive an interruption
+    # after Pending is durable, even if the user has since edited the INI.
+    & $install -GModPath $game
+    $journal = ConvertFrom-Json -InputObject ([IO.File]::ReadAllText($state))
+    $journal.History[-1] | Add-Member NoteProperty UpdateVersion '7.0.0'
+    [IO.File]::WriteAllText($state,(ConvertTo-Json -InputObject $journal -Depth 8))
+    [IO.File]::AppendAllText($ini, "`r`n; after update")
+    $edited = Get-Sum $ini
+    Assert-Rejected {
+        . "$bundle\setup.ps1"
+        $saveState = ${function:Write-TurboState}
+        function Write-TurboState($Path, $State) {
+            & $saveState $Path $State
+            throw 'Simulated interruption after journal write'
+        }
+        Invoke-TurboSetup -Game $game -Action Rollback
+    } 'Simulated interruption after journal write'
+    & $remove -GModPath $game -Rollback
+    & $remove -GModPath $game -Rollback
+    Assert-True ((Get-Sum $ini) -eq $edited) 'retry preserves current settings'
+    [IO.File]::WriteAllText($ini, $custom, [Text.Encoding]::UTF8)
     [IO.File]::WriteAllText("$bin\d3d9.dll",'external mod')
     Assert-Rejected { & $remove -GModPath $game } 'binary changed'
     Assert-True ([IO.File]::ReadAllText("$bin\d3d9.dll") -eq 'external mod') 'external mod survives'
