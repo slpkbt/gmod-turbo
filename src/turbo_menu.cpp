@@ -286,3 +286,13 @@ void TurboMenu_Shutdown() {
     requested.store(Visibility::Hidden,std::memory_order_release);
     overlay.finish();
 }
+
+#ifdef TURBO_UPDATE_PROBE
+bool TurboMenu_LabAction(updates::Action action) {
+    auto& controls=overlay.controls;
+    const auto id=controls.update.index(action);
+    if(!TurboMenu_IsOpen() || controls.page!=ui::Updates || id<0)return false;
+    controls.activate(id);
+    return true;
+}
+#endif

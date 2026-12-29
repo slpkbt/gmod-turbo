@@ -1,4 +1,5 @@
 #include "hotkeys.h"
+#include "updates.h"
 #include "config.h"
 #include "visual_policy.h"
 #include "ui_text.h"
@@ -3905,6 +3906,7 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     bool prevInGame = false;
     while (g_running.load(std::memory_order_relaxed)) {
         CollectFrameReport();
+        updates::poll();
         LoadingHud_Poll();
         FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();

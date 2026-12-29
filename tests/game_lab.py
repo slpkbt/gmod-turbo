@@ -45,8 +45,9 @@ def run(args):
         targets=[dll/'gmod_turbo.ini',dll/'gmod_turbo.log']
     if args.installed: targets=[dll/'gmod_turbo.log']
     targets.extend([gm/'console.log',gm/'cfg/config.cfg',gm/'cfg/autoexec.cfg',data/'turbo7done.txt',data/'turbo7marks.txt',data/'turbo7result_gm_construct.txt',data/'turbo7result_gm_flatgrass.txt'])
-    targets.extend([data/'turbo7scene.jpg',data/'turbo7abort.txt',data/'turbo7first.txt',data/'turbo7again.txt',dll/'gmod_turbo.profile.ini'])
-    screenshots=['lab-overview-ru.png','lab-overview-en.png','lab-loading-ru.png']
+    targets.extend([data/'turbo7scene.jpg',data/'turbo7abort.txt',data/'turbo7first.txt',data/'turbo7again.txt'])
+    if not args.installed: targets.append(dll/'gmod_turbo.profile.ini')
+    screenshots=['lab-overview-ru.png','lab-overview-en.png','lab-loading-ru.png','lab-offer.png','lab-update.png','lab-ready.png']
     targets.extend([dll/f for f in screenshots])
     # Both versions ship the very same DXVK image. Keep its file identity
     # between runs. Rewriting the 64-bit backend payload on every
@@ -71,8 +72,8 @@ def run(args):
     meta.update(cache='warm',order=args.order,capture=args.capture,reconnect=args.reconnect,changelevel=args.changelevel,
                 fixtures={p.name:sha(p) for p in (clean,HERE/'lab_server.lua',HERE/'lab_client.lua',HERE/'lab_menu.lua')})
     if args.installed:
-        if args.variant!='v700' or args.setting: raise ValueError('Expected installed RC without overrides')
-        for f in ('d3d9.dll','d3d9_dxvk.dll','gmodturbo_probe.exe'):
+        if args.variant!='v700' or args.setting: raise ValueError('Expected managed package without overrides')
+        for f in ('d3d9.dll','d3d9_dxvk.dll','gmodturbo_probe.exe','GModTurbo.Update.exe'):
             if sha(dll/f)!=sha(args.package/'bin/win64'/f): raise ValueError('Wrong installed binary')
         meta.update(installed=True,dll=sha(dll/'d3d9.dll'),ini=sha(dll/'gmod_turbo.ini'),overrides=[])
     elif args.variant!='stock':
@@ -112,6 +113,11 @@ def run(args):
     script=script.replace('__REPEAT__',str(args.reconnect).lower()).replace('__RELOAD__',str(args.changelevel).lower())
     if args.server:
         script=script.replace('127.0.0.1:27170',host+':27170')
+        if args.trace_server:
+            if host!='127.0.0.1': raise ValueError('Diagnostics require loopback')
+            script=script.replace('JoinServer("127.0.0.1:27170")','RunConsoleCommand("connect","127.0.0.1:27170")')
+            script=script.replace('timer.Simple(0.35,', 'timer.Simple(1.0,')
+            script=script.replace(str(expected+65)+' then',str(expected+24)+' then')
         meta['source']='loopback' if host=='127.0.0.1' else 'host-local'
     menu.write_bytes(original.read_bytes()+b'\n'+script.encode())
     client=(HERE/'lab_client.lua').read_text().replace('__DURATION__',str(args.duration)).replace('__WARM__',str(args.warm)).replace('__CAPTURE__',str(args.capture).lower())
@@ -123,7 +129,10 @@ def run(args):
             if (server/'garrysmod/lua/autorun'/side/'t7_lab.lua').read_text(encoding='utf-8-sig').strip()!=content.strip():
                 raise ValueError('Start lab server with matching templates and timings first')
     cmd=['gmod_win64.exe','-steam','-novid','-windowed','-w','1920','-h','1080','-nosound','-noaddons','-noworkshop','-condebug','-nocrashdialog','+fps_max','0','+mat_vsync','0','+fps_max_nofocus','0','+gamemode',args.mode,'+sv_lan','1','+maxplayers','1']
-    if args.server and not args.auto_bind: cmd.extend(['-ip',host])
+    if args.server:
+        if not args.auto_bind: cmd.extend(['-ip',host])
+        if args.trace_server:
+            cmd.extend(['+developer','1','+version','+find','net_showudp','+net_showudp','1','+net_showudp_oob','1'])
     if args.qhd:
         cmd[cmd.index('1920')]='2560'
         cmd[cmd.index('1080')]='1440'
@@ -189,7 +198,7 @@ def run(args):
     logs=dll/'gmod_turbo.log'
     if logs.exists():
         lines=logs.read_text(encoding='utf8',errors='replace').splitlines()
-        chosen=[line for line in lines if any(key in line for key in ('Config 7 |','native scene,','STATS |','FastBoot | requested','FastJoin | script calls','[Spawn]', '[SpikeCatcher]', '[JoinGap]','[CONSOLE] [GMod Turbo','shutdown complete','VFileSystem022','SurfaceTurbo |','FRAME |','TAILS |','[LabOverlay]','[LabScene]'))]
+        chosen=[line for line in lines if any(key in line for key in ('Config 7 |','native scene,','STATS |','FastBoot | requested','FastJoin | script calls','[Spawn]', '[SpikeCatcher]', '[JoinGap]','[CONSOLE] [GMod Turbo','shutdown complete','VFileSystem022','SurfaceTurbo |','FRAME |','TAILS |','[LabOverlay]','[LabScene]','[UpdateLab]','[Updates]','GMod Turbo x64 '))]
         (out/'turbo.txt').write_text('\n'.join(chosen)+'\n',encoding='utf8')
     meta.update(exit=p.poll(),wall=time.perf_counter()-start,events=events,process=monitor)
     (out/'run.json').write_text(json.dumps(meta,indent=1))
@@ -219,6 +228,7 @@ if __name__=='__main__':
     a.add_argument('--setting',nargs=2,action='append',default=[])
     a.add_argument('--server',type=Path)
     a.add_argument('--auto-bind',action='store_true')
+    a.add_argument('--trace-server',action='store_true')
     a.add_argument('--warm-backend',action='store_true')
     a.add_argument('--reuse',action='store_true')
     a.add_argument('--installed',action='store_true')

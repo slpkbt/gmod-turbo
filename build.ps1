@@ -1,10 +1,26 @@
 param(
     [string]$OutRoot = "$PSScriptRoot\dist",
     [string]$DxvkCache = "$PSScriptRoot\third_party\dxvk",
-    [switch]$Offline
+    [switch]$Offline,
+    [string]$SignKey,
+    [string]$LabVersion,
+    [string]$LabPublicKey,
+    [int]$LabPort,
+    [switch]$LabProbe
 )
 $ErrorActionPreference = "Stop"
 $Root = $PSScriptRoot
+$Version = [IO.File]::ReadAllText("$Root\VERSION").Trim()
+$PublicPath = "$Root\updater\public.xml"
+if ($LabPort -or $LabVersion -or $LabPublicKey -or $LabProbe) {
+    if (!$LabPort -or !$LabPublicKey -or !$LabVersion) { throw 'Isolated lab builds require all three overrides' }
+    $Version = $LabVersion
+    $PublicPath = (Resolve-Path -LiteralPath $LabPublicKey).Path
+    if ((Get-FileHash -LiteralPath $PublicPath).Hash -eq (Get-FileHash -LiteralPath "$Root\updater\public.xml").Hash) {
+        throw 'Use a separate test key for the loopback lab.'
+    }
+}
+if ($Version -cnotmatch '^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[A-Za-z0-9.-]+)?$') { throw 'Invalid VERSION' }
 $OutRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutRoot)
 $DxvkCache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DxvkCache)
 $ZigExe = (Get-Command zig -ErrorAction SilentlyContinue).Source
@@ -46,6 +62,9 @@ if (-not [IO.File]::Exists($Dxvk)) {
 Assert-Hash $Dxvk $DxvkHash
 
 function Invoke-ReleaseBuild($Stage) {
+    & "$Root\scripts\build-updater.ps1" -Stage $Stage -Version $Version -PublicPath $PublicPath -LabPort $LabPort
+    $worker = (Get-FileHash -LiteralPath "$Stage\GModTurbo.Update.exe").Hash.ToLowerInvariant()
+    $defines = @('-DTURBO_UPDATES', ('-DTURBO_VERSION="' + $Version + '"'), ('-DTURBO_WORKER_HASH="' + $worker + '"'))
     $flags = @('-target','x86_64-windows-gnu','-O3','-DNDEBUG','-g0')
     $lzma = "$Stage\LzmaDec.o"
     & $ZigExe cc @flags -c "$Root\third_party\lzma\LzmaDec.c" -o $lzma
@@ -53,10 +72,14 @@ function Invoke-ReleaseBuild($Stage) {
     $sources = @(
         'd3d9_proxy','engine_patch','workshop_turbo','loading_hud','mem_turbo',
         'render_turbo','turbo_menu','server_browser_turbo','surface_turbo',
-        'filesystem_turbo','fastdl_turbo','console','config'
+        'filesystem_turbo','fastdl_turbo','console','config','updates'
     ) | ForEach-Object { "$Root\src\$_.cpp" }
     $libs = @('-lcomctl32','-lshlwapi','-ldwmapi','-lwinmm','-lkernel32','-luser32','-ladvapi32','-lgdi32','-liphlpapi','-lws2_32')
-    & $ZigExe c++ @flags -std=c++20 -s -DTURBO_RUNTIME -shared @sources $lzma "$Root\src\d3d9.def" @libs -o "$Stage\d3d9.dll"
+    if ($LabProbe) {
+        $defines += @('-DTURBO_UPDATE_PROBE',"-I$Root\tests")
+        $libs += @('-lwindowscodecs','-lole32','-luuid')
+    }
+    & $ZigExe c++ @flags -std=c++20 -s -DTURBO_RUNTIME @defines -shared @sources $lzma "$Root\src\d3d9.def" @libs -o "$Stage\d3d9.dll"
     if ($LASTEXITCODE) { throw "Proxy compilation failed ($LASTEXITCODE)." }
     & $ZigExe c++ @flags -std=c++20 -s '-Wl,--subsystem,windows' "$Root\src\probe_helper.cpp" -lws2_32 -lkernel32 -o "$Stage\gmodturbo_probe.exe"
     if ($LASTEXITCODE) { throw "Probe compilation failed ($LASTEXITCODE)." }
@@ -65,7 +88,8 @@ function Invoke-ReleaseBuild($Stage) {
 # Never glob dist. Include only the files copied from this build's inputs.
 function Write-Release($Stage) {
     $items = [ordered]@{
-        'bin/win64/d3d9.dll'            = "$Stage\d3d9.dll"
+        'bin/win64/GModTurbo.Update.exe' = "$Stage\GModTurbo.Update.exe"
+        'bin/win64/d3d9.dll'             = "$Stage\d3d9.dll"
         'bin/win64/d3d9_dxvk.dll'       = $Dxvk
         'bin/win64/gmodturbo_probe.exe' = "$Stage\gmodturbo_probe.exe"
         'bin/win64/gmod_turbo.ini'      = "$Root\config\gmod_turbo.ini"
@@ -93,7 +117,7 @@ function Write-Release($Stage) {
     }
     $checksums = foreach ($key in $items.Keys) {
         if ($key.StartsWith('bin/')) {
-            $hash = (Get-FileHash -LiteralPath $items[$key] -Algorithm SHA256).Hash
+            $hash = (Get-FileHash -LiteralPath $items[$key] -Algorithm SHA256).Hash.ToLowerInvariant()
             "$hash  $key"
         }
     }
@@ -135,6 +159,7 @@ try {
     Write-Host "[build] Zig $ZigVersion | Release x64 | DXVK 3.2"
     Invoke-ReleaseBuild $Stage
     Write-Release $Stage
+    & "$Root\scripts\update-manifest.ps1" -OutRoot $OutRoot -Version $Version -PublicPath $PublicPath -SignKey $SignKey
 } finally {
     $env:SOURCE_DATE_EPOCH = $PreviousEpoch
     Remove-Item -LiteralPath $Stage -Recurse -Force

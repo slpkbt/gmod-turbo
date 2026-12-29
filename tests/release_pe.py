@@ -13,14 +13,14 @@ def check(path):
     required = {name.strip() for name in exports.read_text().split('EXPORTS', 1)[1].splitlines() if name.strip()}
     with zipfile.ZipFile(path) as archive:
         assert archive.testzip() is None, 'CRC mismatch'
-        for name in ('d3d9.dll', 'gmodturbo_probe.exe', 'd3d9_dxvk.dll'):
+        for name in ('d3d9.dll', 'gmodturbo_probe.exe', 'GModTurbo.Update.exe', 'd3d9_dxvk.dll'):
             data = archive.read(root + name)
             pe = pefile.PE(data=data, fast_load=True)
             pe.parse_data_directories(directories=[0, 1, 6])
             assert pe.FILE_HEADER.Machine == 0x8664, name
             assert pe.OPTIONAL_HEADER.Magic == 0x20B, name
             if name != 'd3d9_dxvk.dll':
-                imports = {item.dll.decode().lower() for item in pe.DIRECTORY_ENTRY_IMPORT}
+                imports = {item.dll.decode().lower() for item in getattr(pe, 'DIRECTORY_ENTRY_IMPORT', [])}
                 assert not any(k in lib for k in ('libgcc', 'libstdc', 'winpthread', 'mingw') for lib in imports), imports
                 assert b'.pdb' not in data.lower(), name
                 assert not any(section.Name.startswith(b'.debug') for section in pe.sections), name

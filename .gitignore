@@ -16,3 +16,17 @@ third_party/dxvk-*.tar.gz
 __pycache__/
 *.pyc
 *.dpapi
+
+# Keep private client logs, test keys and writable lab state out of releases.
+/release7/raw/*
+/release7/directions.png
+*.dmp
+*.mdmp
+*.pfx
+*.p12
+*.key
+*.pem
+*.pk8
+*.tmp
+.env
+*.user

@@ -1,8 +1,12 @@
 #include "config.h"
+#include "updates.h"
 #include "console.h"
 #include "frame_profile.h"
 #include "material_commands.h"
 #include <d3d9.h>
+#ifdef TURBO_UPDATE_PROBE
+#include "update_probe.h"
+#endif
 #include <algorithm>
 #include <cctype>
 #include <cstdarg>
@@ -183,7 +187,7 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
             reinterpret_cast<LPCWSTR>(&InitBackendOnce),&self)) return FALSE;
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GMod Turbo x64 7.0.0 RC | FastBoot, repeat joins and live Workshop streaming");
+    TurboLog("GMod Turbo x64 " TURBO_VERSION " | FastBoot, repeat joins and live Workshop streaming");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -584,6 +588,9 @@ static void RenderOverlays(IDirect3DDevice9* dev, HWND wnd) {
     const auto focus=g_deviceFocusHwnd.load(std::memory_order_acquire);
     console::attach(focus); // F11 text input also uses the game window.
     TurboMenu_Render(dev, wnd ? wnd : focus);
+#ifdef TURBO_UPDATE_PROBE
+    update_probe::tick(dev);
+#endif
 }
 
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {

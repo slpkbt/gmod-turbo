@@ -140,7 +140,7 @@ Preset=Original
     foreach ($file in 'other.dxvk-cache','other.turbo_old','gmod_turbo.log','_gmod_turbo_backup\d3d9.dll') {
         Assert-True ([IO.File]::Exists("$bin\$file")) "unrelated file $file"
     }
-    foreach ($file in 'gmodturbo_probe.exe','d3d9_dxvk.dll') {
+    foreach ($file in 'gmodturbo_probe.exe','d3d9_dxvk.dll','GModTurbo.Update.exe') {
         Assert-True (-not [IO.File]::Exists("$bin\$file")) "absent at baseline $file"
     }
 

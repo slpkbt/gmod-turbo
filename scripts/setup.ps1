@@ -28,7 +28,7 @@ function Find-GModPath {
     return $found[0]
 }
 
-$payload = @('d3d9_dxvk.dll', 'gmodturbo_probe.exe', 'dxvk.conf', 'gmod_turbo.ini', 'd3d9.dll')
+$payload = @('GModTurbo.Update.exe', 'd3d9_dxvk.dll', 'gmodturbo_probe.exe', 'dxvk.conf', 'gmod_turbo.ini', 'd3d9.dll')
 $configs = @('gmod_turbo.ini', 'dxvk.conf')
 
 function Get-TurboHash($Path) {
@@ -178,6 +178,13 @@ function Restore-TurboFiles($Target, $Source, $Before, $After) {
 function Undo-TurboTransaction($Vault, $Target, $State) {
     $backup = $State.Pending
     Assert-TurboSnapshot $Vault $backup
+    if ($backup.UpdateVersion) {
+        # Runtime updates never own the user's live settings.
+        foreach ($name in $configs) {
+            $backup.Files.$name = Get-TurboHash "$Target\$name"
+            $backup.Planned.$name = $backup.Files.$name
+        }
+    }
     Restore-TurboFiles $Target "$Vault\$($backup.Id)" $backup.Planned $backup.Files
     $State.Pending = $null
     Write-TurboState "$Vault\state.json" $State
@@ -218,6 +225,9 @@ function Invoke-TurboSetup($Game, $Action, $Preset) {
             Write-Host 'Recovered files from the interrupted operation.'
             return
         }
+        if ($state.AwaitingHealth -and $Action -eq 'Install') {
+            throw 'Launch the game to confirm the automatic update or use uninstall.ps1 -Rollback.'
+        }
         $history = @($state.History)
         $before = Get-TurboFiles $target
         if ($history.Count) {
@@ -254,6 +264,9 @@ function Invoke-TurboSetup($Game, $Action, $Preset) {
             Assert-TurboSnapshot $vault $restore
             $source = "$vault\$($restore.Id)"
             $after = $restore.Files
+            if ($Action -eq 'Rollback' -and ($restore.UpdateVersion -or $state.AwaitingHealth)) {
+                foreach ($name in $configs) { $after.$name = $before.$name }
+            }
             $history = @($history | Select-Object -First $index)
             New-Item -ItemType Directory -Path $dir | Out-Null
         }
@@ -272,7 +285,7 @@ function Invoke-TurboSetup($Game, $Action, $Preset) {
             Undo-TurboTransaction $vault $target $state
             throw
         }
-        Write-Host "[setup] GMod Turbo 7.0.0 RC | $Action completed | $target"
+        Write-Host "[setup] GMod Turbo 7.0.0 | $Action completed | $target"
     } finally {
         $lock.Dispose()
         if ($stageCreated) {
