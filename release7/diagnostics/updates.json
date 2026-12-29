@@ -1,0 +1,431 @@
+[
+  {
+    "case": "cancel",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.688,
+      "mapped_before_exit": false
+    },
+    "installed": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "status=Cancelled"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  },
+  {
+    "case": "later",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.687,
+      "mapped_before_exit": false
+    },
+    "installed": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 11.828,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "deferred",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available"
+    ],
+    "http": [
+      "/releases"
+    ]
+  },
+  {
+    "case": "skip",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.812,
+      "mapped_before_exit": false
+    },
+    "installed": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 11.468,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "skipped",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available"
+    ],
+    "http": [
+      "/releases"
+    ]
+  },
+  {
+    "case": "cycle1",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 16.25,
+      "mapped_before_exit": true
+    },
+    "installed": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 12.063,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "installed",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "Installation accepted exit",
+      "status=Scheduled",
+      "Game process exited",
+      "Worker 7.0.0 health channel=stable",
+      "Confirmed startup of 7.0.0",
+      "status=Installed"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  },
+  {
+    "case": "cycle2",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.766,
+      "mapped_before_exit": true
+    },
+    "installed": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 11.719,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "installed",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "Installation accepted exit",
+      "status=Scheduled",
+      "Game process exited",
+      "Worker 7.0.0 health channel=stable",
+      "Confirmed startup of 7.0.0",
+      "status=Installed"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  },
+  {
+    "case": "cycle3",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.781,
+      "mapped_before_exit": true
+    },
+    "installed": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 12.204,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "installed",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "Installation accepted exit",
+      "status=Scheduled",
+      "Game process exited",
+      "Worker 7.0.0 health channel=stable",
+      "Confirmed startup of 7.0.0",
+      "status=Installed"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  },
+  {
+    "case": "cycle4",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.672,
+      "mapped_before_exit": true
+    },
+    "installed": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 12.203,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "installed",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "Installation accepted exit",
+      "status=Scheduled",
+      "Game process exited",
+      "Worker 7.0.0 health channel=stable",
+      "Confirmed startup of 7.0.0",
+      "status=Installed"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  },
+  {
+    "case": "cycle5",
+    "old": {
+      "d3d9.dll": "2938e49ad743de7c6d7a5006966a3f0dc82b273c1bfb0a0be7536dbc1c3037c0",
+      "GModTurbo.Update.exe": "c9c4f458fe66a4349e77976438c65d1ee80daea60b163ee880b4c94f7cf7eeb5",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "target": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "settings": {
+      "gmod_turbo.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+      "gmod_turbo.profile.ini": "b758f751115a41ad3519bf91b9a7ba87b135e0a8c914fc599578831b930245e3",
+      "gmod_turbo.lab-profile.ini": "881d13653c648f078d2953dd0ce11de8ae0d76975bb65fdee740186b4cc5dd15"
+    },
+    "first": {
+      "exit": 0,
+      "seconds": 15.5,
+      "mapped_before_exit": true
+    },
+    "installed": {
+      "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+      "GModTurbo.Update.exe": "7a3c39a1aa2ae0aab2ca0f3ae2afc03c9efceb872465677e0f91a397279252b1",
+      "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+      "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+    },
+    "second": {
+      "exit": 0,
+      "seconds": 11.485,
+      "mapped_before_exit": false
+    },
+    "repeat_ui": "installed",
+    "events": [
+      "Worker 7.0.0-rc.1 auto channel=stable",
+      "status=Available",
+      "Worker 7.0.0-rc.1 download channel=stable",
+      "verified signed manifest 7.0.0",
+      "verified package 4b3963db9ae32dca087902a1ce353574ea4d991b07381d27da7f45ff1a71fe89",
+      "status=Ready",
+      "Installation accepted exit",
+      "status=Scheduled",
+      "Game process exited",
+      "Worker 7.0.0 health channel=stable",
+      "Confirmed startup of 7.0.0",
+      "status=Installed"
+    ],
+    "http": [
+      "/releases",
+      "/download/v7.0.0/turbo-update.json",
+      "/download/v7.0.0/turbo-update.sig",
+      "/download/v7.0.0/GModTurbo-x64.zip"
+    ]
+  }
+]

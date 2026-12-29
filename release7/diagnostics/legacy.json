@@ -1,0 +1,27 @@
+{
+  "version": "6.3.0",
+  "upgrade": "7.0.0",
+  "before": {
+    "d3d9.dll": "96864b83499d3da8514a990d5296705d6c7b08e867254f09cb32f3c8a4fcf900",
+    "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+    "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+    "gmod_turbo.ini": "d1e6f7aa6f765cc5f6e2a4cd843c0ace5e2fa97938e0c3970c4267480f4dc8cd",
+    "gmodturbo_probe.exe": "2780a33fecfacb37a927b3000a614b2c5e422f33f47e4029245c587d59769e82"
+  },
+  "upgraded": {
+    "d3d9.dll": "23a3e527f6b2d0d6b1d07b9f84ba9a86bc2049477ee1d9f963ddec5432be9237",
+    "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+    "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+    "gmod_turbo.ini": "d1e6f7aa6f765cc5f6e2a4cd843c0ace5e2fa97938e0c3970c4267480f4dc8cd",
+    "gmodturbo_probe.exe": "c66be25214cf4109ea454e20e350bec8f93d73251afd994d1b2365950769c073"
+  },
+  "restored": {
+    "d3d9.dll": "96864b83499d3da8514a990d5296705d6c7b08e867254f09cb32f3c8a4fcf900",
+    "d3d9_dxvk.dll": "d96bbb820d63b6a6eda58631136f16165776b2d2d6271da3f519825b27130b9d",
+    "dxvk.conf": "ebc44b866870cc5f977d623be9bb6990fba3a45be82acb39b7891ec947e4e473",
+    "gmod_turbo.ini": "d1e6f7aa6f765cc5f6e2a4cd843c0ace5e2fa97938e0c3970c4267480f4dc8cd",
+    "gmodturbo_probe.exe": "2780a33fecfacb37a927b3000a614b2c5e422f33f47e4029245c587d59769e82"
+  },
+  "first_render": 2,
+  "exit": 0
+}
