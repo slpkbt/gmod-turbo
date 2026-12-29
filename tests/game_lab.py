@@ -124,7 +124,6 @@ def run(args):
         script=script.replace('127.0.0.1:27170',host+':27170')
         if args.trace_server:
             if host!='127.0.0.1': raise ValueError('Diagnostics require loopback')
-            script=script.replace('JoinServer("127.0.0.1:27170")','RunConsoleCommand("connect","127.0.0.1:27170")')
             script=script.replace('timer.Simple(0.35,', 'timer.Simple(1.0,')
             script=script.replace(str(expected+65)+' then',str(expected+24)+' then')
         meta['source']='loopback' if host=='127.0.0.1' else 'host-local'
@@ -142,7 +141,7 @@ def run(args):
     if args.server:
         if not args.auto_bind: cmd.extend(['-ip',host])
         if args.trace_server:
-            cmd.extend(['+developer','1','+version','+find','net_showudp','+net_showudp','1','+net_showudp_oob','1'])
+            cmd.extend(['-clientport','27005','+developer','1','+version','+find','net_showudp','+net_showudp','1','+net_showudp_wire','1','+net_showudp'])
     if args.qhd:
         cmd[cmd.index('1920')]='2560'
         cmd[cmd.index('1080')]='1440'

@@ -1,7 +1,7 @@
 """One signed upgrade at a time in a disposable, marked Garry's Mod installation.
 Run on Windows with both builds from the same checkout. See release7/UPDATES.md.
 """
-import argparse, hashlib, http.server, json, os, shutil, subprocess, sys, threading, time
+import argparse, contextlib, hashlib, http.server, json, os, shutil, subprocess, sys, threading, time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -110,8 +110,11 @@ def main():
     assert before['d3d9.dll']!=after['d3d9.dll'] and before['GModTurbo.Update.exe']!=after['GModTurbo.Update.exe']
     if any((live/name).exists() for name in PAYLOAD): raise RuntimeError('Expected clean lab installation')
     if (vault/'state.json').exists() and state().get('History'): raise ValueError('Existing installation')
-    with http.server.ThreadingHTTPServer(('127.0.0.1',a.port),feed(a.new,requests)) as server:
-        threading.Thread(target=server.serve_forever,daemon=True).start()
+    with http.server.ThreadingHTTPServer(('127.0.0.1',a.port),feed(a.new,requests)) as server, contextlib.ExitStack() as shutdown:
+        worker=threading.Thread(target=server.serve_forever,daemon=True)
+        worker.start()
+        shutdown.callback(worker.join)
+        shutdown.callback(server.shutdown)
         rows=[]
         for case in a.cases+['cycle'+str(i+1) for i in range(a.cycles)]:
             print(time.strftime('%H:%M:%S'),case,flush=True)
@@ -151,9 +154,19 @@ def main():
                 if action!='cancel':
                     assert not any('/download/' in path for path in requests)
                     row['second']=launch(old,case+'-again',duration=4)
-                    assert 'toast=1' not in (report/(report.name+'-'+case+'-again')/'turbo.txt').read_text()
+                    # A cache hit can still return the same package to the watcher.
+                    # Check its final UI decision instead of counting feed matches.
+                    again=(report/(report.name+'-'+case+'-again')/'turbo.txt').read_text(encoding='utf8')
+                    expected='phase=8 ' if case=='skip' else 'phase=7 '
+                    assert expected in again and 'phase=3 ' not in again and 'toast=1' not in again
+                    row['repeat_ui']='skipped' if case=='skip' else 'deferred'
             lines=log.read_text(encoding='utf8').splitlines()[log_start:]
-            assert sum('status=Available' in l for l in lines)==1
+            assert any('status=Available' in l for l in lines)
+            assert requests.count('/releases')==1,requests
+            if action=='exit':
+                second=(report/(report.name+'-'+case+'-new')/'turbo.txt').read_text(encoding='utf8')
+                assert 'phase=3 ' not in second and 'phase=15 ' in second
+                row['repeat_ui']='installed'
             assert all(digest(live/name)==h for name,h in settings.items())
             row['events']=[l.split(' ',1)[-1] for l in lines if any(t in l for t in ['status=','Confirmed startup','Game process','verified package','verified signed','Installation accepted','Worker '])]
             row['http']=list(requests)
@@ -163,6 +176,5 @@ def main():
             rows.append(row)
             (report/'results.json').write_text(json.dumps(rows,indent=2),encoding='utf8')
             print('PASS',case,flush=True)
-        server.shutdown()
 
 if __name__=='__main__':main()

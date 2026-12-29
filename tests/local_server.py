@@ -52,7 +52,7 @@ def parse_log(text, tag):
         protocol=last(r'^Protocol version\s+(\d+)'),
         exe_version=last(r'^Exe version\s+([\d./]+)'),
         humans=int(players[0]) if players else None, bots=int(players[1]) if players else None,
-        net_showudp=setting('net_showudp'), net_showudp_oob=setting('net_showudp_oob'),
+        net_showudp=setting('net_showudp'), net_showudp_wire=setting('net_showudp_wire'),
         udp_in_lines=len(re.findall(r'(?im)^.*\bUDP\b.*(?:<-|\brecv\b|\breceived\b)', text)),
         udp_out_lines=len(re.findall(r'(?im)^.*\bUDP\b.*(?:->|\bsend\b|\bsent\b)', text)),
         challenge_lines=len(re.findall(r'(?im)^.*\b(?:getchallenge|challenge)\b', text)),
@@ -119,7 +119,8 @@ def console(root, run, action):
         if kernel.GetConsoleProcessList(ids, len(ids)) != 2 or set(ids[:2]) != {pid, os.getpid()}:
             raise RuntimeError('Refusing to write to a shared console')
         owner(root, run)
-        command = 'quit\r' if action == 'stop' else 'version\rnet_showudp\rnet_showudp_oob\rstatus\r'
+        # SRCDS may discard everything past the first return from a single input batch.
+        command = {'stop':'quit','status':'status','trace':'net_showudp 1','wire':'net_showudp_wire 1','readtrace':'net_showudp','readwire':'net_showudp_wire'}[action]+'\r'
         records = [Record(1, Key(d, 1, ord(ch.upper()), 0, ch, 0)) for ch in command for d in (1, 0)]
         kernel.CreateFileW.restype = wt.HANDLE
         handle = wt.HANDLE(kernel.CreateFileW('CONIN$', 0xc0000000, 3, None, 3, 0, None))
@@ -175,7 +176,7 @@ def start(root, args):
            '-noworkshop', '-noaddons', '-condebug', '-ip', HOST, '-port', str(PORT),
            '+sv_lan', '1', '+sv_hibernate_think', '1', '+hostname', tag, '+maxplayers', '2',
            '+developer', '1', '+echo', tag, '+version', '+find', 'net_showudp',
-           '+net_showudp', '1', '+net_showudp_oob', '1', '+gamemode', 'sandbox', '+map', 'gm_construct',
+           '+net_showudp', '1', '+net_showudp_wire', '1', '+gamemode', 'sandbox', '+map', 'gm_construct',
            '+status']
     si = subprocess.STARTUPINFO()
     si.dwFlags |= subprocess.STARTF_USESHOWWINDOW
@@ -193,7 +194,9 @@ def start(root, args):
             if bound and bound != [(child.pid, HOST)]:
                 raise RuntimeError('Unexpected UDP owner or non-loopback binding')
             if bound and server_pids(root) == {child.pid}:
-                send(root, run, 'status')
+                for action in ('trace','wire','readtrace','readwire','status'):
+                    send(root, run, action)
+                    time.sleep(.2)
                 await_status(root, run, offset, deadline)
                 return run
             time.sleep(.25)
@@ -218,7 +221,7 @@ def await_status(root, run, offset, deadline):
 
 def main():
     cli = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    cli.add_argument('action', choices=('start', 'status', 'stop', 'summary'))
+    cli.add_argument('action', choices=('start', 'status', 'stop', 'summary', 'trace', 'wire', 'readtrace', 'readwire'))
     cli.add_argument('--root', required=True, type=Path)
     cli.add_argument('--warm', type=int, default=3)
     cli.add_argument('--duration', type=int, default=4)
@@ -234,9 +237,11 @@ def main():
             cli.error('Refusing redirected lab files')
     if args.console:
         run = json.loads((root / STATE).read_text())
-        if args.console != run['tag'] or args.action not in ('status', 'stop'):
+        if args.console != run['tag'] or args.action not in ('status', 'stop', 'trace', 'wire', 'readtrace', 'readwire'):
             cli.error('Unexpected console command')
         return console(root, run, args.action)
+    if args.action in ('trace','wire','readtrace','readwire'):
+        cli.error('Internal lab console command')
     import msvcrt
     with (root / 'lab.control.lock').open('a+b') as lock:
         msvcrt.locking(lock.fileno(), msvcrt.LK_NBLCK, 1)
