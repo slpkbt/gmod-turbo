@@ -1,2 +1,3 @@
-# Измерения
-Цель — сравнить интервалы игровых кадров при одинаковых карте, настройках и сценарии. Время запуска отделяется от момента готовности мира. Загрузка библиотек и первый вызов Lua не доказывают интерактивность меню.
+# GMod Turbo 7.0.0 benchmarks
+
+See the [benchmark report](../BENCHMARKS.md) for results, build identifiers, limitations and reproducible data.
