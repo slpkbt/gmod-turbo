@@ -5,6 +5,7 @@
 #include <cstring>
 #include <string_view>
 #include <array>
+#include <memory>
 
 namespace prewarm {
 constexpr uint64_t MiB = 1024ULL * 1024;
@@ -41,14 +42,15 @@ struct Priority {
     bool valid=false;
 };
 inline Priority inspect(const uint8_t* data,size_t n,uint64_t size,uint64_t prefix) {
+    using namespace std::string_view_literals;
     Priority out;
     if (!data || n<25 || n>size || prefix>size || memcmp(data,"GMAD",4) || data[4]!=3) return {};
     size_t at=21;
     auto string=[&](std::string_view& v) {
         const char* p=reinterpret_cast<const char*>(data+at);
-        auto end=static_cast<const char*>(memchr(p,0,n-at));
-        if (!end) return false;
-        v={p,size_t(end-p)};
+        const auto end=std::string_view(p,n-at).find('\0');
+        if (end==std::string_view::npos) return false;
+        v={p,end};
         at+=v.size()+1;
         return true;
     };
@@ -57,38 +59,53 @@ inline Priority inspect(const uint8_t* data,size_t n,uint64_t size,uint64_t pref
     for (int i=0;i<3;++i) if (!string(name)) return {};
     if (n-at<4) return {};
     at+=4;
-    const size_t start=at;
-    uint64_t payload=0;
-    // First locate the payload, then score the page containing each entry.
-    for (int pass=0;pass<2;++pass) {
-        at=start;
-        uint64_t offset=payload;
-        for (unsigned id=1;;++id) {
-            if (n-at<4) return {};
-            uint32_t number;
-            memcpy(&number,data+at,4);
-            at+=4;
-            if (!number) break;
-            if (number!=id || !string(name) || n-at<12) return {};
-            uint64_t bytes;
-            memcpy(&bytes,data+at,8);
-            at+=12;
-            if (bytes>size-offset) return {};
-            // A cached map may live anywhere in the archive. Use offsets
-            // only. Archive names are never converted into external paths.
-            if (pass && bytes>out.mapBytes && name.starts_with("maps/") && name.ends_with(".bsp")) {
-                out.mapOffset=offset;
-                out.mapBytes=bytes;
-            }
-            if (pass && bytes && offset>=prefix && offset<512*MiB) {
-                auto& score=out.scores[(offset-prefix)/(8*MiB)];
-                if (name.ends_with(".png") || name.ends_with(".vmt") || name.ends_with(".jpg")) score+=4;
-                else if (name.ends_with(".mdl") || name.ends_with(".vtf")) ++score;
-            }
-            offset+=bytes;
+    // Directory length is not known until the terminator. Retain relative
+    // offsets, then translate once. Re-reading names dominates large GMAs.
+    struct Asset { uint32_t offset,weight; };
+    Asset local[128];
+    auto* assets=local;
+    std::unique_ptr<Asset[]> spill;
+    size_t count=0;
+    uint64_t offset=0;
+    for (unsigned id=1;;++id) {
+        if (n-at<4) return {};
+        uint32_t number;
+        memcpy(&number,data+at,4);
+        at+=4;
+        if (!number) break;
+        if (number!=id || !string(name) || n-at<12) return {};
+        uint64_t bytes;
+        memcpy(&bytes,data+at,8);
+        at+=12;
+        if (bytes>size-offset) return {};
+        if (bytes>out.mapBytes && name.starts_with("maps/"sv) && name.ends_with(".bsp"sv)) {
+            out.mapOffset=offset;
+            out.mapBytes=bytes;
         }
-        if (at>size || (!pass && offset>size-at)) return {};
-        payload=at;
+        if (bytes && offset<512*MiB && offset+n>=prefix) {
+            uint32_t weight=0;
+            if (name.ends_with(".png"sv) || name.ends_with(".vmt"sv) || name.ends_with(".jpg"sv)) weight=4;
+            else if (name.ends_with(".mdl"sv) || name.ends_with(".vtf"sv)) weight=1;
+            if (weight) {
+                if (count==std::size(local)) {
+                    // Each record takes at least 4+1+8+4 bytes. The worker
+                    // reads <=512 KiB. On allocation failure use linear I/O.
+                    spill.reset(new(std::nothrow) Asset[n/17]);
+                    if (!spill) return {};
+                    assets=spill.get();
+                    std::copy_n(local,count,assets);
+                }
+                assets[count++]={uint32_t(offset),weight};
+            }
+        }
+        offset+=bytes;
+    }
+    if (at>size || offset>size-at) return {};
+    if (out.mapBytes) out.mapOffset+=at;
+    for (size_t i=0;i<count;++i) {
+        const uint64_t start=at+assets[i].offset;
+        if (start>=prefix && start<512*MiB)
+            out.scores[(start-prefix)/(8*MiB)]+=assets[i].weight;
     }
     out.valid=true;
     return out;
@@ -112,24 +129,45 @@ inline std::vector<Range> earlyAssets(const std::vector<Priority>& hints,
                                       const std::vector<uint64_t>& sizes,uint64_t budget,
                                       uint64_t prefix=256*1024) {
     std::vector<Range> jobs;
-    for (size_t i=0;i<hints.size() && i<sizes.size();++i) {
+    if (!budget) return jobs;
+    constexpr uint64_t step=8*MiB;
+    // Every archive contributes at most one short tail. Keep enough whole
+    // blocks to fill the budget even if all of those tails rank first.
+    struct Candidate { uint32_t score; size_t rank; };
+    std::vector<Candidate> candidates;
+    const size_t count=std::min(hints.size(),sizes.size());
+    candidates.reserve(count*4);
+    uint64_t limit=budget/step+(budget%step!=0);
+    for (size_t i=0;i<count;++i) {
         const auto& h=hints[i];
         if (!h.valid || h.mapBytes) continue;
         for (size_t j=0;j<h.scores.size();++j) {
-            auto offset=prefix+j*8*MiB;
+            const auto offset=prefix+j*step;
             if (offset>=sizes[i]) break;
-            if (h.scores[j]) jobs.push_back({i,offset,std::min<uint64_t>(8*MiB,sizes[i]-offset)});
+            if (!h.scores[j]) continue;
+            candidates.push_back({h.scores[j],i*h.scores.size()+j});
+            if (sizes[i]-offset<step) ++limit;
         }
     }
-    firstAssets(jobs,0,hints,prefix);
-    size_t n=0;
-    for (auto& job:jobs) {
-        if (!budget) break;
-        job.bytes=std::min(job.bytes,budget);
-        budget-=job.bytes;
-        ++n;
+    // Tie-break on original order to reproduce firstAssets' stable sort.
+    auto earlier=[](const Candidate& a,const Candidate& b) {
+        return a.score!=b.score ? a.score>b.score : a.rank<b.rank;
+    };
+    if (limit<candidates.size()) {
+        std::nth_element(candidates.begin(),candidates.begin()+limit,candidates.end(),earlier);
+        candidates.resize(limit);
     }
-    jobs.resize(n);
+    std::sort(candidates.begin(),candidates.end(),earlier);
+    jobs.reserve(candidates.size());
+    for (const auto& choice:candidates) {
+        if (!budget) break;
+        constexpr auto blocks=Priority{}.scores.size();
+        const auto i=choice.rank/blocks;
+        const auto offset=prefix+(choice.rank%blocks)*step;
+        const auto bytes=std::min({step,budget,sizes[i]-offset});
+        jobs.push_back({i,offset,bytes});
+        budget-=bytes;
+    }
     return jobs;
 }
 

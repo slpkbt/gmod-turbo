@@ -1,0 +1,28 @@
+loading_cache passed VFS epoch, independent calls, boot saturation, new and existing FastDL folders passed
+fastboot_v4 passed FastBoot v4 tests passed
+material_files passed Late mount without invalidation and immediate retry passed
+Material metadata scope, path IDs, nested calls, mounts, threads and TTL passed
+prewarm_plan passed
+read_ahead passed limited wardrobe 4096 bytes
+wardrobe 4096 bytes
+boot requested 1048666 bytes 6 jobs 6 threads in 0 ms
+local 4096 bytes 3 threads in 0 ms
+lua_ahead passed Lua files 8 exact decoding, duplicates, limits, stale sessions and changed payloads passed
+repeat_join passed History round trip, limits, cancelled joins, corrupt data, short files and fallback passed
+boot mapped=0 bytes=1048666 elapsed=0.61 ms
+boot mapped=1 bytes=1048666 elapsed=0.39 ms
+boot mapped=1 bytes=1048666 elapsed=0.32 ms
+boot mapped=0 bytes=1048666 elapsed=0.38 ms
+boot mapped=0 bytes=1048666 elapsed=0.30 ms
+boot mapped=1 bytes=1048666 elapsed=0.23 ms
+repeat=0 reads=256 staged=256 matches=256 elapsed=4.5 ms
+repeat=1 reads=256 staged=256 matches=256 elapsed=3.1 ms
+repeat=1 reads=256 staged=256 matches=256 elapsed=3.7 ms
+repeat=0 reads=256 staged=256 matches=256 elapsed=3.6 ms
+repeat=1 reads=256 staged=256 matches=256 elapsed=3.5 ms
+repeat=0 reads=256 staged=256 matches=256 elapsed=3.3 ms
+Local map payload 65540 bytes verified
+join_extract passed Mixed Workshop content, mount failure, duplicates and cached completion passed
+Production disk hit path 256, fallbacks 768, no extra decompressors started
+loading_workshop passed Speculative decode, full queue, stale generation, key collision, reentry and disconnect passed
+loading_plan passed 500 Workshop plans match full stable sort, including ties and partial tails

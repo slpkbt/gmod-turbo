@@ -1,4 +1,5 @@
 #include "config.h"
+#include "ui_text.h"
 #include "prewarm_plan.h"
 #include "read_ahead.h"
 #include "lua_ahead.h"
@@ -810,10 +811,12 @@ static bool TryInstantMountCachedAddons(void* self, const std::vector<uint64_t>&
     QueryPerformanceCounter(&t1);
     double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
     if (remaining.empty()) {
-        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Mounted ALL %zu/%zu GMAs locally in %.0f ms.",
+        TurboConsoleMsg(ui::tr("[GModTurbo] Mounted %zu/%zu local Workshop archives in %.0f ms.",
+                               "[GModTurbo] Подключено %zu из %zu локальных архивов Workshop за %.0f мс."),
                         mountedOk, rawIds.size(), ms);
     } else {
-        TurboConsoleMsg("[GModTurbo v6.0] WorkshopCache: Hyper-Mounted %zu/%zu GMAs locally in %.0f ms (%zu remaining via WebAPI)",
+        TurboConsoleMsg(ui::tr("[GModTurbo] Mounted %zu/%zu local archives in %.0f ms. Workshop still needs to process %zu.",
+                               "[GModTurbo] Подключено %zu из %zu локальных архивов за %.0f мс. В очереди Workshop осталось %zu."),
                         mountedOk, rawIds.size(), ms, remaining.size());
     }
     // v6.1: Overlap network/map/Lua loading with parallel background GMA + FastDL prewarming on E-cores!
@@ -876,7 +879,8 @@ static bool Hook_ServerAddons_Think(void* self) {
                 if (g_cfg.remember_join_files) joinplan::recorder.workshop(rawIds);
                 if (preQueued > 0) {
                     EnsureExtractPoolStarted();
-                    TurboConsoleMsg("[GModTurbo v6.0] WorkshopTurbo: Instant 0ms parallel download started for %u missing addons (before Steam WebAPI!)",
+                    TurboConsoleMsg(ui::tr("[GModTurbo] Started downloading %u missing Workshop addons.",
+                                           "[GModTurbo] Началась загрузка недостающих аддонов Workshop (%u)."),
                                     preQueued);
                 }
                 // v4.4: Always try mounting all already-cached local GMAs immediately (full OR partial!)
@@ -1034,7 +1038,8 @@ static bool Hook_ServerAddons_Think(void* self) {
                     }
 
                     if (newlyQueuedDownloads > 0 || newlyQueuedExtracts > 0) {
-                        TurboConsoleMsg("[GModTurbo] WorkshopTurbo: +%u FIFO downloads queued, +%u parallel LZMA extracts (queue=%zu)",
+                        TurboConsoleMsg(ui::tr("[GModTurbo] Added %u downloads and %u extractions. Workshop queue size is %zu.",
+                                               "[GModTurbo] Добавлено загрузок — %u, распаковок — %u. В очереди Workshop — %zu."),
                                         newlyQueuedDownloads, newlyQueuedExtracts, mysize);
                     }
                 } else {
@@ -1695,31 +1700,20 @@ static void TryPatchFastLzmaInModule(HMODULE hMod, const char* modName, std::ato
 //   single-threaded LZMA on the Main Thread (~2-4s stall!).
 //   We snapshot all compressed payloads from INetworkStringTable on the first
 //   GModDataPack::GetFile call and decompress them in parallel across 6 threads
-//   using 7-Zip LzmaDecode into a 128-bit keyed SRWLOCK RAM cache.
-// ---------------------------------------------------------------------------
+//   using 7-Zip LzmaDecode. The key is just a lookup hint. Before returning
+//   a result the engine callback compares every compressed byte.
 struct SpecUnpackKey {
-    uint64_t h1;
-    uint64_t h2;
+    size_t hash;
     uint32_t len;
-    bool operator==(const SpecUnpackKey& o) const noexcept {
-        return h1 == o.h1 && h2 == o.h2 && len == o.len;
-    }
+    bool operator==(const SpecUnpackKey&) const noexcept=default;
 };
 struct SpecUnpackKeyHash {
-    size_t operator()(const SpecUnpackKey& k) const noexcept {
-        return static_cast<size_t>(k.h1 ^ (k.h2 * 0x9E3779B97F4A7C15ULL) ^ k.len);
-    }
+    size_t operator()(const SpecUnpackKey& k) const noexcept {return k.hash;}
 };
 
-static inline SpecUnpackKey MakeSpecKey(const uint8_t* p, uint32_t n) {
-    uint64_t h1 = 14695981039346656037ULL;
-    uint64_t h2 = 0x517CC1B727220A95ULL ^ n;
-    for (uint32_t i = 0; i < n; ++i) {
-        uint8_t b = p[i];
-        h1 ^= b; h1 *= 1099511628211ULL;
-        h2 = ((h2 << 7) | (h2 >> 57)) ^ (static_cast<uint64_t>(b) * 0xBF58476D1CE4E5B9ULL);
-    }
-    return SpecUnpackKey{ h1, h2, n };
+static inline SpecUnpackKey MakeSpecKey(const uint8_t* p,uint32_t n) {
+    const std::string_view bytes(reinterpret_cast<const char*>(p),n);
+    return {std::hash<std::string_view>{}(bytes),n};
 }
 
 struct SpecUnpackTask {
@@ -1747,7 +1741,12 @@ struct DecodedScript {
         return source.size()==n && !std::memcmp(p,source.data(),n);
     }
 };
-static std::unordered_map<SpecUnpackKey, DecodedScript, SpecUnpackKeyHash> g_specCache;
+using ScriptRef=std::shared_ptr<const DecodedScript>;
+static std::unordered_map<SpecUnpackKey,ScriptRef,SpecUnpackKeyHash> g_specCache;
+static size_t g_specResidentBytes=0; // protected by the cache lock
+static size_t g_specQueuedBytes=0; // protected by the queue mutex
+static constexpr size_t kSpecResidentLimit=96*ahead::MiB,kSpecQueueLimit=48*ahead::MiB;
+
 static std::atomic<uint64_t> g_specGen{1};
 
 static std::mutex              g_specQueueMtx;
@@ -1767,26 +1766,39 @@ static void SpecUnpackWorkerLoop() {
             if (g_specPoolStop.load()) return;
             task = std::move(g_specQueue.front());
             g_specQueue.pop_front();
+            g_specQueuedBytes-=task.comp.size();
         }
-        if (task.gen != g_specGen.load(std::memory_order_acquire)) continue;
-
-        std::vector<uint8_t> decoded;
-        if (DecodeLzmaMemory(task.comp.data(), task.comp.size(), decoded)) {
-            if (task.gen == g_specGen.load(std::memory_order_acquire)) {
-                bool inserted = false;
-                AcquireSRWLockExclusive(&g_specCacheLock);
-                if (task.gen == g_specGen.load(std::memory_order_relaxed) && g_specCache.size() < 4096) {
-                    try {
-                        inserted = g_specCache.emplace(task.key, DecodedScript{std::move(decoded),std::move(task.comp)}).second;
-                    } catch (...) {}
-                }
-                ReleaseSRWLockExclusive(&g_specCacheLock);
-                if (inserted) {
-                    g_hud.lua_spec_ready.fetch_add(1, std::memory_order_relaxed);
-                }
+        if (task.gen!=g_specGen.load(std::memory_order_acquire)) continue;
+        try {
+            std::vector<uint8_t> decoded;
+            if (!DecodeLzmaMemory(task.comp.data(),task.comp.size(),decoded)) continue;
+            const size_t cost=decoded.size()+task.comp.size();
+            auto script=std::make_shared<const DecodedScript>(DecodedScript{std::move(decoded),std::move(task.comp)});
+            AcquireSRWLockExclusive(&g_specCacheLock);
+            if (task.gen==g_specGen.load(std::memory_order_relaxed) && g_specCache.size()<4096 &&
+                cost<=kSpecResidentLimit-g_specResidentBytes) {
+                try {
+                    if (g_specCache.emplace(task.key,script).second) {
+                        g_specResidentBytes+=cost;
+                        g_hud.lua_spec_ready.fetch_add(1,std::memory_order_relaxed);
+                    }
+                } catch (...) {}
             }
-        }
+            ReleaseSRWLockExclusive(&g_specCacheLock);
+        } catch (...) {} // the engine can always decode the original script
     }
+}
+
+// Callers hold g_specQueueMtx. A full queue never discards a game asset,
+// only the speculative decode. The stock path still receives its input.
+static bool QueueSpecTask(SpecUnpackTask&& task) {
+    const auto bytes=task.comp.size();
+    if (task.gen!=g_specGen.load() || g_specQueue.size()>=4096 || g_specQueuedKeys.size()>=8192 ||
+        bytes>kSpecQueueLimit-g_specQueuedBytes) return false;
+    if (!g_specQueuedKeys.insert(task.key).second) return false;
+    g_specQueue.push_back(std::move(task));
+    g_specQueuedBytes+=bytes;
+    return true;
 }
 
 static void EnsureSpecUnpackPool() {
@@ -1814,13 +1826,10 @@ static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen) {
     bool pushed = false;
     {
         std::lock_guard<std::mutex> qlk(g_specQueueMtx);
-        if (g_specQueue.size() < 4096 && g_specQueuedKeys.size() < 8192 && g_specQueuedKeys.insert(key).second) {
-            SpecUnpackTask t{};
-            t.key = key;
-            t.gen = g_specGen.load(std::memory_order_relaxed);
-            t.comp.assign(compPtr, compPtr + compLen);
-            g_specQueue.push_back(std::move(t));
-            pushed = true;
+        if (!g_specQueuedKeys.contains(key) && compLen<=kSpecQueueLimit-g_specQueuedBytes) {
+            SpecUnpackTask t{key,g_specGen.load(std::memory_order_relaxed),{}};
+            t.comp.assign(compPtr,compPtr+compLen);
+            pushed=QueueSpecTask(std::move(t));
         }
     }
     if (pushed) g_specQueueCv.notify_one();
@@ -1895,11 +1904,7 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         {
                             std::lock_guard<std::mutex> qlk(g_specQueueMtx);
                             for (auto& t : batch) {
-                                if (g_specQueue.size() >= 4096) break;
-                                if (g_specQueuedKeys.insert(t.key).second) {
-                                    g_specQueue.push_back(std::move(t));
-                                    ++queuedNow;
-                                }
+                                if (QueueSpecTask(std::move(t))) ++queuedNow;
                             }
                         }
                         if (queuedNow > 0) g_specQueueCv.notify_all();
@@ -1939,11 +1944,15 @@ static bool Hook_DataPackLzmaExtract(const uint8_t* pIn, uint32_t inSize, void* 
             if (copy(*disk)) return true;
         } else {
             SpecUnpackKey key=MakeSpecKey(pIn,inSize);
-            AcquireSRWLockShared(&g_specCacheLock);
-            auto it=g_specCache.find(key);
-            bool ok=it!=g_specCache.end() && it->second.matches(pIn,inSize) && copy(it->second.bytes);
-            ReleaseSRWLockShared(&g_specCacheLock);
-            if (ok) return true;
+            ScriptRef script;
+            if (TryAcquireSRWLockShared(&g_specCacheLock)) {
+                auto it=g_specCache.find(key);
+                if (it!=g_specCache.end()) script=it->second;
+                ReleaseSRWLockShared(&g_specCacheLock);
+            }
+            // The engine may re-enter during EnsureCap. Never hold a cache
+            // lock through an external callback or memcpy.
+            if (script && script->matches(pIn,inSize) && copy(script->bytes)) return true;
         }
     }
     return g_origLzmaExtract(pIn, inSize, pOut, unk4, maxOut);
@@ -2291,16 +2300,19 @@ void WorkshopTurbo_OnDisconnect() {
     g_specLastTbl = nullptr;
     g_specLastNumStrings = 0;
     {
+        decltype(g_specCache) old;
         AcquireSRWLockExclusive(&g_specCacheLock);
-        g_specCache.clear();
+        old.swap(g_specCache);
+        g_specResidentBytes=0;
+        g_hud.lua_spec_ready.store(0,std::memory_order_relaxed);
         ReleaseSRWLockExclusive(&g_specCacheLock);
     }
     {
         std::lock_guard<std::mutex> qlk(g_specQueueMtx);
         g_specQueue.clear();
         g_specQueuedKeys.clear();
+        g_specQueuedBytes=0;
     }
-    g_hud.lua_spec_ready.store(0, std::memory_order_relaxed);
     {
         std::lock_guard<std::mutex> glk(g_sessionGmaMtx);
         g_sessionMountedGmas.clear();
