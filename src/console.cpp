@@ -610,6 +610,8 @@ LRESULT CALLBACK editProc(HWND h,UINT m,WPARAM k,LPARAM l,UINT_PTR,DWORD_PTR) {
             return 0;
         }
         if (ctrl && k>='1' && k<='5') {setFilter(int(k-'1')); return 0;}
+        // One export or grouping toggle per press. Keep navigation and zoom repeatable.
+        if (ctrl && (k=='S' || k=='G') && (l&(1<<30))) return 0;
         if (ctrl && k=='S') {saveLog();return 0;}
         if (ctrl && k=='G') {grouped=!grouped;InvalidateRect(buttons[Group],nullptr,FALSE);flush(true);return 0;}
         if (ctrl && k==VK_END) {page();return 0;}

@@ -113,11 +113,27 @@ int main(int argc,char** argv) {
     auto bytes=fread(disk,1,sizeof(disk),file);
     CHECK(bytes>0 && !fclose(file));
     CHECK(std::string(disk,bytes)==utf8(plainLog(false)));
-    click(Save);
+    // Held shortcuts must not re-export the log or flip grouping repeatedly.
+    BYTE shortcuts[256]{};
+    shortcuts[VK_CONTROL]=0x80;
+    CHECK(SetKeyboardState(shortcuts));
+    SendMessageW(input,WM_KEYDOWN,'S',1);
     CHECK(noticeColor==good && notice.find(L"turbo-console-")!=Text::npos);
+    auto savedNotice=notice;
     g_moduleDir[0]=0;
+    SendMessageW(input,WM_KEYDOWN,'S',(1<<30)|1);
+    CHECK(noticeColor==good && notice==savedNotice);
+    SendMessageW(search,WM_KEYDOWN,'G',1);
+    CHECK(!grouped);
+    SendMessageW(search,WM_KEYDOWN,'G',(1<<30)|1);
+    CHECK(!grouped);
+    SendMessageW(search,WM_KEYDOWN,'G',1);
+    CHECK(grouped);
+    shortcuts[VK_CONTROL]=0;
+    CHECK(SetKeyboardState(shortcuts));
     click(Save);
     CHECK(noticeColor==error);
+    puts("PASS Ctrl+S and Ctrl+G ignore key repeat");
     clear();
     click(Older);
     CHECK(following);
