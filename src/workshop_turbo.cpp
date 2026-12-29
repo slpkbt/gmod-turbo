@@ -461,7 +461,9 @@ static void ExtractWorkerLoop(int workerIdx) {
 }
 
 static void EnsureExtractPoolStarted() {
-    if (g_poolStarted.exchange(true)) return;
+    if (g_poolStarted.load()) return;
+    std::lock_guard lock(g_poolMtx);
+    if (g_poolStarted.load() || g_poolStop.load()) return;
     g_cacheDir = GetWorkshopCacheDir();
     CreateDirectoryW(g_cacheDir.c_str(), nullptr);
 
@@ -470,12 +472,13 @@ static void EnsureExtractPoolStarted() {
         ? std::clamp(g_cfg.workshop_extract_threads, 2, 16)
         : std::clamp(hw > 2 ? hw - 2 : 4, 4, 12);
 
-    g_hud.extract_workers_total.store(static_cast<uint32_t>(nWorkers), std::memory_order_relaxed);
-    g_poolStop.store(false);
-    g_extractWorkers.reserve(nWorkers);
-    for (int i = 0; i < nWorkers; ++i) {
-        g_extractWorkers.emplace_back(ExtractWorkerLoop, i);
-    }
+    try {
+        g_extractWorkers.reserve(nWorkers);
+        for (int i=0;i<nWorkers;++i) g_extractWorkers.emplace_back(ExtractWorkerLoop,i);
+    } catch (...) {} // a smaller pool can still drain the queue
+    nWorkers = int(g_extractWorkers.size());
+    g_hud.extract_workers_total.store(uint32_t(nWorkers), std::memory_order_relaxed);
+    g_poolStarted.store(nWorkers!=0);
     TurboLog("WorkshopTurbo: Started %d parallel LZMA extract workers -> %ls", nWorkers, g_cacheDir.c_str());
 }
 
@@ -998,7 +1001,8 @@ static bool Hook_ServerAddons_Think(void* self) {
                             bool needExtract = false;
                             {
                                 std::lock_guard<std::mutex> lk(g_poolMtx);
-                                if (g_extractSubmitted.find(fileId) == g_extractSubmitted.end()) {
+                                if (g_poolStarted.load() && !g_poolStop.load() &&
+                                    g_extractSubmitted.find(fileId) == g_extractSubmitted.end()) {
                                     g_extractSubmitted.insert(fileId);
                                     needExtract = true;
                                 }
@@ -1014,6 +1018,10 @@ static bool Hook_ServerAddons_Think(void* self) {
                                     if (UGC_GetItemInstallInfo(ugc, fileId, &diskSize, folder, sizeof(folder), &installTs) && folder[0] != '\0') {
                                         {
                                             std::lock_guard<std::mutex> lk(g_poolMtx);
+                                            if (g_poolStop.load() || g_extractQueue.size()>=4096) {
+                                                g_extractSubmitted.erase(fileId);
+                                                continue;
+                                            }
                                             g_extractQueue.push_back(ExtractTask{ fileId, cacheId, rtime, std::string(folder) });
                                             g_hud.extract_queue_size.store(static_cast<uint32_t>(g_extractQueue.size()), std::memory_order_relaxed);
                                         }
@@ -1140,11 +1148,10 @@ static bool Hook_ServerAddons_Think(void* self) {
 
 // ---------------------------------------------------------------------------
 // LuaCacheTurbo: Async Multi-Threaded cache/lua/<40hex>.lua Disk Offload
-// Eliminates 1,000+ synchronous main-thread NTFS/Defender stalls during
-// "Downloaded X of Y Lua files" while writing 100% identical cache files!
+// Only the optional disk copy is offloaded. The game always gets its data.
 // ---------------------------------------------------------------------------
 struct LuaCacheTask {
-    wchar_t              hexName[48]; // "<40-char lowercase hex>.lua"
+    std::wstring         hexName;
     std::vector<uint8_t> bytes;
 };
 
@@ -1152,6 +1159,10 @@ static std::mutex                  g_luaCacheMtx;
 static std::condition_variable     g_luaCacheCv;
 static std::deque<LuaCacheTask>    g_luaCacheQueue;
 static std::unordered_set<std::wstring> g_luaCacheQueued;
+// The budget includes in-flight writes. Deduplicate only while a worker
+// owns the request, so even failed disk operations can be retried later.
+static constexpr size_t kLuaWriteLimit = 32 * 1024 * 1024, kLuaWriteCount = 4096;
+static size_t g_luaWriteBytes = 0; // protected by g_luaCacheMtx
 static std::vector<std::thread>    g_luaCacheWorkers;
 static std::atomic<bool>           g_luaCachePoolStarted{false};
 static std::atomic<bool>           g_luaCachePoolStop{false};
@@ -1174,6 +1185,53 @@ static std::wstring GetLuaCacheDir() {
     return path;
 }
 
+// Publish a complete file in one same-directory rename. A concurrent writer
+// may win the race. Never replace a file produced by the game.
+static bool WriteLuaCacheFile(const LuaCacheTask& task) {
+    const auto dst = g_luaCacheDir + L"\\" + task.hexName;
+    if (GetFileAttributesW(dst.c_str()) != INVALID_FILE_ATTRIBUTES) return false;
+    const auto tmp = dst + L"." + std::to_wstring(GetCurrentProcessId()) + L"." +
+                     std::to_wstring(GetCurrentThreadId()) + L"." + std::to_wstring(GetTickCount64()) + L".tmp";
+    HANDLE file = CreateFileW(tmp.c_str(), GENERIC_WRITE, 0, nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
+    if (file == INVALID_HANDLE_VALUE) return false;
+    DWORD written = 0;
+    const bool complete = WriteFile(file,task.bytes.data(),DWORD(task.bytes.size()),&written,nullptr) &&
+                          written == task.bytes.size();
+    const bool closed = CloseHandle(file) != FALSE;
+    if (complete && closed && MoveFileExW(tmp.c_str(),dst.c_str(),0)) return true;
+    DeleteFileW(tmp.c_str());
+    return false;
+}
+
+static bool QueueLuaWrite(const uint8_t* data, uint32_t size) {
+    if (!data || size <= 32 || size > 1024 * 1024) return false;
+    static constexpr wchar_t hex[] = L"0123456789abcdef";
+    try {
+        LuaCacheTask task;
+        task.hexName.resize(44);
+        for (int i=0;i<20;++i) {
+            task.hexName[2*i]   = hex[data[i] >> 4];
+            task.hexName[2*i+1] = hex[data[i] & 15];
+        }
+        task.hexName.replace(40,4,L".lua");
+        {
+            std::lock_guard lock(g_luaCacheMtx);
+            if (g_luaCachePoolStop.load() || !g_luaCachePoolStarted.load()) return false;
+            if (g_luaCacheQueued.contains(task.hexName)) return true;
+            if (g_luaCacheQueued.size() >= kLuaWriteCount || size > kLuaWriteLimit - g_luaWriteBytes)
+                return false;
+            task.bytes.assign(data,data+size);
+            const auto key = g_luaCacheQueued.insert(task.hexName).first;
+            try { g_luaCacheQueue.push_back(std::move(task)); }
+            catch (...) { g_luaCacheQueued.erase(key); return false; }
+            g_luaWriteBytes += size;
+            g_hud.lua_cache_queue_size.store(uint32_t(g_luaCacheQueue.size()), std::memory_order_relaxed);
+        }
+        g_luaCacheCv.notify_one();
+        return true;
+    } catch (...) { return false; } // stock disk writer handles memory pressure
+}
+
 static void LuaCacheWorkerLoop(int workerIdx) {
     SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
     const uint32_t workerBit = (workerIdx >= 0 && workerIdx < 32) ? (1u << workerIdx) : 0u;
@@ -1182,7 +1240,7 @@ static void LuaCacheWorkerLoop(int workerIdx) {
         {
             std::unique_lock<std::mutex> lk(g_luaCacheMtx);
             g_luaCacheCv.wait(lk, [] { return g_luaCachePoolStop.load() || !g_luaCacheQueue.empty(); });
-            if (g_luaCachePoolStop.load()) return;
+            if (g_luaCachePoolStop.load() && g_luaCacheQueue.empty()) return;
             task = std::move(g_luaCacheQueue.front());
             g_luaCacheQueue.pop_front();
             g_hud.lua_cache_queue_size.store(static_cast<uint32_t>(g_luaCacheQueue.size()), std::memory_order_relaxed);
@@ -1193,20 +1251,17 @@ static void LuaCacheWorkerLoop(int workerIdx) {
         g_hud.lua_last_tick.store(now, std::memory_order_relaxed);
         g_hud.last_active_tick.store(now, std::memory_order_relaxed);
 
-        std::wstring dstPath = g_luaCacheDir + L"\\" + task.hexName;
-        if (GetFileAttributesW(dstPath.c_str()) == INVALID_FILE_ATTRIBUTES) {
-            HANDLE hOut = CreateFileW(dstPath.c_str(), GENERIC_WRITE, FILE_SHARE_READ,
-                                      nullptr, CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
-            if (hOut != INVALID_HANDLE_VALUE) {
-                DWORD wr = 0;
-                if (WriteFile(hOut, task.bytes.data(), static_cast<DWORD>(task.bytes.size()), &wr, nullptr) &&
-                    wr == task.bytes.size()) {
-                    g_hud.lua_bytes_written.fetch_add(wr, std::memory_order_relaxed);
-                    g_hud.lua_cache_written.fetch_add(1, std::memory_order_relaxed);
-                    g_stats.lua_files_cached_async.fetch_add(1, std::memory_order_relaxed);
-                }
-                CloseHandle(hOut);
+        try {
+            if (WriteLuaCacheFile(task)) {
+                g_hud.lua_bytes_written.fetch_add(task.bytes.size(), std::memory_order_relaxed);
+                g_hud.lua_cache_written.fetch_add(1, std::memory_order_relaxed);
+                g_stats.lua_files_cached_async.fetch_add(1, std::memory_order_relaxed);
             }
+        } catch (...) {} // disk cache is optional
+        {
+            std::lock_guard lock(g_luaCacheMtx);
+            g_luaWriteBytes -= task.bytes.size();
+            g_luaCacheQueued.erase(task.hexName);
         }
 
         if (workerBit) g_hud.lua_cache_workers_mask.fetch_and(~workerBit, std::memory_order_relaxed);
@@ -1215,52 +1270,29 @@ static void LuaCacheWorkerLoop(int workerIdx) {
 }
 
 static void EnsureLuaCachePoolStarted() {
-    if (g_luaCachePoolStarted.exchange(true)) return;
-    g_luaCacheDir = GetLuaCacheDir();
-    CreateDirectoryW(g_luaCacheDir.c_str(), nullptr);
-
+    if (g_luaCachePoolStarted.load()) return;
+    std::lock_guard lock(g_luaCacheMtx);
+    if (g_luaCachePoolStarted.load() || g_luaCachePoolStop.load()) return;
     constexpr int kWorkers = 6;
-    g_hud.lua_cache_workers_total.store(kWorkers, std::memory_order_relaxed);
-    g_luaCachePoolStop.store(false);
-    g_luaCacheWorkers.reserve(kWorkers);
-    for (int i = 0; i < kWorkers; ++i) {
-        g_luaCacheWorkers.emplace_back(LuaCacheWorkerLoop, i);
-    }
-    TurboLog("LuaCacheTurbo: Started %d async cache/lua writer threads -> %ls", kWorkers, g_luaCacheDir.c_str());
+    try {
+        g_luaCacheDir = GetLuaCacheDir();
+        if (!CreateDirectoryW(g_luaCacheDir.c_str(),nullptr) && GetLastError()!=ERROR_ALREADY_EXISTS) return;
+        const auto attr = GetFileAttributesW(g_luaCacheDir.c_str());
+        if (attr==INVALID_FILE_ATTRIBUTES || !(attr & FILE_ATTRIBUTE_DIRECTORY)) return;
+        g_luaCacheWorkers.reserve(kWorkers);
+        for (int i=0;i<kWorkers;++i) g_luaCacheWorkers.emplace_back(LuaCacheWorkerLoop,i);
+    } catch (...) {} // use any workers already created, otherwise keep the stock path
+    const auto count = uint32_t(g_luaCacheWorkers.size());
+    g_hud.lua_cache_workers_total.store(count, std::memory_order_relaxed);
+    g_luaCachePoolStarted.store(count!=0);
+    TurboLog("LuaCacheTurbo: Started %u async cache/lua writer threads -> %ls", count, g_luaCacheDir.c_str());
 }
 
 static void Hook_NetSetLuaFileContents(void* self, int fileId, const uint8_t* data, uint32_t dataLen, bool bWriteToCache) {
     bool offloaded = false;
     if (g_cfg.enable_async_lua_cache && bWriteToCache && data && dataLen > 32 && dataLen <= 1024 * 1024) {
         EnsureLuaCachePoolStarted();
-
-        // Verified GMod cache/lua filename format: first 20 bytes of SHA-256 header as 40 lowercase hex chars + ".lua"
-        static const wchar_t kHex[] = L"0123456789abcdef";
-        LuaCacheTask task{};
-        for (int i = 0; i < 20; ++i) {
-            task.hexName[i * 2]     = kHex[(data[i] >> 4) & 0xF];
-            task.hexName[i * 2 + 1] = kHex[data[i] & 0xF];
-        }
-        wcscpy(task.hexName + 40, L".lua");
-
-        bool needQueue = false;
-        {
-            std::lock_guard<std::mutex> lk(g_luaCacheMtx);
-            if (g_luaCacheQueued.size() > 16384) g_luaCacheQueued.clear();
-            if (g_luaCacheQueued.insert(task.hexName).second) {
-                needQueue = true;
-            }
-        }
-        if (needQueue) {
-            task.bytes.assign(data, data + dataLen);
-            {
-                std::lock_guard<std::mutex> lk(g_luaCacheMtx);
-                g_luaCacheQueue.push_back(std::move(task));
-                g_hud.lua_cache_queue_size.store(static_cast<uint32_t>(g_luaCacheQueue.size()), std::memory_order_relaxed);
-            }
-            g_luaCacheCv.notify_one();
-        }
-        offloaded = true;
+        offloaded = QueueLuaWrite(data,dataLen);
     }
 
     // v5.0 Live Pipeline: immediately pre-decompress arriving Lua LZMA payload on background threads
@@ -1269,8 +1301,7 @@ static void Hook_NetSetLuaFileContents(void* self, int fileId, const uint8_t* da
         EnqueueSingleSpecUnpack(data + 32, dataLen - 32);
     }
 
-    // Call original SetFileContents with bWriteToCache=false when offloaded ->
-    // populates client_lua_files RAM table instantly with ZERO main-thread NTFS/AV stalls!
+    // A full or unavailable pool leaves the game's disk-write flag unchanged.
     g_origSetFileContents(self, fileId, data, dataLen, offloaded ? false : bWriteToCache);
 
     // Feed real-time Lua download progress into Loading HUD (without restarting FastJoin session!)
@@ -1793,7 +1824,7 @@ static void SpecUnpackWorkerLoop() {
 // only the speculative decode. The stock path still receives its input.
 static bool QueueSpecTask(SpecUnpackTask&& task) {
     const auto bytes=task.comp.size();
-    if (task.gen!=g_specGen.load() || g_specQueue.size()>=4096 || g_specQueuedKeys.size()>=8192 ||
+    if (g_specPoolStop.load() || task.gen!=g_specGen.load() || g_specQueue.size()>=4096 || g_specQueuedKeys.size()>=8192 ||
         bytes>kSpecQueueLimit-g_specQueuedBytes) return false;
     if (!g_specQueuedKeys.insert(task.key).second) return false;
     g_specQueue.push_back(std::move(task));
@@ -1802,14 +1833,17 @@ static bool QueueSpecTask(SpecUnpackTask&& task) {
 }
 
 static void EnsureSpecUnpackPool() {
-    if (g_specPoolStarted.exchange(true)) return;
+    if (g_specPoolStarted.load()) return;
+    std::lock_guard lock(g_specQueueMtx);
+    if (g_specPoolStarted.load() || g_specPoolStop.load()) return;
     SYSTEM_INFO si{};
     GetSystemInfo(&si);
     int n = std::clamp(static_cast<int>(si.dwNumberOfProcessors) / 2, 4, 8);
-    g_specWorkers.reserve(n);
-    for (int i = 0; i < n; ++i) {
-        g_specWorkers.emplace_back(SpecUnpackWorkerLoop);
-    }
+    try {
+        g_specWorkers.reserve(n);
+        for (int i=0;i<n;++i) g_specWorkers.emplace_back(SpecUnpackWorkerLoop);
+    } catch (...) {}
+    g_specPoolStarted.store(!g_specWorkers.empty());
 }
 
 static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen) {
@@ -1823,6 +1857,7 @@ static void EnqueueSingleSpecUnpack(const uint8_t* compPtr, uint32_t compLen) {
     }
     if (g_luaAhead.findExact(compPtr,compLen)) return;
     EnsureSpecUnpackPool();
+    if (!g_specPoolStarted.load()) return;
     bool pushed = false;
     {
         std::lock_guard<std::mutex> qlk(g_specQueueMtx);
@@ -1903,16 +1938,18 @@ static void* Hook_GModDataPack_GetFile(void* self, const char* filePath) {
                         EnsureSpecUnpackPool();
                         {
                             std::lock_guard<std::mutex> qlk(g_specQueueMtx);
-                            for (auto& t : batch) {
-                                if (QueueSpecTask(std::move(t))) ++queuedNow;
+                            if (g_specPoolStarted.load()) {
+                                for (auto& t : batch) {
+                                    if (QueueSpecTask(std::move(t))) ++queuedNow;
+                                }
                             }
                         }
                         if (queuedNow > 0) g_specQueueCv.notify_all();
                     }
                     if (fromDisk) g_hud.lua_spec_ready.fetch_add(uint32_t(fromDisk),std::memory_order_relaxed);
                     if (queuedNow || alreadyReady || fromDisk) {
-                        TurboLog("FastJoin v6.0: Speculative Parallel Lua Unpack: %zu network + %zu disk + %zu queued (%.1f MB) across %zu threads.",
-                                 alreadyReady, fromDisk, queuedNow, double(totalCompBytes) / (1024.0 * 1024.0), g_specWorkers.size());
+                        TurboLog("FastJoin: Speculative Parallel Lua Unpack: %zu network + %zu disk + %zu queued (%.1f MB).",
+                                 alreadyReady, fromDisk, queuedNow, double(totalCompBytes) / (1024.0 * 1024.0));
                     }
                 }
             }
@@ -2396,31 +2433,23 @@ void WorkshopTurbo_TryHook() {
     }
 }
 
+// Use the same lock as wait(predicate) so stop cannot land between the
+// worker's final check and its transition to sleep. Never join under lock.
+static void StopWorkshopPool(std::mutex& mutex, std::atomic<bool>& stop,
+                             std::condition_variable& cv, std::vector<std::thread>& threads) {
+    {
+        std::lock_guard lock(mutex);
+        if (stop.exchange(true)) return;
+    }
+    cv.notify_all();
+    for (auto& t : threads) if (t.joinable()) t.join();
+    threads.clear();
+}
+
 void WorkshopTurbo_Shutdown() {
     g_luaAhead.reset();
     WorkshopTurbo_StopPrewarm();
-    if (g_specPoolStarted.load()) {
-        g_specPoolStop.store(true);
-        g_specQueueCv.notify_all();
-        for (auto& t : g_specWorkers) {
-            if (t.joinable()) t.join();
-        }
-        g_specWorkers.clear();
-    }
-    if (g_poolStarted.load()) {
-        g_poolStop.store(true);
-        g_poolCv.notify_all();
-        for (auto& t : g_extractWorkers) {
-            if (t.joinable()) t.join();
-        }
-        g_extractWorkers.clear();
-    }
-    if (g_luaCachePoolStarted.load()) {
-        g_luaCachePoolStop.store(true);
-        g_luaCacheCv.notify_all();
-        for (auto& t : g_luaCacheWorkers) {
-            if (t.joinable()) t.join();
-        }
-        g_luaCacheWorkers.clear();
-    }
+    StopWorkshopPool(g_specQueueMtx,g_specPoolStop,g_specQueueCv,g_specWorkers);
+    StopWorkshopPool(g_poolMtx,g_poolStop,g_poolCv,g_extractWorkers);
+    StopWorkshopPool(g_luaCacheMtx,g_luaCachePoolStop,g_luaCacheCv,g_luaCacheWorkers);
 }

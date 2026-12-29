@@ -214,6 +214,22 @@ static std::vector<std::thread>    g_dlWorkers;
 static std::atomic<bool>           g_dlPoolStarted{false};
 static std::atomic<bool>           g_dlStop{false};
 static std::wstring                g_downloadRoot;
+static constexpr size_t kFastDLQueueLimit = 4096;
+
+static bool QueueFastDL(const std::string& base, const char* path) {
+    // Speculative only. An unqueued request stays with the stock manager.
+    if (base.size()>2048) return false;
+    try {
+        std::lock_guard lock(g_dlMtx);
+        if (!g_dlPoolStarted.load() || g_dlStop.load() || g_dlQueue.size()>=kFastDLQueueLimit) return false;
+        if (g_dlSeen.size()>=8192) g_dlSeen.clear();
+        auto [key,newRequest] = g_dlSeen.insert(base+"|"+path);
+        if (!newRequest) return false;
+        try { g_dlQueue.push_back({base,path}); }
+        catch (...) { g_dlSeen.erase(key); return false; }
+        return true;
+    } catch (...) { return false; }
+}
 
 static std::wstring GetDownloadRootDir() {
     std::wstring path(g_moduleDir);
@@ -296,9 +312,10 @@ static void FastDLWorkerLoop() {
             if (g_http.QueryHeaders(hReq, kWinHttpQueryStatusCode | kWinHttpQueryFlagNumber,
                                     nullptr, &statusCode, &scSize, nullptr) && statusCode == 200) {
                 EnsureParentDirsW(dstPath);
-                std::wstring tmpPath = dstPath + L".turbo_dl";
+                std::wstring tmpPath = dstPath + L".turbo_dl." + std::to_wstring(GetCurrentProcessId()) +
+                                       L"." + std::to_wstring(GetCurrentThreadId());
                 HANDLE hFile = CreateFileW(tmpPath.c_str(), GENERIC_WRITE, 0, nullptr,
-                                           CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+                                           CREATE_NEW, FILE_ATTRIBUTE_NORMAL, nullptr);
                 if (hFile != INVALID_HANDLE_VALUE) {
                     uint64_t total = 0;
                     constexpr uint64_t kMaxFileBytes = 64ULL * 1024ULL * 1024ULL;
@@ -319,9 +336,10 @@ static void FastDLWorkerLoop() {
                         }
                         total += avail;
                     }
-                    CloseHandle(hFile);
-                    if (writeOk && total > 0) {
-                        if (MoveFileExW(tmpPath.c_str(), dstPath.c_str(), MOVEFILE_REPLACE_EXISTING)) {
+                    const bool closed = CloseHandle(hFile)!=FALSE;
+                    if (closed && writeOk && total > 0 && !g_dlStop.load()) {
+                        // The stock downloader may have finished during the HTTP request.
+                        if (MoveFileExW(tmpPath.c_str(), dstPath.c_str(), 0)) {
                             ok = true;
                             g_stats.fastdl_prefetched.fetch_add(1, std::memory_order_relaxed);
                             FileSystemTurbo_Invalidate();
@@ -342,16 +360,21 @@ static void FastDLWorkerLoop() {
     g_http.CloseHandle(hSession);
 }
 
-static void EnsureFastDLPool() {
-    if (g_dlPoolStarted.exchange(true)) return;
-    if (!g_http.Load()) return;
-    g_downloadRoot = GetDownloadRootDir();
-    CreateDirectoryW(g_downloadRoot.c_str(), nullptr);
-    constexpr int kWorkers = 8;
-    g_dlWorkers.reserve(kWorkers);
-    for (int i = 0; i < kWorkers; ++i) {
-        g_dlWorkers.emplace_back(FastDLWorkerLoop);
-    }
+static bool EnsureFastDLPool() {
+    if (g_dlPoolStarted.load()) return !g_dlStop.load();
+    std::lock_guard lock(g_dlMtx);
+    if (g_dlStop.load()) return false;
+    if (g_dlPoolStarted.load()) return true;
+    if (!g_http.Load()) { g_dlStop.store(true); return false; }
+    try {
+        g_downloadRoot = GetDownloadRootDir();
+        CreateDirectoryW(g_downloadRoot.c_str(), nullptr);
+        constexpr int kWorkers = 8;
+        g_dlWorkers.reserve(kWorkers);
+        for (int i=0;i<kWorkers;++i) g_dlWorkers.emplace_back(FastDLWorkerLoop);
+    } catch (...) {} // the engine can fetch everything by itself
+    g_dlPoolStarted.store(!g_dlWorkers.empty());
+    return !g_dlWorkers.empty();
 }
 
 // RTTI VTable finder (same pattern as workshop_turbo.cpp)
@@ -443,7 +466,7 @@ static void Hook_DownloadManager_Update(void* self) {
                 std::string dlUrl = ReadDownloadUrlConVar();
                 if (dlUrl.size() > 8 &&
                     (_strnicmp(dlUrl.c_str(), "http://", 7) == 0 || _strnicmp(dlUrl.c_str(), "https://", 8) == 0)) {
-                    EnsureFastDLPool();
+                    if (!EnsureFastDLPool()) return g_origDownloadMgrUpdate(self);
                     uint32_t added = 0;
                     // Skip index 0 (next active download for stock manager) and pre-fetch index 1..N-1 in parallel!
                     for (int i = 1; i < qCount && added < 256; ++i) {
@@ -457,21 +480,11 @@ static void Hook_DownloadManager_Update(void* self) {
                         const char* srvPath = reinterpret_cast<const char*>(req + 0x314);
                         if (!IsSafeRelativeGamePath(srvPath)) continue;
 
-                        std::string key = dlUrl + "|" + srvPath;
-                        bool needQueue = false;
-                        {
-                            std::lock_guard<std::mutex> lk(g_dlMtx);
-                            if (g_dlSeen.size() > 8192) g_dlSeen.clear();
-                            if (g_dlSeen.insert(std::move(key)).second) {
-                                g_dlQueue.push_back(FastDLTask{ dlUrl, srvPath });
-                                needQueue = true;
-                            }
-                        }
-                        if (needQueue) ++added;
+                        if (QueueFastDL(dlUrl,srvPath)) ++added;
                     }
                     if (added > 0) {
                         g_dlCv.notify_all();
-                        TurboLog("FastDL Turbo v6.0: Pre-fetching %u queued FastDL files in parallel (8 WinHTTP threads).", added);
+                        TurboLog("FastDL Turbo: Pre-fetching %u queued files.", added);
                     }
                 }
             }
@@ -508,12 +521,13 @@ void FastDLTurbo_TryHook() {
 }
 
 void FastDLTurbo_Shutdown() {
-    if (g_dlPoolStarted.load()) {
-        g_dlStop.store(true);
-        g_dlCv.notify_all();
-        for (auto& t : g_dlWorkers) {
-            if (t.joinable()) t.join();
-        }
-        g_dlWorkers.clear();
+    {
+        std::lock_guard lock(g_dlMtx);
+        if (g_dlStop.exchange(true)) return;
+        g_dlQueue.clear();
+        g_dlSeen.clear();
     }
+    g_dlCv.notify_all();
+    for (auto& t : g_dlWorkers) if (t.joinable()) t.join();
+    g_dlWorkers.clear();
 }
