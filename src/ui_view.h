@@ -1,0 +1,290 @@
+#pragma once
+#include "ui_controls.h"
+
+namespace ui {
+
+// Average Present intervals, one point per quarter second, only while Overview is open.
+struct History {
+    static constexpr int capacity=100;
+    float points[capacity]{};
+    int count=0, frames=0;
+    uint64_t start=0;
+    void append(float ms) {
+        if(count==capacity) {std::memmove(points,points+1,sizeof(float)*(capacity-1));--count;}
+        points[count++]=ms;
+    }
+    bool sample(uint64_t now) {
+        if(!start || now-start>1500) {start=now;frames=0;return false;}
+        ++frames;
+        if(now-start<250)return false;
+        append(float(now-start)/frames);
+        start=now;frames=0;
+        return true;
+    }
+};
+
+struct View {
+    Canvas& c;
+    Controls& ui;
+    History& history;
+    const TurboConfig& cfg;
+    bool restart;
+
+    uint32_t fill(int id,uint32_t base) const {
+        if(ui.held==id || (ui.feedback==id && ui.now<ui.feedbackUntil))
+            return mix(base,accent,.23f);
+        if(ui.hover==id)return mix(base,accent,.12f);
+        return base;
+    }
+    bool focused(int id) const { return ui.focus && ui.cursor==id; }
+    void iconButton(Rect r,int action,Icon glyph,bool active=true) {
+        c.box(r,active?fill(action,panel):bg,8);
+        icon(c,glyph,r.x+(r.w-20)/2,r.y+(r.h-20)/2,active?text:line);
+    }
+    void header() {
+        c.box({0,0,width,height},bg);
+        c.box({0,0,214,height},rail);
+        c.box({213,0,1,height},line);
+        mark(c,23,34);
+        c.label({72,24,132,40},L"GMod Turbo",Heading);
+        c.label({242,19,327,50},pages[ui.page].name.get(),Title);
+        c.panelBox(searchBox,fill(Find,panel),ui.typing?accent:line,9);
+        icon(c,Icon::Search,595,35,ui.typing?accent:muted);
+        if(!ui.typing) {
+            c.label({625,25,174,40},tr(L"Search settings",L"Поиск настроек"),Body,muted);
+            c.box({806,33,56,24},line,5);
+            c.label({806,33,56,24},L"Ctrl F",Tag,muted,DT_CENTER);
+        } else {
+            wchar_t value[28]{};
+            swprintf(value,std::size(value),L"%ls|",ui.query);
+            SIZE sz{};
+            auto old=SelectObject(c.dc,c.fonts[Body]);
+            const wchar_t* first=value;
+            while(*first && GetTextExtentPoint32W(c.dc,first,int(wcslen(first)),&sz) && sz.cx>c.p(227))++first;
+            SelectObject(c.dc,old);
+            c.label({625,25,232,40},first,Body,text);
+        }
+        iconButton(closeBox,Close,Icon::Cross);
+        for(int i=0;i<PageCount;i++) {
+            Rect r=side(i);
+            bool on=ui.page==i || (ui.page==Active && i==Overview);
+            uint32_t ink=on?accent:ui.hover==Nav+i?text:muted;
+            c.box(r,fill(Nav+i,on?selected:rail),9);
+            icon(c,pages[i].glyph,r.x+15,r.y+12,ink);
+            c.label({r.x+49,r.y,132,r.h},pages[i].name.get(),Medium,ink);
+        }
+        for(int y:{204,445})c.box({27,y,159,1},line);
+        bool dxvk=g_stats.dxvk_active.load(std::memory_order_relaxed);
+        c.dot(33,551,4,good);
+        c.label({45,536,158,30},dxvk?L"7.0   /   DXVK":L"7.0   /   Direct3D 9",Tag,muted);
+        c.box(langBox,fill(Lang,bg),8);
+        c.label({33,589,86,40},tr(L"English",L"Русский"),Body);
+        c.label({113,589,67,40},L"Ctrl L",Tag,muted,DT_RIGHT);
+    }
+    void chart() {
+        c.panelBox({242,199,690,189},panel,line);
+        c.label({264,211,310,26},tr(L"Frame time",L"Время кадра"),Medium);
+        auto ms=tr(L"ms",L"мс");
+        wchar_t value[64]{};
+        if(history.count) {
+            swprintf(value,64,L"%.1f %ls",history.points[history.count-1],ms);
+            c.label({533,211,139,26},value,Medium,accent,DT_RIGHT);
+        }
+        float top=16.67f;
+        for(int i=0;i<history.count;i++)top=std::max(top,history.points[i]*1.1f);
+        for(int i=0;i<3;i++) {
+            c.box({265,253+i*48,408,1},line);
+            swprintf(value,64,L"%.1f",top*(1-.5f*i));
+            c.label({266,254+i*48,100,18},value,Small,muted);
+        }
+        if(history.count<2) {
+            c.label({301,266,356,60},tr(L"Collecting frame data…",L"Собираем данные о кадрах…"),Body,muted,DT_CENTER);
+        } else {
+            auto y=[&](int i){return 349-96*history.points[i]/top;};
+            float x=672;
+            for(int i=history.count-1;i>0;--i) {
+                float next=x-4.1f;
+                c.segment(x,y(i),next,y(i-1),accent,1.8f);
+                x=next;
+            }
+            c.dot(672,int(y(history.count-1)),4,accent);
+        }
+        c.box({694,220,1,146},line);
+        auto fps=g_stats.last_avg_fps.load(std::memory_order_relaxed);
+        auto low=g_stats.last_low1_fps.load(std::memory_order_relaxed);
+        c.label({716,211,194,26},tr(L"Average FPS",L"Средний FPS"),Body,muted);
+        swprintf(value,64,L"%.0f",fps);
+        c.label({714,240,196,48},fps>0?value:L"—",Metric);
+        c.label({716,300,194,26},L"1% Low",Body,muted);
+        swprintf(value,64,L"%.0f FPS",low);
+        c.label({716,328,194,35},low>0?value:L"—",Heading);
+    }
+    void overview() {
+        auto r=quick(0);
+        auto& p=profile(cfg.preset);
+        c.panelBox(r,fill(0,selected),focused(0)?accent:0x27536C);
+        c.label({264,98,360,27},tr(L"Current profile",L"Активный профиль"),Body,accent);
+        c.label({263,124,408,43},p.name.get(),Title,text);
+        c.label({705,115,166,40},tr(L"Change profile",L"Сменить профиль"),Medium,accent,DT_RIGHT);
+        icon(c,Icon::Next,887,125,accent);
+        chart();
+        c.panelBox({242,404,690,180},panel,line);
+        wchar_t count[99]{},loading[99]{};
+        swprintf(count,99,tr(L"%d enabled",L"Включено %d"),ui.enabled);
+        if(ui.conflicts)swprintf(count,99,tr(L"%d conflicts",L"Конфликтов %d"),ui.conflicts);
+        double sec=g_stats.fastjoin_last_sec.load(std::memory_order_relaxed);
+        if(sec>0)swprintf(loading,99,tr(L"Last join   %.1f s",L"Последний вход   %.1f с"),sec);
+        const wchar_t* labels[]={tr(L"Optimizations",L"Оптимизации"),tr(L"Loading",L"Загрузка"),tr(L"Configuration",L"Конфигурация")};
+        const wchar_t* right[]={count,sec>0?loading:tr(L"Join settings",L"Настройки входа"),
+            tr(L"Import and export",L"Импорт и экспорт")};
+        const Icon icons[]={Icon::Bolt,Icon::Rocket,Icon::Tune};
+        for(int i=0;i<3;++i) {
+            auto a=quick(i+1);
+            if(i)c.box({264,a.y,646,1},line);
+            auto tone=fill(i+1,panel);
+            if(focused(i+1))c.panelBox(a.inset(3),tone,accent,9);
+            else c.box(a.inset(3),tone,9);
+            icon(c,icons[i],264,a.y+20,muted);
+            c.label({300,a.y,283,60},labels[i],Medium);
+            c.label({585,a.y,286,60},right[i],Body,i?muted:ui.conflicts?warn:good,DT_RIGHT);
+            icon(c,Icon::Next,887,a.y+20,muted);
+        }
+    }
+    void presets() {
+        for(int i=0;i<4;++i) {
+            auto& p=profiles[i];
+            auto r=choice(i);
+            bool chosen=cfg.preset==p.preset;
+            c.panelBox(r,fill(i,chosen?selected:panel),focused(i)?accent:chosen?0x34789E:line);
+            icon(c,p.glyph,266,r.y+40,chosen?accent:muted);
+            c.label({306,r.y+13,424,33},p.name.get(),Heading,chosen?accent:text);
+            c.label({306,r.y+50,590,35},p.desc.get(),Body,muted);
+            if(chosen) {
+                icon(c,Icon::Check,884,r.y+21,accent);
+                c.label({734,r.y+15,138,29},tr(L"Selected",L"Выбран"),Tag,accent,DT_RIGHT);
+            } else icon(c,Icon::Next,884,r.y+21,muted);
+        }
+        c.label({244,554,680,30},tr(L"Changing visual settings may require restarting the game.",
+            L"При смене параметров графики может потребоваться перезапуск игры."),Small,muted);
+    }
+    void selector(const Entry& e,int idx,int y) {
+        if(slider(e)) {
+            int value=ui.drag==idx?ui.preview:cfg.*e.number;
+            int pos=std::clamp(positionFor(e.kind,value),0,trackW);
+            c.box({trackX,y-2,trackW,5},0x384761,2);
+            c.box({trackX,y-2,pos,5},accent,2);
+            c.dot(trackX+pos,y,ui.drag==idx?9:7,ui.drag==idx?accent:text);
+            wchar_t val[32]{};
+            if(e.kind==Kind::Fps && value<=0)swprintf(val,32,L"%ls",
+                value==0?tr(L"No cap",L"Без лимита"):value==-1?tr(L"Auto",L"Авто"):tr(L"Game",L"Игра"));
+            else swprintf(val,32,L"%d%ls",value,e.kind==Kind::Volume?L"%":
+                    e.kind==Kind::Spike?tr(L" ms",L" мс"):L"");
+            c.label({838,y-16,78,32},val,Tag,accent,DT_RIGHT);
+        } else if(e.kind==Kind::Language) {
+            c.label({708,y-15,165,30},tr(L"English",L"Русский"),Medium,accent,DT_RIGHT);
+            icon(c,Icon::Next,891,y-10,accent);
+        } else if(e.kind==Kind::Export || e.kind==Kind::Import || e.kind==Kind::Reset) {
+            icon(c,e.kind==Kind::Export?Icon::Upload:e.kind==Kind::Import?Icon::Download:Icon::Undo,
+                 889,y-10,e.kind==Kind::Reset?warn:accent);
+        } else {
+            bool on=e.enabled(cfg);
+            c.box({871,y-11,40,22},on?accent:0x43516A,11);
+            c.dot(on?900:882,y,8,on?bg:text);
+        }
+    }
+    void options() {
+        wchar_t info[128]{};
+        if(ui.page==Search)swprintf(info,128,tr(L"%d results",L"Найдено %d"),ui.count);
+        else if(ui.page==Active)swprintf(info,128,tr(L"%d enabled   /   %d conflicts",L"Включено %d   /   Конфликтов %d"),ui.enabled,ui.conflicts);
+        else swprintf(info,128,tr(L"Profile   /   %ls",L"Профиль   /   %ls"),profile(cfg.preset).name.get());
+        c.label({244,92,470,34},info,Body,muted);
+        if(ui.count>rows) {
+            swprintf(info,128,L"%d  /  %d",ui.offset/rows+1,(ui.count+rows-1)/rows);
+            c.label({718,92,106,34},info,Medium,muted,DT_RIGHT);
+            iconButton(prevBox,Back,Icon::Prev,ui.offset>0);
+            iconButton(nextBox,Forward,Icon::Next,ui.offset+rows<ui.count);
+        }
+        if(!ui.count) {
+            icon(c,Icon::Search,577,262,accent);
+            c.label({242,302,690,38},ui.page==Search?tr(L"No matching settings",L"Настройки не найдены"):
+                    tr(L"No enabled optimizations",L"Нет включённых оптимизаций"),Heading,text,DT_CENTER);
+            c.label({242,346,690,30},ui.page==Search?
+              tr(L"Try a shorter term in English or Russian.",L"Попробуйте более короткий запрос на русском или английском."):
+              tr(L"Press Esc to return.",L"Нажмите Esc для возврата."),Body,muted,DT_CENTER);
+            return;
+        }
+        int n=std::min(rows,ui.count-ui.offset);
+        c.panelBox({242,138,690,n*50+3},panel,line);
+        int current=ui.drag!=None?ui.drag:ui.hover>=0 && ui.hover<ui.count?ui.hover:ui.cursor;
+        for(int j=0;j<n;++j) {
+            auto r=row(j);int id=ui.offset+j;
+            auto& e=entries[ui.list[id]];
+            auto ink=fill(id,current==id?hover:panel);
+            if(j)c.box({264,r.y-1,646,1},line);
+            if(focused(id)) c.panelBox(r.inset(2),ink,accent,9);
+            else c.box(r.inset(2),ink,9);
+            c.label({264,r.y,slider(e)?365:370,r.h},e.title.get(),Medium);
+            if(!slider(e) && e.kind!=Kind::Language) {
+                auto hint=e.enabled(cfg)&&e.conflict(cfg)?tr(L"Conflict",L"Конфликт"):
+                    e.customRequired(cfg)?tr(L"Custom",L"Свой профиль"):
+                    e.meta().timing==Entry::Boot?tr(L"Restart",L"Перезапуск"):L"";
+                c.label({641,r.y,206,r.h},hint,Small,e.enabled(cfg)&&e.conflict(cfg)?warn:muted,DT_RIGHT);
+            }
+            selector(e,id,r.y+24);
+        }
+        auto& e=entries[ui.list[current]];
+        auto meta=e.meta();
+        auto timing=meta.timing==Entry::Boot?tr(L"Restart the game",L"Нужен перезапуск игры"):
+            meta.timing==Entry::Install?tr(L"May need restart",L"Возможен перезапуск"):
+            e.flags&Session?tr(L"Next session",L"Со следующего входа"):
+            e.flags&Preference && !e.toggle && !e.number?tr(L"Confirmation required",L"Нужно подтверждение"):
+            tr(L"Live",L"Сразу");
+        icon(c,pages[e.page].glyph,246,463,accent);
+        c.label({279,457,432,32},e.title.get(),Medium,accent);
+        c.label({713,457,214,32},timing,Tag,meta.timing==Entry::Live?muted:warn,DT_RIGHT);
+        c.label({246,498,676,49},e.desc.get(),Body,text,DT_LEFT,true);
+        auto caution=e.conflict(cfg);
+        if(!caution && e.customRequired(cfg))caution=tr(L"Enabling switches to Custom after confirmation.",
+            L"После подтверждения будет выбран свой профиль.");
+        c.label({246,548,680,31},caution?caution:meta.key,Small,caution?warn:muted);
+    }
+    void dialog() {
+        auto& e=entries[ui.pending];
+        bool custom=ui.prompt==Prompt::Custom;
+        c.panelBox({242,201,690,262},panel);
+        c.label({278,230,624,42},custom?tr(L"Switch to Custom?",L"Перейти на свой профиль?"):e.title.get(),Heading);
+        c.label({278,285,624,81},custom?tr(
+            L"This option changes visual quality or content. Switch to Custom and enable it?",
+            L"Параметр меняет качество графики или содержимое игры. Сменить профиль и включить параметр?"):
+            e.desc.get(),Body,muted,DT_LEFT,true);
+        c.panelBox(noBox,fill(Cancel,bg),!ui.confirm?accent:line,9);
+        c.label(noBox,tr(L"Cancel",L"Отмена"),Medium,text,DT_CENTER);
+        c.panelBox(yesBox,fill(Accept,selected),ui.confirm?accent:line,9);
+        c.label(yesBox,tr(L"Confirm",L"Подтвердить"),Medium,accent,DT_CENTER);
+    }
+    void footer() {
+        c.box({242,597,690,1},line);
+        const wchar_t* label=ui.prompt!=Prompt::No ? tr(L"Tab   Select      Enter   Confirm      Esc   Cancel",
+            L"Tab   Выбор      Enter   Подтвердить      Esc   Отмена"):
+            tr(L"Tab   Section     Enter   Select     Esc   Back     F11   Close",
+               L"Tab   Раздел     Enter   Выбор     Esc   Назад     F11   Закрыть");
+        bool note=ui.notice!=Notice::No && ui.now<ui.deadline;
+        if(note)label=noticeText[int(ui.notice)].get();
+        auto color=note?(ui.notice>=Notice::FailedSave?error:good):muted;
+        c.label({242,602,restart?484:682,41},label,Small,color);
+        if(restart) {
+            icon(c,Icon::Undo,743,612,warn);
+            c.label({770,602,160,41},tr(L"Restart required",L"Нужен перезапуск"),Tag,warn);
+        }
+    }
+    void paint() {
+        header();
+        if(ui.prompt!=Prompt::No) dialog();
+        else if(ui.page==Overview) overview();
+        else if(ui.page==Profiles) presets();
+        else options();
+        footer();
+        GdiFlush();
+    }
+};
+} // namespace ui
