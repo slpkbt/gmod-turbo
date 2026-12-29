@@ -232,13 +232,14 @@ public:
         if (old==Ready && !depthTaken && generation==map && slices==workers+1 && view.w==src.w &&
             view.h==src.h && view.useAVX2==src.useAVX2 &&
             !std::memcmp(&view.mat,&camera,sizeof(camera))) return false;
-        for (auto& row:camera.m) for (float v:row) if (!std::isfinite(v)) return false;
+        if (!ValidProjection(camera)) return false;
         state.store(Idle,std::memory_order_relaxed);
         if (!initialized || generation!=map) {
             try {
                 view.tris=src.tris;
-                ranges[0].tris.reserve(view.tris.size());
-                if (helper.joinable()) ranges[1].tris.reserve((view.tris.size()+1)/2);
+                view.blocks=src.blocks;
+                ranges[0].tris.reserve(view.tris.size()+3);
+                if (helper.joinable()) ranges[1].tris.reserve((view.tris.size()+1)/2+4);
                 splitPolicy={};
                 for (auto& policy:rasterPolicy) policy={};
             } catch (...) { initialized=false; return false; }

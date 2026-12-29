@@ -185,7 +185,9 @@ static void checkNativeProps() {
             assert(g_depth.submit(g_hiz,camera,g_mapGeneration,workers));
             const auto end=GetTickCount64()+2000;
             while(!g_depth.ready()) { assert(GetTickCount64()<end); YieldProcessor(); }
-            assert(g_depth.consume(g_hiz,g_mapGeneration,workers));
+            const auto depthHits=frame::depthHits.load();
+            RasterizeHiZFrame(camera);
+            assert(g_hiz.hasRasterMat && frame::depthHits.load()==depthHits+1);
             ++g_renderFrame;
             auto before=frame::packetHits.load();
             assert(run(n,true)==baseline && frame::packetHits.load()==before+1);
@@ -229,10 +231,13 @@ static void checkNativeProps() {
             for(int n:{32,128,397,512}) {
                 ++g_renderFrame;
                 Hook_DrawStaticProps(nullptr,handles.data(),n,false,false);
+                g_hiz.hasRasterMat=false;
                 assert(g_depth.submit(g_hiz,camera,g_mapGeneration,g_jobPool.WorkerCount()));
                 const auto end=GetTickCount64()+2000;
                 while(!g_depth.ready()) { assert(GetTickCount64()<end); YieldProcessor(); }
-                assert(g_depth.consume(g_hiz,g_mapGeneration,g_jobPool.WorkerCount()));
+                const auto depthHits=frame::depthHits.load();
+                RasterizeHiZFrame(camera);
+                assert(g_hiz.hasRasterMat && frame::depthHits.load()==depthHits+1);
                 frame::Distribution dt[2];
                 uintptr_t expected=0;
                 const auto hits=frame::packetHits.load();

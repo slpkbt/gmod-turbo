@@ -2,6 +2,7 @@
 #include "../src/render_turbo.cpp"
 #include <cassert>
 #include <memory>
+#include <limits>
 TurboConfig g_cfg;
 TurboStats g_stats;
 WorkshopHudState g_hud;
@@ -326,6 +327,45 @@ static void checkBoneHook() {
     g_camValid=false;
 }
 
+static void checkProjection() {
+    auto scene=std::make_unique<HiZState>();
+    scene->tris=g_hiz.tris;
+    ProjectedRange scalar,part;
+    for (int width : {160,256}) {
+        scene->w=width;
+        scene->h=width==160 ? 92 : 144;
+        for (unsigned tail=0;tail<4;++tail) {
+            const auto count=std::min(g_hiz.tris.size(),size_t(width==160 ? 1536 : 4096));
+            assert(count>tail);
+            scene->tris.assign(g_hiz.tris.begin(),g_hiz.tris.begin()+count-tail);
+            scene->packTriangles();
+            assert(scene->blocks.size()==(scene->tris.size()+3)/4);
+            for (int angle=0;angle<180;++angle) {
+                scene->mat=view(angle);
+                if (angle%3==0) scene->mat.m[3][2]=0.125f;
+                ProjectScalar(*scene,scalar,0,1);
+                const unsigned slices=1+angle%5;
+                size_t offset=0;
+                uint64_t pixels=0;
+                for (unsigned i=0;i<slices;++i) {
+                    ProjectGeometry(*scene,part,i,slices);
+                    assert(offset+part.tris.size()<=scalar.tris.size());
+                    if (!part.tris.empty())
+                        assert(!std::memcmp(scalar.tris.data()+offset,part.tris.data(),
+                                            part.tris.size()*sizeof(ScreenTri)));
+                    pixels+=part.pixels;
+                    offset+=part.tris.size();
+                }
+                assert(offset==scalar.tris.size() && pixels==scalar.pixels);
+            }
+        }
+    }
+    scene->blocks.clear();
+    ProjectGeometry(*scene,part,0,1);
+    assert(part.tris.size()==scalar.tris.size() && part.pixels==scalar.pixels);
+    puts("Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails");
+}
+
 static bool inGame;
 static unsigned pres, shadows;
 static bool isInGame(void*) { return inGame; }
@@ -419,6 +459,25 @@ int main(int argc, char** argv) {
     ClearScene();
     assert(g_hiz.loadedMap.empty());
     assert(LoadBspOccluders(argv[1]));
+    checkProjection();
+    auto invalid=view(13);
+    invalid.m[2][2]=std::numeric_limits<float>::quiet_NaN();
+    RasterizeHiZFrame(invalid);
+    assert(!g_hiz.frameValid && !g_camClipRowValid);
+    invalid.m[2][2]=std::numeric_limits<float>::infinity();
+    assert(!ValidProjection(invalid));
+    g_cfg.enable_hiz_occlusion=false;
+    g_hiz.invW[0]=7.f;
+    RasterizeHiZFrame(view(0));
+    assert(g_hiz.frameValid && !g_hiz.hasRasterMat && g_hiz.invW[0]==7.f);
+    g_cfg.enable_hiz_occlusion=true;
+    RasterizeHiZFrame(view(0));
+    assert(g_hiz.frameValid && g_hiz.hasRasterMat && g_hiz.invW[0]!=7.f);
+    for (auto token : {"GLASS","wIndOw","bArS","alpha","FOG","GRAte","SKY","leaves","BUSH","mirror"})
+        assert(!IsMaterialConservativeOpaque(std::string("walls/")+token+"/test"));
+    assert(IsMaterialConservativeOpaque("brick/metal_solid"));
+    assert(!IsMaterialConservativeOpaque(""));
+    assert(!IsMaterialConservativeOpaque(std::string(1025,'x')));
     unsigned workers = argc > 2 ? unsigned(atoi(argv[2])) : 4;
     if (workers>4) return 3;
     // Optional inter-frame delay, worker mask and caller mask for testing

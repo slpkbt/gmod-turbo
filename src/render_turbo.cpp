@@ -4,6 +4,8 @@
 
 #include <atomic>
 #include <algorithm>
+#include <array>
+#include <bit>
 #include <cmath>
 #include <condition_variable>
 #include <cstring>
@@ -36,6 +38,15 @@ struct Matrix3x4 {
 struct VMatrix {
     float m[4][4];
 };
+
+// Invalid or numerically unstable views must never reach integer raster
+// coordinates. Unsupported projections fall back to the native draw path.
+static bool ValidProjection(const VMatrix& matrix) {
+    for (const auto& row : matrix.m)
+        for (float v : row)
+            if (!(std::abs(v)<=1.0e8f)) return false;
+    return true;
+}
 
 // ---------------------------------------------------------------------------
 // RTTI VTable Discovery (supports primary voff=0 and secondary MI vtables!)
@@ -489,6 +500,12 @@ struct OccluderTri {
     float area;
 };
 
+// Transpose four adjacent BSP triangles once per map. Unused lanes in
+// the last block are masked out. No game pointers cross a worker boundary.
+struct alignas(16) TriangleBlock {
+    __m128 x[3], y[3], z[3];
+};
+
 struct ScreenTri {
     float x0, y0, iw0;
     float x1, y1, iw1;
@@ -501,6 +518,27 @@ struct ScreenTri {
 struct HiZState {
     std::string              loadedMap;
     std::vector<OccluderTri> tris;
+    std::vector<TriangleBlock> blocks;
+    void packTriangles() {
+        blocks.clear();
+        if (tris.empty()) return;
+        try { blocks.resize((tris.size()+3)/4); }
+        catch (const std::bad_alloc&) { return; }
+        for (size_t i=0;i<blocks.size();++i) {
+            auto& block = blocks[i];
+            auto get = [&](size_t j) -> const OccluderTri& {
+                return tris[std::min(4*i+j,tris.size()-1)];
+            };
+            auto pack = [&](int k,Vec3 a,Vec3 b,Vec3 c,Vec3 d) {
+                block.x[k]=_mm_setr_ps(a.x,b.x,c.x,d.x);
+                block.y[k]=_mm_setr_ps(a.y,b.y,c.y,d.y);
+                block.z[k]=_mm_setr_ps(a.z,b.z,c.z,d.z);
+            };
+            pack(0,get(0).v0,get(1).v0,get(2).v0,get(3).v0);
+            pack(1,get(0).v1,get(1).v1,get(2).v1,get(3).v1);
+            pack(2,get(0).v2,get(1).v2,get(2).v2,get(3).v2);
+        }
+    }
     int                      w = 160;
     int                      h = 92;
     int                      mipW = 40;
@@ -556,28 +594,36 @@ using FnFS_Open  = void* (*)(void* baseFs, const char* name, const char* opts, c
 using FnFS_Close = void  (*)(void* baseFs, void* handle);
 using FnFS_Seek  = void  (*)(void* baseFs, void* handle, int pos, int seekType);
 
-static bool ContainsIgnoreCase(std::string_view hay, const char* needle) {
-    size_t nlen = std::strlen(needle);
-    if (hay.size() < nlen) return false;
-    for (size_t i = 0; i + nlen <= hay.size(); ++i) {
-        bool ok = true;
-        for (size_t j = 0; j < nlen; ++j) {
-            if (std::tolower(static_cast<unsigned char>(hay[i + j])) != needle[j]) { ok = false; break; }
-        }
-        if (ok) return true;
-    }
-    return false;
-}
-
 static bool IsMaterialConservativeOpaque(std::string_view mat) {
-    static const char* kBadTokens[] = {
+    // Material tokens are ASCII. Fold a name once, then restrict comparisons
+    // at each position to tokens starting with the current character.
+    static constexpr std::string_view tokens[] = {
         "glass", "window", "grate", "fence", "chain", "wire", "bars",
         "water", "nodraw", "clip", "invis", "trans", "decal", "sky",
         "tool", "trigger", "fog", "hint", "skip", "portal", "mirror",
         "foliage", "leaf", "leaves", "bush", "tree", "alpha", "mesh"
     };
-    for (const char* tok : kBadTokens) {
-        if (ContainsIgnoreCase(mat, tok)) return false;
+    static_assert(std::size(tokens)<=32);
+    static constexpr auto heads = [] {
+        std::array<uint32_t,256> result{};
+        for (unsigned i=0; i<std::size(tokens); ++i)
+            result[unsigned(tokens[i].front())] |= uint32_t(1)<<i;
+        return result;
+    }();
+    char lower[1024];
+    if (mat.empty() || mat.size()>sizeof(lower)) return false;
+    for (size_t i=0;i<mat.size();++i) {
+        const auto c=mat[i];
+        lower[i] = (c>='A' && c<='Z') ? char(c+('a'-'A')) : c;
+    }
+    std::string_view name(lower,mat.size());
+    while (!name.empty()) {
+        auto bits=heads[static_cast<unsigned char>(name.front())];
+        while (bits) {
+            if (name.starts_with(tokens[std::countr_zero(bits)])) return false;
+            bits &= bits-1;
+        }
+        name.remove_prefix(1);
     }
     return true;
 }
@@ -610,6 +656,7 @@ static std::vector<uint8_t> ClassifyMaterials(const std::vector<int32_t>& offset
 static bool LoadBspOccluders(const char* levelName) {
     ++g_mapGeneration;
     g_hiz.tris.clear();
+    g_hiz.blocks.clear();
     g_hiz.mapLoaded    = false;
     g_hiz.frameValid   = false;
     g_hiz.hasRasterMat = false;
@@ -688,9 +735,12 @@ static bool LoadBspOccluders(const char* levelName) {
     const bool parallel = g_cfg.parallel_scene && frame::mode();
     const auto opaque = ClassifyMaterials(strTable, strData, parallel);
     std::vector<OccluderTri> ranges[5];
+    bool failed[5]{};
     RunMapTask(parallel && faceCount >= 2048, [&](unsigned slice, unsigned total) {
         auto& candidates = ranges[slice];
-        candidates.reserve(4096/total);
+        // A worker must never throw through its thread entry point.
+        try { candidates.reserve(4096/total); }
+        catch (const std::bad_alloc&) { failed[slice]=true; return; }
         const size_t begin = firstFace + faceCount*slice/total;
         const size_t end = firstFace + faceCount*(slice+1)/total;
         for (size_t fi = begin; fi < end; ++fi) {
@@ -741,12 +791,19 @@ static bool LoadBspOccluders(const char* levelName) {
                 poly[i].z = poly[i].z * 0.96f + cen.z * 0.04f;
             }
 
-            // Fan triangulate convex BSP face
-            for (int i = 1; i + 1 < polyN; ++i) {
-                candidates.push_back(OccluderTri{ poly[0], poly[i], poly[i + 1], f.area });
+            // Bound temporary geometry on unusually large maps. A skipped
+            // map falls back to Source, never a partial depth buffer.
+            if (candidates.size()+size_t(polyN-2)>262144) {
+                failed[slice]=true;
+                return;
             }
+            try {
+                for (int i=1; i+1<polyN; ++i)
+                    candidates.push_back({poly[0],poly[i],poly[i+1],f.area});
+            } catch (const std::bad_alloc&) { failed[slice]=true; return; }
         }
     });
+    for (bool error:failed) if (error) return false;
     // Concatenate in original face order before nth_element. Equal-area
     // triangles must receive the same tie breaking as in the serial path.
     size_t count = 0;
@@ -764,7 +821,9 @@ static bool LoadBspOccluders(const char* levelName) {
         candidates.resize(maxTris);
     }
 
-    g_hiz.tris      = std::move(candidates);
+    // Reuse only the retained geometry, not the whole BSP scratch capacity.
+    g_hiz.tris.assign(candidates.begin(),candidates.end());
+    g_hiz.packTriangles();
     g_hiz.mapLoaded = !g_hiz.tris.empty();
     g_stats.hiz_occluder_tris.store(g_hiz.tris.size(), std::memory_order_relaxed);
     TurboLog("HiZ v6.0: Loaded %zu solid worldspawn/func_detail occluder tris (%dx%d + %dx%d MinZ mip, %s, workers=%u) from %s",
@@ -841,11 +900,13 @@ static bool ProjectModelBox(const Vec3& org, const Vec3& bmin, const Vec3& bmax,
     const int W    = view.w;
     const int H    = view.h;
 
-    int ix0 = std::max(0, static_cast<int>(std::floor(minSX)));
-    int ix1 = std::min(W - 1, static_cast<int>(std::ceil(maxSX)));
-    int iy0 = std::max(0, static_cast<int>(std::floor(minSY)));
-    int iy1 = std::min(H - 1, static_cast<int>(std::ceil(maxSY)));
-    if (ix0 > ix1 || iy0 > iy1) return false; // Completely off-screen (Source frustum handles it)
+    // Clip before converting. A large projected coordinate can exceed int
+    // even when the clipped rectangle itself lies inside the viewport.
+    if (!(minSX<W && minSY<H && maxSX>-1 && maxSY>-1 &&
+          minSX<=maxSX && minSY<=maxSY)) return false;
+    const int ix0=int(std::max(0.0f,minSX)), iy0=int(std::max(0.0f,minSY));
+    const int ix1=int(std::ceil(std::min(float(W-1),maxSX)));
+    const int iy1=int(std::ceil(std::min(float(H-1),maxSY)));
 
     // Require solid wall to be strictly >= 3% closer across EVERY covered Hi-Z cell
     const float thresholdInvW = maxBoxInvW * 1.03f;
@@ -981,7 +1042,7 @@ static void ProjectPropSlice(unsigned slice, unsigned count) {
     }
 }
 
-static void ProjectGeometry(const HiZState& view, ProjectedRange& range, unsigned slice, unsigned count) {
+static void ProjectScalar(const HiZState& view, ProjectedRange& range, unsigned slice, unsigned count) {
     const VMatrix& mat = view.mat;
     const size_t begin = view.tris.size() * slice / count;
     const size_t end = view.tris.size() * (slice + 1) / count;
@@ -1004,10 +1065,13 @@ static void ProjectGeometry(const HiZState& view, ProjectedRange& range, unsigne
             std::swap(x1, x2); std::swap(y1, y2); std::swap(iw1, iw2);
             area = -area;
         }
-        int minX = std::max(0, static_cast<int>(std::ceil(std::min({ x0, x1, x2 }))));
-        int maxX = std::min(maxWm1, static_cast<int>(std::floor(std::max({ x0, x1, x2 }))));
-        int minY = std::max(0, static_cast<int>(std::ceil(std::min({ y0, y1, y2 }))));
-        int maxY = std::min(maxHm1, static_cast<int>(std::floor(std::max({ y0, y1, y2 }))));
+        const float left=std::max(0.0f,std::min({x0,x1,x2}));
+        const float right=std::min(float(maxWm1),std::max({x0,x1,x2}));
+        const float top=std::max(0.0f,std::min({y0,y1,y2}));
+        const float bottom=std::min(float(maxHm1),std::max({y0,y1,y2}));
+        if (!(left<=right && top<=bottom)) continue;
+        const int minX=int(std::ceil(left)),maxX=int(right);
+        const int minY=int(std::ceil(top)),maxY=int(bottom);
         if (minX > maxX || minY > maxY) continue;
 
         ScreenTri st;
@@ -1024,6 +1088,68 @@ static void ProjectGeometry(const HiZState& view, ProjectedRange& range, unsigne
         pixels += uint64_t(maxX-minX+1) * (maxY-minY+1);
     }
     range.pixels = pixels;
+}
+
+// Four triangles at a time, preserving the scalar order of operations.
+// Do not use reciprocal approximations or FMA here. Subpixel differences
+// change edge coverage when a projected vertex lands on a pixel boundary.
+static void ProjectGeometry(const HiZState& view, ProjectedRange& range, unsigned slice, unsigned count) {
+    if (view.blocks.empty()) return ProjectScalar(view,range,slice,count);
+    const size_t begin = view.blocks.size()*slice/count;
+    const size_t end = view.blocks.size()*(slice+1)/count;
+    auto& out=range.tris;
+    out.clear();
+    out.reserve(4*(end-begin));
+    uint64_t pixels=0;
+    const auto zero=_mm_setzero_ps(), one=_mm_set1_ps(1), half=_mm_set1_ps(0.5f);
+    const auto width=_mm_set1_ps(float(view.w)), height=_mm_set1_ps(float(view.h));
+    const auto limitX=_mm_sub_ps(width,one), limitY=_mm_sub_ps(height,one);
+    auto dot = [&](const TriangleBlock& block,int vertex,int row) {
+        const auto* m=view.mat.m[row];
+        const auto xy=_mm_add_ps(_mm_mul_ps(block.x[vertex],_mm_set1_ps(m[0])),
+                                 _mm_mul_ps(block.y[vertex],_mm_set1_ps(m[1])));
+        return _mm_add_ps(_mm_add_ps(xy,_mm_mul_ps(block.z[vertex],_mm_set1_ps(m[2]))),_mm_set1_ps(m[3]));
+    };
+    auto min3=[](__m128 a,__m128 b,__m128 c) {return _mm_min_ps(_mm_min_ps(a,b),c);};
+    auto max3=[](__m128 a,__m128 b,__m128 c) {return _mm_max_ps(_mm_max_ps(a,b),c);};
+    for (size_t i=begin; i<end; ++i) {
+        const auto& block=view.blocks[i];
+        const __m128 w[3]={dot(block,0,3),dot(block,1,3),dot(block,2,3)};
+        auto valid = _mm_cmpgt_ps(min3(w[0],w[1],w[2]),_mm_set1_ps(12));
+        if (!_mm_movemask_ps(valid)) continue;
+        __m128 iw[3], x[3], y[3];
+        for (int k=0;k<3;++k) {
+            iw[k]=_mm_div_ps(one,_mm_max_ps(w[k],one));
+            x[k]=_mm_mul_ps(width,_mm_add_ps(_mm_mul_ps(_mm_mul_ps(dot(block,k,0),iw[k]),half),half));
+            y[k]=_mm_mul_ps(height,_mm_sub_ps(half,_mm_mul_ps(_mm_mul_ps(dot(block,k,1),iw[k]),half)));
+        }
+        const auto x0=_mm_max_ps(min3(x[0],x[1],x[2]),zero);
+        const auto x1=_mm_min_ps(max3(x[0],x[1],x[2]),limitX);
+        const auto y0=_mm_max_ps(min3(y[0],y[1],y[2]),zero);
+        const auto y1=_mm_min_ps(max3(y[0],y[1],y[2]),limitY);
+        valid=_mm_and_ps(valid,_mm_and_ps(_mm_cmple_ps(x0,x1),_mm_cmple_ps(y0,y1)));
+        if (!_mm_movemask_ps(valid)) continue;
+        const auto area=_mm_sub_ps(_mm_mul_ps(_mm_sub_ps(x[2],x[0]),_mm_sub_ps(y[1],y[0])),
+                                   _mm_mul_ps(_mm_sub_ps(y[2],y[0]),_mm_sub_ps(x[1],x[0])));
+        const auto magnitude=_mm_andnot_ps(_mm_set1_ps(-0.0f),area);
+        valid=_mm_and_ps(valid,_mm_cmpge_ps(magnitude,_mm_set1_ps(6)));
+        int lanes=_mm_movemask_ps(valid);
+        if (!lanes) continue;
+        if (i*4+4>view.tris.size()) lanes &= (1<<(view.tris.size()-i*4))-1;
+        while (lanes) {
+            const int j=std::countr_zero(unsigned(lanes));
+            lanes &= lanes-1;
+            const int minX=int(x0[j])+(float(int(x0[j]))<x0[j]), maxX=int(x1[j]);
+            const int minY=int(y0[j])+(float(int(y0[j]))<y0[j]), maxY=int(y1[j]);
+            if (minX>maxX || minY>maxY) continue;
+            const int a=area[j]<0 ? 2 : 1, b=3-a;
+            out.push_back({x[0][j],y[0][j],iw[0][j], x[a][j],y[a][j],iw[a][j], x[b][j],y[b][j],iw[b][j],
+                           1.0f/magnitude[j], y[b][j]-y[a][j],x[a][j]-x[b][j], y[0][j]-y[b][j],x[b][j]-x[0][j],
+                           y[a][j]-y[0][j],x[0][j]-x[a][j],minX,maxX,minY,maxY});
+            pixels+=uint64_t(maxX-minX+1)*(maxY-minY+1);
+        }
+    }
+    range.pixels=pixels;
 }
 
 static void ProjectSlice(unsigned slice, unsigned count) {
@@ -1131,12 +1257,11 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binn
                 __m256 m1 = _mm256_cmp_ps(vw1, vZero, _CMP_GE_OQ);
                 __m256 m2 = _mm256_cmp_ps(vw2, vZero, _CMP_GE_OQ);
                 __m256 m  = _mm256_and_ps(_mm256_and_ps(m0, m1), m2);
-                if (_mm256_movemask_ps(m) != 0) {
-                    __m256 iw  = _mm256_fmadd_ps(vw0, vIw0, _mm256_fmadd_ps(vw1, vIw1, _mm256_mul_ps(vw2, vIw2)));
-                    __m256 cur = _mm256_loadu_ps(row + px);
-                    __m256 mx  = _mm256_max_ps(cur, iw);
-                    _mm256_storeu_ps(row + px, _mm256_blendv_ps(cur, mx, m));
-                }
+                __m256 iw  = _mm256_fmadd_ps(vw0, vIw0, _mm256_fmadd_ps(vw1, vIw1, _mm256_mul_ps(vw2, vIw2)));
+                __m256 cur = _mm256_loadu_ps(row + px);
+                // Depth starts at zero and only increases. A masked
+                // zero is an identity for max, avoiding a second blend.
+                _mm256_storeu_ps(row + px, _mm256_max_ps(cur,_mm256_and_ps(m,iw)));
                 vw0 = _mm256_add_ps(vw0, vDx08);
                 vw1 = _mm256_add_ps(vw1, vDx18);
                 vw2 = _mm256_add_ps(vw2, vDx28);
@@ -1147,10 +1272,9 @@ static void RasterizeBand_AVX2(int bandY0, int bandY1, unsigned slice, bool binn
                 float w1 = rowW1 + t.dx1 * step;
                 float w2 = rowW2 + t.dx2 * step;
                 for (; px <= t.maxX; ++px) {
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                        float iw = (w0 * t.iw0 + w1 * t.iw1 + w2 * t.iw2) * t.invArea;
-                        if (iw > row[px]) row[px] = iw;
-                    }
+                    const bool inside = (w0>=0.0f) & (w1>=0.0f) & (w2>=0.0f);
+                    const float iw = (w0 * t.iw0 + w1 * t.iw1 + w2 * t.iw2) * t.invArea;
+                    row[px] = std::max(row[px],inside ? iw : 0.0f);
                     w0 += t.dx0; w1 += t.dx1; w2 += t.dx2;
                 }
             }
@@ -1216,13 +1340,9 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binn
 
             for (; px + 3 <= t.maxX; px += 4) {
                 __m128 m = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(vw0, vZero), _mm_cmpge_ps(vw1, vZero)), _mm_cmpge_ps(vw2, vZero));
-                if (_mm_movemask_ps(m) != 0) {
-                    __m128 iw  = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vw0, vIw0), _mm_mul_ps(vw1, vIw1)), _mm_mul_ps(vw2, vIw2));
-                    __m128 cur = _mm_loadu_ps(row + px);
-                    __m128 mx  = _mm_max_ps(cur, iw);
-                    __m128 res = _mm_or_ps(_mm_and_ps(m, mx), _mm_andnot_ps(m, cur));
-                    _mm_storeu_ps(row + px, res);
-                }
+                __m128 iw  = _mm_add_ps(_mm_add_ps(_mm_mul_ps(vw0, vIw0), _mm_mul_ps(vw1, vIw1)), _mm_mul_ps(vw2, vIw2));
+                __m128 cur = _mm_loadu_ps(row + px);
+                _mm_storeu_ps(row + px, _mm_max_ps(cur,_mm_and_ps(m,iw)));
                 vw0 = _mm_add_ps(vw0, vDx04);
                 vw1 = _mm_add_ps(vw1, vDx14);
                 vw2 = _mm_add_ps(vw2, vDx24);
@@ -1233,10 +1353,9 @@ static void RasterizeBand_SSE2(int bandY0, int bandY1, unsigned slice, bool binn
                 float w1 = rowW1 + t.dx1 * step;
                 float w2 = rowW2 + t.dx2 * step;
                 for (; px <= t.maxX; ++px) {
-                    if (w0 >= 0.0f && w1 >= 0.0f && w2 >= 0.0f) {
-                        float iw = (w0 * t.iw0 + w1 * t.iw1 + w2 * t.iw2) * t.invArea;
-                        if (iw > row[px]) row[px] = iw;
-                    }
+                    const bool inside = (w0>=0.0f) & (w1>=0.0f) & (w2>=0.0f);
+                    const float iw = (w0 * t.iw0 + w1 * t.iw1 + w2 * t.iw2) * t.invArea;
+                    row[px] = std::max(row[px],inside ? iw : 0.0f);
                     w0 += t.dx0; w1 += t.dx1; w2 += t.dx2;
                 }
             }
@@ -1260,16 +1379,18 @@ static void BuildMipBand(int bandY0, int bandY1, HiZState& view=g_hiz) {
         const float* r2 = view.invW + (my * 4 + 2) * W;
         const float* r3 = view.invW + (my * 4 + 3) * W;
         float* dst = view.mipMin + my * mipW;
-        for (int mx = 0; mx < mipW; ++mx) {
-            int bx = mx << 2;
-            __m128 m01 = _mm_min_ps(_mm_loadu_ps(r0 + bx), _mm_loadu_ps(r1 + bx));
-            __m128 m23 = _mm_min_ps(_mm_loadu_ps(r2 + bx), _mm_loadu_ps(r3 + bx));
-            __m128 v   = _mm_min_ps(m01, m23);
-            __m128 sh1 = _mm_shuffle_ps(v, v, _MM_SHUFFLE(2, 3, 0, 1));
-            v = _mm_min_ps(v, sh1);
-            __m128 sh2 = _mm_shuffle_ps(v, v, _MM_SHUFFLE(1, 0, 3, 2));
-            v = _mm_min_ps(v, sh2);
-            dst[mx] = _mm_cvtss_f32(v);
+        // Both supported mip widths are multiples of four. Reduce four
+        // blocks side by side and write one contiguous 16-byte result.
+        auto vertical = [&](int x) {
+            const auto a=_mm_min_ps(_mm_loadu_ps(r0+x),_mm_loadu_ps(r1+x));
+            const auto b=_mm_min_ps(_mm_loadu_ps(r2+x),_mm_loadu_ps(r3+x));
+            return _mm_min_ps(a,b);
+        };
+        for (int mx = 0; mx < mipW; mx+=4) {
+            const int x=mx*4;
+            auto a=vertical(x), b=vertical(x+4), c=vertical(x+8), d=vertical(x+12);
+            _MM_TRANSPOSE4_PS(a,b,c,d);
+            _mm_storeu_ps(dst+mx,_mm_min_ps(_mm_min_ps(a,b),_mm_min_ps(c,d)));
         }
     }
 }
@@ -1584,6 +1705,11 @@ static void RunMapTask(bool parallel, const Task& task) {
 
 static void RasterizeHiZFrame(const VMatrix& mat) {
     const auto& cfg = g_cfg;
+    if (!ValidProjection(mat)) {
+        g_hiz.frameValid=false;
+        g_camClipRowValid.store(false,std::memory_order_relaxed);
+        return;
+    }
     g_hiz.mat = mat;
     g_camClipRowW[0] = mat.m[3][0];
     g_camClipRowW[1] = mat.m[3][1];
@@ -1664,8 +1790,7 @@ static void RasterizeHiZFrame(const VMatrix& mat) {
         if (bandStart) policy.record(extra, frame::now()-bandStart);
     } else {
         g_hiz.hasRasterMat = false;
-        std::memset(g_hiz.invW, 0, size_t(g_hiz.w) * size_t(g_hiz.h) * sizeof(float));
-        std::memset(g_hiz.mipMin, 0, size_t(g_hiz.mipW) * size_t(g_hiz.mipH) * sizeof(float));
+        // Bounds-only views never read depth. Leave the inactive buffers untouched.
     }
     g_hiz.frameValid = true;
 }
@@ -1711,7 +1836,7 @@ static bool IsEntityOccludedByHiZ(void* renderable, bool allowSmallCull, bool& o
         outSmallCulled = true;
         return true;
     }
-    if (!cfg.enable_hiz_occlusion || !g_hiz.mapLoaded) return false;
+    if (!cfg.enable_hiz_occlusion || !g_hiz.mapLoaded || !g_hiz.hasRasterMat) return false;
 
     // Require valid non-degenerate bounds so custom Lua entities with empty bounds are NEVER falsely culled
     if (!allowSmallCull && (bmax.x - bmin.x) <= 1.0f && (bmax.y - bmin.y) <= 1.0f && (bmax.z - bmin.z) <= 1.0f) {
@@ -1844,7 +1969,7 @@ static void Hook_DrawStaticProps(void* self, void** pProps, int count, bool bSha
     }
 
     uint64_t culled = 0;
-    const bool doHiZ = cfg.enable_hiz_occlusion && g_hiz.mapLoaded;
+    const bool doHiZ = cfg.enable_hiz_occlusion && g_hiz.mapLoaded && g_hiz.hasRasterMat;
     const bool prepare = cfg.parallel_scene && frame::mode();
     // Only replace the native array builder, never the model renderer.
     // Validate the full batch before publishing any work to the pool.
@@ -2016,7 +2141,7 @@ static int Hook_ParticleDrawModel(void* renderable, int flags) {
                             cull = true;
                         }
                     }
-                    if (!cull && cfg.enable_hiz_occlusion && g_hiz.mapLoaded &&
+                    if (!cull && cfg.enable_hiz_occlusion && g_hiz.mapLoaded && g_hiz.hasRasterMat &&
                         IsRenderableOccludedByHiZ_Inner(org, bmin, bmax, distSq)) {
                         cull = true;
                     }
@@ -2393,6 +2518,7 @@ static void ClearScene() {
         g_hiz.loadedMap.clear();
         g_hiz.hasRasterMat = g_hiz.mapLoaded = false;
         g_hiz.tris.clear();
+        g_hiz.blocks.clear();
         g_stats.hiz_occluder_tris.store(0, std::memory_order_relaxed);
         ++g_mapGeneration;
     }
@@ -2449,7 +2575,11 @@ static void Hook_ShadowPreRender(void* self) {
                 g_propModels.clear();
                 g_projectionPolicy = {};
                 for (auto& policy : g_bandPolicy) policy = {};
-                LoadBspOccluders(lvl);
+                try { LoadBspOccluders(lvl); }
+                catch (const std::bad_alloc&) {
+                    g_hiz.mapLoaded=false;
+                    TurboLog("RenderTurbo: BSP preparation ran out of memory, skipping visibility.");
+                }
             }
         }
         g_hiz.frameValid  = false;
