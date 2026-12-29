@@ -13,6 +13,26 @@ function Assert-Rejected([scriptblock]$Run, $Pattern) {
 }
 function Get-Sum($Path) { (Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash }
 
+function Assert-FreshPreset($Path, $Preset, $Scene, $Throttle) {
+    # Effective F11 settings after loading Quality and selecting this preset.
+    $values = @{}
+    foreach ($line in [IO.File]::ReadAllLines($Path)) {
+        if ($line -match '^\[(.+)\]$') { $section = $Matches[1] }
+        elseif ($line -match '^(\w+)=(.+)$') { $values.Add("$section.$($Matches[1])", $Matches[2]) }
+    }
+    Assert-True ($values['General.Preset'] -ceq $Preset) "$Preset name"
+    foreach ($key in 'NativePropCommands','ParallelScene','EnableHiZOcclusion','EnableStaticPropCull') {
+        Assert-True ($values["DeepTurbo.$key"] -eq "$Scene") "$Preset $key"
+    }
+    foreach ($key in 'EnableBoneCache','EnableParticleCull','EnableInterpThrottle') {
+        Assert-True ($values["DeepTurbo.$key"] -eq "$Throttle") "$Preset $key"
+    }
+    foreach ($key in 'DeepTurbo.EnableSmartShadows','DeepTurbo.EnableHudRtCache','DeepTurbo.SkipSkyboxLuaPass',
+                     'Engine.Disable3DSky','FastBoot.SkipStartupWorkshop','FastJoin.SkipRemoteLoadingURL','FastJoin.SkipFastDLSounds') {
+        Assert-True ($values[$key] -eq '0') "$Preset $key"
+    }
+}
+
 $archive = (Get-Item -LiteralPath "$OutRoot\GModTurbo-x64.zip").FullName
 $root = [IO.Path]::GetFullPath("$PSScriptRoot\..\dist\packaging")
 $work = "$root\$([guid]::NewGuid().ToString('N').Substring(0,10))"
@@ -59,6 +79,10 @@ try {
 [General]
 Preset=MaxFPS ; keep this
 Unknown=42
+[DeepTurbo]
+EnableBoneCache=0
+EnableSmartShadows=1
+ParallelScene=0
 [ThirdParty]
 Preset=Original
 "@
@@ -97,6 +121,7 @@ Preset=Original
     & $remove -GModPath $game -Rollback
     Assert-True ((Get-Sum $ini) -eq $settings) 'journal recovery'
     & $install -GModPath $game -Preset Balanced
+    Assert-True ([IO.File]::ReadAllText($ini) -ceq $custom.Replace('MaxFPS','Balanced')) 'update keeps all tuning'
     & $remove -GModPath $game -Rollback
     Assert-True ((Get-Sum $ini) -eq $settings -and (Get-Sum "$bin\d3d9.dll") -eq $dll) 'one-step rollback'
     [IO.File]::WriteAllText("$bin\d3d9.dll",'external mod')
@@ -144,6 +169,12 @@ Preset=Original
     Assert-True ([IO.File]::ReadAllText($ini) -match 'Preset=Quality') 'clean defaults'
     & $remove -GModPath $game
     Assert-True (-not [IO.File]::Exists($ini) -and -not [IO.File]::Exists("$bin\d3d9.dll")) 'remove new install'
+    foreach ($case in @('Balanced',1,0), @('Performance',1,1), @('Quality',0,0), @('Custom',0,0), @('MaxFPS',1,1), @('Extreme',1,1)) {
+        & $install -GModPath $game -Preset $case[0]
+        Assert-FreshPreset $ini $case[0] $case[1] $case[2]
+        & $remove -GModPath $game
+        Assert-True (-not [IO.File]::Exists($ini)) "remove $($case[0])"
+    }
     Assert-Rejected { & $remove -GModPath $game } 'No managed'
     Write-Host 'PASS ZIP, payload, update, locks, backups, presets, rollback, uninstall, simulated web download'
 } finally {

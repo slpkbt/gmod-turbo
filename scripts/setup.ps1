@@ -56,6 +56,39 @@ function Assert-TurboPayload($Dir) {
     }
 }
 
+function Initialize-TurboPreset($Path, $Preset) {
+    # Only for the verified package template. Mirror normalize(Quality) then
+    # TurboSelectPreset in src/config.cpp, including the legacy preset names.
+    $fast = [int]($Preset -in 'Performance','MaxFPS','Extreme')
+    $scene = [int]($fast -or $Preset -eq 'Balanced')
+    $values = @{
+        'General.Preset' = $Preset
+        'DeepTurbo.NativePropCommands' = $scene
+        'DeepTurbo.ParallelScene' = $scene
+        'DeepTurbo.EnableHiZOcclusion' = $scene
+        'DeepTurbo.EnableStaticPropCull' = $scene
+        'DeepTurbo.EnableBoneCache' = $fast
+        'DeepTurbo.EnableParticleCull' = $fast
+        'DeepTurbo.EnableInterpThrottle' = $fast
+        'DeepTurbo.EnableSmartShadows' = 0
+        'DeepTurbo.EnableHudRtCache' = 0
+        'DeepTurbo.SkipSkyboxLuaPass' = 0
+        'Engine.Disable3DSky' = 0
+        'FastBoot.SkipStartupWorkshop' = 0
+        'FastJoin.SkipRemoteLoadingURL' = 0
+        'FastJoin.SkipFastDLSounds' = 0
+    }
+    $lines = [IO.File]::ReadAllLines($Path)
+    for ($i = 0; $i -lt $lines.Length; $i++) {
+        if ($lines[$i] -match '^\[(.+)\]$') { $section = $Matches[1] }
+        elseif ($lines[$i] -match '^(\w+)=') {
+            $key = "$section.$($Matches[1])"
+            if ($values.ContainsKey($key)) { $lines[$i] = $Matches[1] + '=' + $values[$key] }
+        }
+    }
+    [IO.File]::WriteAllLines($Path, $lines)
+}
+
 function Set-TurboPreset($Path, $Preset) {
     # Round-trip every byte, including the BOM and comments in older code pages.
     $encoding = [Text.Encoding]::GetEncoding(28591)
@@ -209,7 +242,10 @@ function Invoke-TurboSetup($Game, $Action, $Preset) {
                 if ($name -in $configs -and $before.$name -ne '-') { $from = $target }
                 [IO.File]::Copy("$from\$name","$source\$name")
             }
-            if ($Preset) { Set-TurboPreset "$source\gmod_turbo.ini" $Preset }
+            if ($Preset) {
+                if ($before.'gmod_turbo.ini' -eq '-') { Initialize-TurboPreset "$source\gmod_turbo.ini" $Preset }
+                else { Set-TurboPreset "$source\gmod_turbo.ini" $Preset }
+            }
             $after = Get-TurboFiles $source
             $history += $snapshot
         } else {
