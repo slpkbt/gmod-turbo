@@ -33,7 +33,7 @@ def main():
                 folder=args.out/name
                 if not folder.exists():
                     cmd=[sys.executable,'-X','utf8',exe,args.game,folder,variant,
-                         '--mode','darkrp' if scene=='darkrp' else 'sandbox',
+                         '--warm-backend','--mode','darkrp' if scene=='darkrp' else 'sandbox',
                          '--scene','empty' if scene in ('darkrp','qhd') else scene,
                          '--duration',str(args.duration),'--warm',str(args.warm),'--order',str(order)]
                     if variant!='stock':cmd.extend(['--package',pkgs[variant]])

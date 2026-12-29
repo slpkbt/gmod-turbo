@@ -48,6 +48,15 @@ def run(args):
     targets.extend([data/'turbo7scene.jpg',data/'turbo7abort.txt',data/'turbo7first.txt',data/'turbo7again.txt',dll/'gmod_turbo.profile.ini'])
     screenshots=['lab-overview-ru.png','lab-overview-en.png','lab-loading-ru.png']
     targets.extend([dll/f for f in screenshots])
+    # Both versions ship the very same DXVK image. Keep its file identity
+    # between runs. Rewriting the 64-bit backend payload on every
+    # launch measured cold file-open latency, not a normal repeat start.
+    parked=root/'bench_archive/dxvk-inactive.dll'
+    if args.warm_backend and not args.installed:
+        active=dll/'d3d9_dxvk.dll'
+        if active.exists():
+            if parked.exists(): raise ValueError('Ambiguous lab DXVK state')
+            active.rename(parked)
     for f in targets:
         if f.exists(): f.rename(private/f.name)
     # A missing config lets the game import a stale Steam Cloud config on startup.
@@ -69,7 +78,10 @@ def run(args):
     elif args.variant!='stock':
         src=args.package/'bin/win64'
         for f in ('d3d9.dll','dxvk.conf','d3d9_dxvk.dll'):
-            if not args.reuse: shutil.copyfile(src/f,dll/f)
+            if args.warm_backend and f=='d3d9_dxvk.dll' and parked.exists():
+                if sha(parked)!=sha(src/f): raise ValueError('Inconsistent DXVK package')
+                parked.rename(dll/f)
+            elif not args.reuse: shutil.copyfile(src/f,dll/f)
         meta["reused"]=args.reuse
         ini=(src/'gmod_turbo.ini').read_text(encoding='utf-8-sig')
         for k,v in {'BorderlessFullscreen':0,'PrewarmOnBoot':0,'EnableServerBrowserTurbo':0,'SkipStartupWorkshop':0,'EnableFastQuit':0,'FpsMax':0,'EnableHotkeys':0}.items():
@@ -81,6 +93,7 @@ def run(args):
         (dll/'gmod_turbo.ini').write_text(ini,encoding='utf8')
         meta['dll']=sha(dll/'d3d9.dll')
         meta['ini']=sha(dll/'gmod_turbo.ini')
+    meta['warm_backend']=args.warm_backend
     if args.server:
         if args.mode!='sandbox': raise ValueError('Server harness runs Sandbox only')
         server=args.server.resolve()
@@ -206,6 +219,7 @@ if __name__=='__main__':
     a.add_argument('--setting',nargs=2,action='append',default=[])
     a.add_argument('--server',type=Path)
     a.add_argument('--auto-bind',action='store_true')
+    a.add_argument('--warm-backend',action='store_true')
     a.add_argument('--reuse',action='store_true')
     a.add_argument('--installed',action='store_true')
     a.add_argument('--qhd',action='store_true')

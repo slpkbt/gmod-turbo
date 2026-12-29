@@ -27,7 +27,7 @@ struct TurboConfig {
     bool frame_profile = false;
 
     // Rendering backend
-    bool use_dxvk = false; // Native D3D9 first, DXVK remains opt-in on clean installs.
+    bool use_dxvk = true; // Keep the 6.3 backend; native fallback on unsupported hardware.
     bool enable_borderless_fullscreen = true; // v4.1: Native-res borderless windowed (zero black-screen mode switch & instant Alt-Tab)
     bool enable_state_cache = true;
     bool queued_materials = true;
