@@ -69,7 +69,7 @@ struct Canvas {
         dc=CreateCompatibleDC(nullptr);
         if (!dc) { release(); return false; }
         BITMAPINFO info{};
-        info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB};
+        info.bmiHeader={sizeof(BITMAPINFOHEADER),w,-h,1,32,BI_RGB,0,0,0,0,0};
         bmp=CreateDIBSection(dc,&info,DIB_RGB_COLORS,reinterpret_cast<void**>(&data),nullptr,0);
         if (!bmp || !data) { release(); return false; }
         old=(HBITMAP)SelectObject(dc,bmp);
@@ -98,8 +98,9 @@ struct Canvas {
     }
     void copy(void* dst,int pitch) const {
         for(int y=0;y<h;++y) {
-            auto* row=reinterpret_cast<uint32_t*>(static_cast<char*>(dst)+pitch*y);
-            for(int x=0;x<w;++x) row[x]=data[y*w+x]|0xFF000000u;
+            auto* __restrict row=reinterpret_cast<uint32_t*>(static_cast<char*>(dst)+pitch*y);
+            const uint32_t* __restrict from=data+y*w;
+            for(int x=0;x<w;++x) row[x]=from[x]|0xFF000000u;
             cornerAlpha(row,y);
         }
     }

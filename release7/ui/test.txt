@@ -1,0 +1,10 @@
+Keyboard, scaled mouse, profiles, confirmation, conflict, import/export/reset, errors, locale and PCM passed
+D3D9 1920x1080 dpi 96 texture 960x648 state restore + readback passed
+D3D9 2560x1440 dpi 120 texture 1200x810 state restore + readback passed
+D3D9 3840x2160 dpi 192 texture 1920x1296 state restore + readback passed
+D3D9 1280x720 dpi 144 texture 960x648 state restore + readback passed
+D3D9 3440x1440 dpi 144 texture 1440x972 state restore + readback passed
+D3D9 1024x768 dpi 120 texture 960x648 state restore + readback passed
+40 D3D9 open/close cycles, GDI handles 4 -> 4
+Copy matrix: 1742 screens, 0 overflow, 0 compact font
+UI tests passed

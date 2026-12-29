@@ -63,7 +63,7 @@ struct Input {
         queue[w%std::size(queue)]=e;
         write.store(w+1,std::memory_order_release);
     }
-    bool message(HWND h,UINT m,WPARAM k,LPARAM l) {
+    __declspec(noinline) bool message(HWND h,UINT m,WPARAM k,LPARAM l) {
         if(m==WM_NCDESTROY) {routed.store(false);return false;}
         routed.store(true,std::memory_order_relaxed);
         if(m==WM_KILLFOCUS) {
@@ -73,7 +73,7 @@ struct Input {
             send({m,GET_WHEEL_DELTA_WPARAM(k),false,false});return true;
         }
         if(m==WM_LBUTTONDOWN || m==WM_LBUTTONDBLCLK || m==WM_LBUTTONUP) {
-            CURSORINFO ci{sizeof(ci)};
+            CURSORINFO ci{};ci.cbSize=sizeof(ci);
             if(!GetCursorInfo(&ci) || !(ci.flags&CURSOR_SHOWING)) return false;
             send({UINT(m==WM_LBUTTONUP?WM_LBUTTONUP:WM_LBUTTONDOWN),int(l),false,false});
             return true;
@@ -82,7 +82,8 @@ struct Input {
         if(m!=WM_CHAR && (k==VK_F11 || k==VK_F12 || k==VK_LWIN || k==VK_RWIN ||
             k==VK_MENU || k==VK_CONTROL || k==VK_SHIFT))return false;
         if(m==WM_KEYUP) return false; // Allow release of keys already held before F11.
-        if(m==WM_KEYDOWN && (l&(1<<30)) && k!=VK_LEFT && k!=VK_RIGHT && k!=VK_UP && k!=VK_DOWN)return true;
+        // Do not let keyboard repeat trigger synchronous INI writes every few ms.
+        if(m==WM_KEYDOWN && (l&(1<<30)) && k!=VK_UP && k!=VK_DOWN)return true;
         if(m==WM_CHAR && (k<32 && k!=VK_BACK))return true;
         if(h!=GetForegroundWindow())return false;
         send({m,int(k),GetKeyState(VK_CONTROL)<0,GetKeyState(VK_SHIFT)<0});
@@ -155,7 +156,7 @@ struct Input {
         bool relay=routed.load(std::memory_order_relaxed);
         drain(u,layout,w,height,r.right,r.bottom);
         if(!relay)fallback(u,h);
-        CURSORINFO ci{sizeof(ci)};
+        CURSORINFO ci{};ci.cbSize=sizeof(ci);
         POINT pt{};
         if(GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING) && GetCursorPos(&pt) && ScreenToClient(h,&pt)) {
             int x=layout.localX(scaled(pt.x,r.right,w)),y=layout.localY(scaled(pt.y,r.bottom,height));

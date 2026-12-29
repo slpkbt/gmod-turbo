@@ -72,6 +72,13 @@ void actions() {
     locale(false);
     auto epoch=[](){return g_configEpoch.load();};
     CHECK(!TurboMenu_IsOpen());
+    for(auto fg:{ui::text,ui::muted,ui::good,ui::warn,ui::accent,ui::error}) {
+        auto lum=[](uint32_t c) {
+            auto gamma=[](int x){float s=x/255.f;return s<=.04045f?s/12.92f:std::pow((s+.055f)/1.055f,2.4f);};
+            return .2126f*gamma(c>>16)+.7152f*gamma((c>>8)&255)+.0722f*gamma(c&255);
+        };
+        for(auto back:{ui::bg,ui::rail,ui::panel,ui::selected,ui::hover})CHECK((lum(fg)+.05f)/(lum(back)+.05f)>=4.5f);
+    }
     CHECK(!TurboMenu_Input(nullptr,WM_KEYDOWN,VK_RETURN,0));
     CHECK(!std::wcscmp(tr(L"fallback",L"",true),L"fallback"));
     CHECK(!std::strcmp(tr("fallback","",true),"fallback"));
@@ -201,6 +208,12 @@ void screens() {
     u.key(VK_RETURN);capture(c,u,history,"confirm-ru");
     u.key(VK_ESCAPE);u.go(ui::Loading);capture(c,u,history,"loading-ru");
     u.go(ui::Network);capture(c,u,history,"network-ru");
+    u.go(ui::Search);
+    for(auto ch:std::wstring(L"Кэш"))u.edit(ch);
+    capture(c,u,history,"search-ru");
+    u.go(ui::Preferences);
+    u.activate(4);capture(c,u,history,"import-ru");
+    u.finish(false);
     u.go(ui::Engine);u.move(11);capture(c,u,history,"engine-ru");
     u.go(ui::Active);capture(c,u,history,"enabled-ru");
     c.release();
@@ -216,6 +229,14 @@ unsigned measureCopy() {
         locale(ru);
         for(float scale:{.5f,.625f,.75f,.875f,1.f,1.125f,1.25f,1.375f,1.5f,1.625f,1.75f,1.875f,2.f}) {
             CHECK(c.init(scale));
+            for(auto font:c.fonts) {
+                auto prev=SelectObject(c.dc,font);
+                constexpr wchar_t chars[]=L"ЁёЯяЩщйЪъАаZz";
+                WORD glyphs[std::size(chars)-1]{};
+                CHECK(GetGlyphIndicesW(c.dc,chars,int(std::size(glyphs)),glyphs,GGI_MARK_NONEXISTING_GLYPHS)!=GDI_ERROR);
+                for(auto glyph:glyphs)CHECK(glyph!=0xFFFF);
+                SelectObject(c.dc,prev);
+            }
             auto show=[&]() {
                 ui::View{c,u,history,g_cfg,true}.paint();
                 ++checks;
@@ -286,6 +307,7 @@ void d3d() {
         HR(dev->Clear(0,nullptr,D3DCLEAR_TARGET,base,1,0));
         HR(dev->SetRenderState(D3DRS_ALPHABLENDENABLE,FALSE));
         HR(dev->SetRenderState(D3DRS_STENCILENABLE,TRUE));
+        HR(dev->SetRenderState(D3DRS_FILLMODE,D3DFILL_WIREFRAME));
         TurboMenu_Render(dev,wnd);
         overlay.controls.go(t.page);
         telemetry(overlay.frames);
@@ -296,6 +318,7 @@ void d3d() {
         CHECK(overlay.canvas.w==layout.w && overlay.canvas.h==layout.h);
         DWORD old=0;HR(dev->GetRenderState(D3DRS_ALPHABLENDENABLE,&old));CHECK(old==FALSE);
         HR(dev->GetRenderState(D3DRS_STENCILENABLE,&old));CHECK(old==TRUE);
+        HR(dev->GetRenderState(D3DRS_FILLMODE,&old));CHECK(old==D3DFILL_WIREFRAME);
         IDirect3DSurface9 *surface=nullptr,*copy=nullptr;
         HR(dev->GetBackBuffer(0,0,D3DBACKBUFFER_TYPE_MONO,&surface));
         HR(dev->CreateOffscreenPlainSurface(t.w,t.h,pp.BackBufferFormat,D3DPOOL_SYSTEMMEM,&copy,nullptr));
@@ -316,6 +339,26 @@ void d3d() {
     TurboMenu_Render(dev,wnd);CHECK(overlay.leaving);
     overlay.transition=GetTickCount64()-200;
     TurboMenu_Render(dev,wnd);CHECK(!overlay.shown);
+    CHECK(!overlay.tex && !overlay.stateBlock && !overlay.canvas.dc);
+    DWORD start=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+    for(int i=0;i<40;i++) {
+        TurboMenu_Toggle();
+        TurboMenu_Render(dev,wnd);
+        CHECK(overlay.tex && overlay.shown && !overlay.controls.dirty);
+        overlay.controls.go(ui::Profiles);
+        TurboMenu_Render(dev,wnd);
+        auto before=overlay.lastPaint;
+        for(int j=0;j<10;j++)TurboMenu_Render(dev,wnd);
+        CHECK(overlay.lastPaint==before);
+        TurboMenu_Toggle();TurboMenu_Render(dev,wnd);
+        overlay.transition=GetTickCount64()-200;
+        TurboMenu_Render(dev,wnd);
+        CHECK(requested.load()==Visibility::Hidden && !overlay.tex && !overlay.stateBlock && !overlay.canvas.dc);
+        TurboMenu_Render(reinterpret_cast<void*>(1),wnd);
+    }
+    DWORD end=GetGuiResources(GetCurrentProcess(),GR_GDIOBJECTS);
+    std::printf("40 D3D9 open/close cycles, GDI handles %lu -> %lu\n",start,end);
+    CHECK(end<=start+1);
     TurboMenu_Shutdown();
     dev->Release();api->Release();DestroyWindow(wnd);
 }

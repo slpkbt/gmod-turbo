@@ -5,7 +5,10 @@
 #include "ui_input.h"
 
 namespace {
-std::atomic<bool> requested{false};
+// The game thread only publishes requests. The render thread owns all GDI and
+// D3D state. A completed close has exactly one atomic read in Present.
+enum class Visibility : unsigned char { Hidden, Visible, Closing };
+std::atomic<Visibility> requested{Visibility::Hidden};
 ui::Input input;
 
 struct MenuVertex {
@@ -23,7 +26,7 @@ struct Overlay {
     ui::Canvas canvas;
     ui::History frames;
     bool shown=false,leaving=false;
-    uint64_t transition=0,lastPaint=0;
+    uint64_t transition=0,lastPaint=0,nextCounter=0;
     int dpi=96;
     uint64_t nextDpi=0;
     bool needsUpload=false;
@@ -35,7 +38,8 @@ struct Overlay {
         if(tex) {tex->Release();tex=nullptr;}
         if(stateBlock) {stateBlock->Release();stateBlock=nullptr;}
         device=nullptr;
-        nextDpi=0;
+        nextDpi=lastPaint=nextCounter=0;
+        needsUpload=false;
         controls.dirty=true;
     }
     void finish() {
@@ -46,6 +50,11 @@ struct Overlay {
         controls.notice=ui::Notice::No;
         controls.feedback=ui::None;
         frames={};
+        // Captured state blocks retain the game's texture and buffer references.
+        reset();
+        canvas.release();
+        auto was=Visibility::Closing;
+        requested.compare_exchange_strong(was,Visibility::Hidden,std::memory_order_release);
     }
     bool update(bool open,uint64_t tick) {
         if(open && (!shown || leaving)) {
@@ -86,18 +95,23 @@ struct Overlay {
         if(controls.feedback!=ui::None && tick>=controls.feedbackUntil) {
             controls.feedback=ui::None;controls.dirty=true;
         }
+        if(controls.moving!=ui::None && !leaving && (tick>=controls.slideEnd || tick-lastPaint>=24)) {
+            if(tick>=controls.slideEnd)controls.moving=ui::None;
+            controls.dirty=true;
+        }
         if(controls.page==ui::Overview && !leaving) {
             if(frames.sample(tick))controls.dirty=true;
         } else if(frames.count || frames.start) frames={};
 
-        if(!controls.dirty && !leaving && !controls.general() && controls.count && tick-lastPaint>=1000 &&
+        if(!controls.dirty && !leaving && !controls.general() && controls.count && tick>=nextCounter &&
            controls.prompt==ui::Prompt::No) {
+            nextCounter=tick+1000;
             wchar_t measured[96]{};
             if(ui::counter(ui::entries[controls.list[controls.cursor]],measured))controls.dirty=true;
         }
         if(controls.dirty && (tick-lastPaint>=16 || controls.drag==ui::None || !lastPaint)) {
             ui::View{canvas,controls,frames,g_cfg,TurboRestartPending()}.paint();
-            controls.dirty=false;lastPaint=tick;needsUpload=true;
+            controls.dirty=false;lastPaint=tick;nextCounter=tick+1000;needsUpload=true;
         }
         if(needsUpload) {
             D3DLOCKED_RECT lock{};
@@ -143,6 +157,11 @@ struct Overlay {
             dev->SetTexture(0, tex);
             dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xF);
             dev->SetRenderState(D3DRS_BLENDOP,D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_FILLMODE,D3DFILL_SOLID);
+            dev->SetRenderState(D3DRS_CLIPPLANEENABLE,0);
+            dev->SetRenderState(D3DRS_WRAP0,0);
+            dev->SetRenderState(D3DRS_MULTISAMPLEMASK,0xFFFFFFFFu);
+            dev->SetTextureStageState(0,D3DTSS_RESULTARG,D3DTA_CURRENT);
             dev->SetRenderState(D3DRS_STENCILENABLE,FALSE);
             dev->SetTextureStageState(0,D3DTSS_TEXCOORDINDEX,0);
             dev->SetTextureStageState(0,D3DTSS_TEXTURETRANSFORMFLAGS,D3DTTFF_DISABLE);
@@ -187,7 +206,8 @@ struct Overlay {
         stateBlock->Apply();
 
     }
-    void render(IDirect3DDevice9* dev,HWND hWnd,bool open) {
+    // Keep the D3D call frame out of Present while F11 is closed.
+    __declspec(noinline) void render(IDirect3DDevice9* dev,HWND hWnd,bool open) {
         uint64_t tick=GetTickCount64();
         if(!update(open,tick))return;
         IDirect3DSurface9* surface=nullptr;
@@ -205,7 +225,7 @@ struct Overlay {
                 input.poll(controls,hWnd,layout,int(bb.Width),int(bb.Height));
                 if(controls.closing) {
                     controls.closing=false;
-                    requested.store(false,std::memory_order_release);
+                    requested.store(Visibility::Closing,std::memory_order_release);
                 }
                 if(controls.click) {ui::ClickSound::play();controls.click=false;}
             }
@@ -219,21 +239,23 @@ Overlay overlay;
 } // namespace
 
 void TurboMenu_Toggle() {
-    requested.store(!requested.load(std::memory_order_relaxed),std::memory_order_release);
+    auto state=requested.load(std::memory_order_relaxed);
+    requested.store(state==Visibility::Visible?Visibility::Closing:Visibility::Visible,
+                    std::memory_order_release);
 }
 bool TurboMenu_IsOpen() {
-    return requested.load(std::memory_order_acquire);
+    return requested.load(std::memory_order_acquire)==Visibility::Visible;
 }
 bool TurboMenu_Input(HWND window,UINT msg,WPARAM key,LPARAM flags) {
     return TurboMenu_IsOpen() && input.message(window,msg,key,flags);
 }
 void TurboMenu_Render(void* device,HWND window) {
-    const bool open=TurboMenu_IsOpen();
-    if(!open && !overlay.shown)return;
-    if(device)overlay.render(static_cast<IDirect3DDevice9*>(device),window,open);
+    const auto state=requested.load(std::memory_order_acquire);
+    if(state==Visibility::Hidden)return;
+    if(device)overlay.render(static_cast<IDirect3DDevice9*>(device),window,state==Visibility::Visible);
 }
 void TurboMenu_OnReset() {overlay.reset();}
 void TurboMenu_Shutdown() {
-    requested.store(false,std::memory_order_release);
-    overlay.finish();overlay.reset();overlay.canvas.release();
+    requested.store(Visibility::Hidden,std::memory_order_release);
+    overlay.finish();
 }

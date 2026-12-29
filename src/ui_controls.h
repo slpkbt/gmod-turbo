@@ -69,7 +69,8 @@ struct Controls {
     bool confirm=false;
     uint64_t deadline=0,now=0;
     int feedback=None;
-    uint64_t feedbackUntil=0;
+    uint64_t feedbackUntil=0,slideEnd=0;
+    int moving=None;
     int enabled=0,conflicts=0;
 
     void refresh(const TurboConfig& cfg) {
@@ -93,7 +94,7 @@ struct Controls {
     void go(Page p) {
         if(p==Search && page!=Search) beforeSearch=page;
         if(p!=Search) *query=0;
-        page=p; typing=p==Search; feedback=None;
+        page=p; typing=p==Search; feedback=moving=None;
         cursor=offset=0; hover=held=drag=None;
         focus=false; dirty=true; prompt=Prompt::No;
         refresh(g_cfg);
@@ -128,7 +129,12 @@ struct Controls {
                 std::clamp(value,limit(e.kind,false),limit(e.kind,true));
         } else return;
         if(e.number && next.*e.number==g_cfg.*e.number)return;
-        message(TurboApplyConfig(next));
+        bool saved=TurboApplyConfig(next);
+        if(saved && (e.kind==Kind::Toggle || e.kind==Kind::Hyper) && page!=Active) {
+            moving=id;
+            slideEnd=now+110;
+        }
+        message(saved);
     }
     void ask(Prompt kind,int id) {
         prompt=kind;pending=id;confirm=false;

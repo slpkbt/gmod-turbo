@@ -54,7 +54,7 @@ struct View {
         if(!ui.typing) {
             c.label({625,25,174,40},tr(L"Search settings",L"Поиск настроек"),Body,muted);
             c.box({806,33,56,24},line,5);
-            c.label({806,33,56,24},L"Ctrl F",Tag,muted,DT_CENTER);
+            c.label({806,33,56,24},L"Ctrl + F",Tag,muted,DT_CENTER);
         } else {
             wchar_t value[28]{};
             swprintf(value,std::size(value),L"%ls|",ui.query);
@@ -80,7 +80,7 @@ struct View {
         c.label({45,536,158,30},dxvk?L"7.0   /   DXVK":L"7.0   /   Direct3D 9",Tag,muted);
         c.box(langBox,fill(Lang,bg),8);
         c.label({33,589,86,40},tr(L"English",L"Русский"),Body);
-        c.label({113,589,67,40},L"Ctrl L",Tag,muted,DT_RIGHT);
+        c.label({113,589,67,40},L"Ctrl + L",Tag,muted,DT_RIGHT);
     }
     void chart() {
         c.panelBox({242,199,690,189},panel,line);
@@ -176,8 +176,12 @@ struct View {
                 c.label({734,r.y+15,138,29},tr(L"Selected",L"Выбран"),Tag,accent,DT_RIGHT);
             } else icon(c,Icon::Next,884,r.y+21,muted);
         }
-        c.label({244,554,680,30},tr(L"Changing visual settings may require restarting the game.",
-            L"При смене параметров графики может потребоваться перезапуск игры."),Small,muted);
+        bool old=cfg.preset==TurboPreset::Extreme;
+        c.label({244,554,680,30},old?
+            tr(L"Legacy Extreme profile. Select a newer profile to replace it.",
+               L"Активен старый профиль Extreme. Для замены выберите новый профиль."):
+            tr(L"Changing visual settings may require restarting the game.",
+               L"При смене параметров графики может потребоваться перезапуск игры."),Small,old?warn:muted);
     }
     void selector(const Entry& e,int idx,int y) {
         if(slider(e)) {
@@ -200,8 +204,13 @@ struct View {
                  889,y-10,e.kind==Kind::Reset?warn:accent);
         } else {
             bool on=e.enabled(cfg);
-            c.box({871,y-11,40,22},on?accent:0x43516A,11);
-            c.dot(on?900:882,y,8,on?bg:text);
+            float part=on?1.f:0.f;
+            if(ui.moving==ui.list[idx] && ui.now<ui.slideEnd) {
+                float t=std::min(1.f,(ui.slideEnd-ui.now)/110.f);
+                part=on?1.f-t*t:t*t;
+            }
+            c.box({871,y-11,40,22},mix(0x43516A,accent,part),11);
+            c.dot(882+int(part*18+.5f),y,8,part>=.5f?bg:text);
         }
     }
     void options() {
@@ -260,7 +269,9 @@ struct View {
             L"После подтверждения будет выбран свой профиль.");
         wchar_t measured[96]{};
         bool haveCount=!caution && counter(e,measured);
-        c.label({246,548,haveCount?340:680,31},caution?caution:meta.key,Small,caution?warn:muted);
+        if(*meta.key)swprintf(info,128,L"INI   /   %ls",meta.key);
+        else *info=0;
+        c.label({246,548,haveCount?340:680,31},caution?caution:info,Small,caution?warn:muted);
         if(haveCount)c.label({586,548,340,31},measured,Tag,accent,DT_RIGHT);
     }
     void dialog() {
@@ -271,8 +282,8 @@ struct View {
         if(custom) {
             c.label({278,279,624,25},e.title.get(),Medium,accent);
             c.label({278,313,624,62},
-                tr(L"Enabling this setting can affect visuals or content. Change profile and enable it?",
-                   L"Эта настройка может повлиять на графику или контент. Сменить профиль и включить её?"),
+                tr(L"This may change graphics or content. Switch profiles to enable this setting?",
+                   L"Настройка может изменить графику или контент. Сменить профиль?"),
                 Body,muted,DT_LEFT,true);
         } else c.label({278,285,624,81},e.desc.get(),Body,muted,DT_LEFT,true);
         c.panelBox(noBox,fill(Cancel,bg),!ui.confirm?accent:line,9);
@@ -290,8 +301,8 @@ struct View {
             tr(L"Tab   Section     Enter   Select     Esc   Back     F11   Close",
                L"Tab   Раздел     Enter   Выбор     Esc   Назад     F11   Закрыть");
         if(ui.page==Overview && !restart)
-            label=tr(L"Tab   Section      Enter   Select      Alt F11   Profiler      F11   Close",
-                     L"Tab   Раздел      Enter   Выбор      Alt F11   Профилировщик      F11   Закрыть");
+            label=tr(L"Tab   Section      Enter   Select      Alt + F11   Profiler      F11   Close",
+                     L"Tab   Раздел      Enter   Выбор      Alt + F11   Профилировщик      F11   Закрыть");
         if(!ui.general() && ui.prompt==Prompt::No) {
             label=tr(L"Tab   Section     Enter   Select     PgUp / PgDn   Page     Esc   Back",
                      L"Tab   Раздел     Enter   Выбор     PgUp / PgDn   Страница     Esc   Назад");
