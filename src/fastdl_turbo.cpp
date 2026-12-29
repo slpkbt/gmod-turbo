@@ -1,3 +1,4 @@
+#include "process_storage.h"
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -210,7 +211,8 @@ static std::mutex                  g_dlMtx;
 static std::condition_variable     g_dlCv;
 static std::deque<FastDLTask>      g_dlQueue;
 static std::unordered_set<std::string> g_dlSeen;
-static std::vector<std::thread>    g_dlWorkers;
+static ProcessStorage<std::vector<std::thread>> g_dlWorkersStorage;
+static auto& g_dlWorkers = g_dlWorkersStorage.get();
 static std::atomic<bool>           g_dlPoolStarted{false};
 static std::atomic<bool>           g_dlStop{false};
 static std::wstring                g_downloadRoot;

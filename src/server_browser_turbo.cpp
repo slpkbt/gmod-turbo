@@ -1,3 +1,4 @@
+#include "process_storage.h"
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <ws2tcpip.h>
@@ -71,14 +72,16 @@ static std::deque<ParsedServer>                     g_readyQueue;   // Active br
 static std::vector<ParsedServer>                    g_prewarmSnap;  // Fresh multi-category prewarm (<45s)
 static uint64_t                                     g_prewarmTime  = 0;
 
-static std::thread                                  g_coordThread;
+static ProcessStorage<std::thread> g_coordThreadStorage;
+static auto& g_coordThread = g_coordThreadStorage.get();
 static std::atomic<bool>                            g_pingStop{false};
 static std::atomic<uint32_t>                        g_queryGen{0};
 static std::atomic<bool>                            g_wsaReady{false};
 
 // Parallel IP/Port probe state (FindServersAtAddress)
 static std::mutex                                   g_probeMtx;
-static std::thread                                  g_probeThread;
+static ProcessStorage<std::thread> g_probeThreadStorage;
+static auto& g_probeThread = g_probeThreadStorage.get();
 static std::atomic<uint32_t>                        g_probeGen{0};
 static std::vector<ParsedServer>                    g_probeResults;
 static bool                                         g_probeHasUpdate = false;
@@ -386,7 +389,8 @@ static std::mutex              g_helperWriteMtx;
 static HANDLE                  g_helperProc  = nullptr;
 static HANDLE                  g_helperInWr  = INVALID_HANDLE_VALUE;
 static HANDLE                  g_helperOutRd = INVALID_HANDLE_VALUE;
-static std::thread             g_helperThread;
+static ProcessStorage<std::thread> g_helperThreadStorage;
+static auto& g_helperThread = g_helperThreadStorage.get();
 static std::atomic<bool>       g_helperAlive{false};
 static std::atomic<bool>       g_useHelperProbe{false};
 
@@ -1299,8 +1303,11 @@ static bool ReadLocalServer(ParsedServer& out) {
     return true;
 }
 
+static std::mutex g_coordMutex;
 static void LaunchPingJob(uint16_t queryCat, bool isPrewarm) {
     if (!g_cfg.enable_server_browser_turbo) return;
+    std::lock_guard<std::mutex> coordinator(g_coordMutex);
+    if (g_pingStop.load() || (isPrewarm && g_queryGen.load() != 0)) return;
 
     std::vector<CachedServerEntry> targets;
     {
@@ -2461,7 +2468,7 @@ end
 static std::atomic<bool> g_menuBootPatched{false};
 static std::atomic<bool> g_menuInjected{false};
 static std::atomic<bool> g_prewarmStarted{false};
-static uint64_t          g_menuInjectedTick = 0;
+static std::atomic<uint64_t> g_menuInjectedTick{0};
 static uint64_t          g_lastCheckTick = 0;
 
 } // namespace
@@ -2479,9 +2486,9 @@ void MenuBootTurbo_OnPreCycle(void* pMenuLuaState) {
     l_settop(pMenuLuaState, top);
     if (!hasBg) return;
 
-    g_menuBootPatched.store(true, std::memory_order_release);
     if (l_loadstring(pMenuLuaState, kMenuBootTurboLua) == 0) {
         if (l_pcall(pMenuLuaState, 0, 0, 0) == 0) {
+            g_menuBootPatched.store(true, std::memory_order_release);
             TurboLog("FastBoot v3: MenuBoot Turbo v2 active (deferred BG 0.35s, Lang 0.5s, Games/Settings/LastMap 0.8s, Addons 1.4s, Maps 2.2s).");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
@@ -2495,7 +2502,7 @@ void ServerBrowserTurbo_TryHook() {
     if (!g_cfg.enable_server_browser_turbo) return;
 
     // Delay multi-category UDP pre-warm until 1.2s AFTER Main Menu is live (skip if user already opened server browser!)
-    if (g_cfg.server_browser_prewarm && g_menuInjected.load(std::memory_order_relaxed) &&
+    if (g_cfg.server_browser_prewarm && g_menuInjected.load(std::memory_order_acquire) &&
         g_menuInjectedTick > 0 && (GetTickCount64() - g_menuInjectedTick) >= 1200ULL &&
         !g_prewarmStarted.exchange(true)) {
         if (g_queryGen.load(std::memory_order_acquire) == 0) {
@@ -2558,8 +2565,6 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
 
     if (!hasGetServers || !hasPnl) return;
 
-    g_menuInjectedTick = GetTickCount64();
-    g_menuInjected.store(true, std::memory_order_release);
 
     if (l_loadstring(pMenuLuaState, kMenuLuaBootstrap) == 0) {
         l_pushcclosure(pMenuLuaState, &Lua_StartTurboQuery,      0);
@@ -2577,7 +2582,9 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
         l_pushcclosure(pMenuLuaState, &Lua_LanTrace, 0);
         l_pushboolean(pMenuLuaState, wcsstr(GetCommandLineW(), L"-turbolantest") != nullptr);
         if (l_pcall(pMenuLuaState, 14, 0, 0) == 0) {
-            TurboLog("ServerBrowserTurbo v6.3: Paced 6-8T UDP A2S pool + SIO_UDP_CONNRESET fix + anti-contention Steam deferral + O(1) JS batcher ready.");
+            g_menuInjectedTick = GetTickCount64();
+            g_menuInjected.store(true, std::memory_order_release);
+            TurboLog("ServerBrowserTurbo 7: Paced 6-8T UDP A2S pool + SIO_UDP_CONNRESET fix + anti-contention Steam deferral + O(1) JS batcher ready.");
         } else {
             const char* err = l_tolstring(pMenuLuaState, -1, nullptr);
             TurboLog("ServerBrowserTurbo: Menu Lua bootstrap error: %s", err ? err : "unknown");
@@ -2586,7 +2593,15 @@ void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState) {
     l_settop(pMenuLuaState, top);
 }
 
+void ServerBrowserTurbo_OnMenuClose() {
+    g_menuBootPatched.store(false, std::memory_order_release);
+    g_menuInjected.store(false, std::memory_order_release);
+    g_menuInjectedTick = 0;
+    g_lastCheckTick = 0;
+}
+
 void ServerBrowserTurbo_Shutdown() {
+    std::lock_guard<std::mutex> coordinator(g_coordMutex);
     g_pingStop.store(true, std::memory_order_release);
     g_queryGen.fetch_add(1, std::memory_order_acq_rel);
     g_probeGen.fetch_add(1, std::memory_order_acq_rel);
@@ -2599,6 +2614,6 @@ void ServerBrowserTurbo_Shutdown() {
     ShutdownHelper();
     {
         std::lock_guard<std::mutex> lk(g_srvMtx);
-        SaveServerCacheLocked();
+        if (g_cacheLoaded) SaveServerCacheLocked();
     }
 }

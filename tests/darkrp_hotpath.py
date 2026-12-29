@@ -85,19 +85,24 @@ for preallocate in (False, True):
     assert(scans==3)
     hook.EntityRemoved(42)
     assert(ents.GetAll()[1]==42 and scans==4)
-    for _,fn in ipairs({ents.FindByClass,ents.FindByName,ents.FindByModel}) do
+    for _,fn in ipairs({ents.FindByName,ents.FindByModel}) do
+        local n=scans
+        fn("dynamic") fn("dynamic")
+        assert(scans==n+2)
+    end
+    for _,fn in ipairs({ents.FindByClass}) do
         local n=scans
         frame=20 fn("first")
         frame=39 fn("second")[1]=0
         frame=40 fn("first")
-        assert(fn("second")[1]==42 and scans==n+3)
+        assert(fn("second")[1]==42 and scans==n+4)
         frame=1 fn("second")
         hook.EntityRemoved(42) fn("second")
         fn(1) fn(1)
-        assert(scans==n+7)
+        assert(scans==n+8)
         for i=1,257 do fn(tostring(i)) end
         fn("257") fn("1")
-        assert(scans==n+265)
+        assert(scans==n+266)
     end
     for _,fn in ipairs({ents.FindInSphere,ents.FindInBox}) do
         local v={x=.001,y=2,z=3}

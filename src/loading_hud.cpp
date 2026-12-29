@@ -6,6 +6,7 @@
 #include <d3d9.h>
 
 #include "config.h"
+#include "ui_text.h"
 
 #include <algorithm>
 #include <cmath>
@@ -75,6 +76,7 @@ struct Canvas {
     void InitGdi() {
         if (textDc) return;
         textDc = CreateCompatibleDC(nullptr);
+        if (!textDc) return;
         BITMAPINFO bmi{};
         bmi.bmiHeader.biSize        = sizeof(BITMAPINFOHEADER);
         bmi.bmiHeader.biWidth       = kHudW;
@@ -269,7 +271,10 @@ struct NetSampler {
         uint64_t curBytes = 0, curLink = 0;
         if (!ReadPhysicalInOctets(curBytes, curLink)) return;
         if (curLink > 0) linkBps = curLink;
-        if (!initialized) {
+        if (!initialized || nowMs-lastTickMs>3000 || curBytes<lastBytes) {
+            smoothMBps=peakMbps=0;
+            sparkHead=0;
+            std::fill(std::begin(spark),std::end(spark),0.f);
             initialized = true; lastBytes = curBytes; lastTickMs = nowMs; return;
         }
         uint64_t dtMs = nowMs - lastTickMs;
@@ -299,6 +304,28 @@ struct NetSampler {
     }
 };
 
+// Only the existing watcher touches IP Helper. Present requests a refresh
+// when the panel paints and can reuse the last complete sample without waiting.
+struct Throughput {
+    std::atomic<bool> wanted{false};
+    SRWLOCK lock=SRWLOCK_INIT;
+    NetSampler current{}, published{};
+    void update() {
+        if (!wanted.exchange(false,std::memory_order_acq_rel)) return;
+        current.Sample(GetTickCount64());
+        AcquireSRWLockExclusive(&lock);
+        published=current;
+        ReleaseSRWLockExclusive(&lock);
+    }
+    void request(NetSampler& out) {
+        wanted.store(true,std::memory_order_release);
+        if (!TryAcquireSRWLockShared(&lock)) return;
+        out=published;
+        ReleaseSRWLockShared(&lock);
+    }
+};
+static Throughput throughput;
+
 enum class HudPhase { Ready = 0, Workshop = 1, Lua = 2, FastDL = 3 };
 
 struct LoadingHudRenderer {
@@ -327,6 +354,10 @@ struct LoadingHudRenderer {
     bool EnsureResources(IDirect3DDevice9* dev) {
         if (device != dev) { ReleaseD3D(); device = dev; }
         canvas.InitGdi();
+        if (!canvas.textDc || !canvas.textBits || !canvas.oldBmp || canvas.oldBmp==HGDI_ERROR) {
+            canvas.ShutdownGdi();
+            return false;
+        }
         if (!tex) {
             if (FAILED(dev->CreateTexture(kHudW, kHudH, 1, D3DUSAGE_DYNAMIC,
                                           D3DFMT_A8R8G8B8, D3DPOOL_DEFAULT, &tex, nullptr)) || !tex) return false;
@@ -338,8 +369,8 @@ struct LoadingHudRenderer {
         return true;
     }
 
-    void UpdateAndPaint(uint64_t nowMs) {
-        net.Sample(nowMs);
+    bool UpdateAndPaint(uint64_t nowMs) {
+        throughput.request(net);
 
         // Extraction MB/s EMA
         uint64_t curExtBytes = g_hud.extract_bytes_out.load(std::memory_order_relaxed);
@@ -454,18 +485,18 @@ struct LoadingHudRenderer {
             canvas.FillCircle(17.0f, 18.0f, 3.2f, 56, 189, 248, 220);
         }
 
-        canvas.DrawTextMask(canvas.fontTitle, L"GMODTURBO", 29, 10, 96, 16, DT_LEFT | DT_VCENTER, 248, 250, 252);
+        canvas.DrawTextMask(canvas.fontTitle, L"GMod Turbo", 29, 10, 96, 16, DT_LEFT | DT_VCENTER, 248, 250, 252);
 
         // Crisp v5.0 pill badge
         canvas.FillRect(122, 10, 38, 16, 18, 34, 56, 240);
         canvas.StrokeRect(122, 10, 38, 16, bdrR, bdrG, bdrB, 145);
-        canvas.DrawTextMask(canvas.fontTag, L"v6.1", 122, 10, 38, 16, DT_CENTER | DT_VCENTER, bdrR, bdrG, bdrB);
+        canvas.DrawTextMask(canvas.fontTag, L"7.0", 122, 10, 38, 16, DT_CENTER | DT_VCENTER, bdrR, bdrG, bdrB);
 
         // Elapsed join stopwatch (e.g. "4.2s")
         uint64_t connTick = g_hud.connect_start_tick.load(std::memory_order_relaxed);
         if (busy && connTick > 0 && nowMs >= connTick && (nowMs - connTick) < 300000ULL) {
             wchar_t tBuf[24];
-            _snwprintf(tBuf, 24, L"%.1fs", double(nowMs - connTick) / 1000.0);
+            _snwprintf(tBuf, 24, ui::tr(L"%.1fs",L"%.1f с"), double(nowMs - connTick) / 1000.0);
             canvas.DrawTextMask(canvas.fontSmall, tBuf, 232, 10, 52, 16, DT_RIGHT | DT_VCENTER, 148, 163, 184);
         }
 
@@ -473,16 +504,16 @@ struct LoadingHudRenderer {
         wchar_t pillBuf[64];
         if (phase == HudPhase::Lua) {
             if (luaTotal > 0) _snwprintf(pillBuf, 64, L"LUA  %u / %u", std::min(luaDone, luaTotal), luaTotal);
-            else              _snwprintf(pillBuf, 64, L"LUA CACHE  %u", luaSaved);
+            else              _snwprintf(pillBuf, 64, ui::tr(L"LUA CACHE  %u",L"КЭШ LUA  %u"), luaSaved);
             canvas.FillRect(290, 9, 146, 18, 14, 40, 36, 235);
             canvas.StrokeRect(290, 9, 146, 18, 52, 211, 153, 145);
             canvas.DrawTextMask(canvas.fontTag, pillBuf, 290, 9, 146, 18, DT_CENTER | DT_VCENTER, 110, 231, 183);
         } else if (phase == HudPhase::Workshop) {
             if (qTotal > 0 && qRem > 0) {
                 uint32_t done = (qTotal >= qRem) ? (qTotal - qRem) : 0;
-                _snwprintf(pillBuf, 64, L"WORKSHOP  %u / %u", done, qTotal);
+                _snwprintf(pillBuf, 64, ui::tr(L"WORKSHOP  %u / %u",L"МАСТЕРСКАЯ  %u / %u"), done, qTotal);
             } else {
-                _snwprintf(pillBuf, 64, L"UNPACKING  +%u", extQ);
+                _snwprintf(pillBuf, 64, ui::tr(L"UNPACKING  +%u",L"РАСПАКОВКА  +%u"), extQ);
             }
             canvas.FillRect(290, 9, 146, 18, 18, 32, 54, 235);
             canvas.StrokeRect(290, 9, 146, 18, 56, 189, 248, 140);
@@ -495,7 +526,7 @@ struct LoadingHudRenderer {
         } else {
             canvas.FillRect(318, 9, 118, 18, 18, 28, 44, 225);
             canvas.StrokeRect(318, 9, 118, 18, 100, 116, 139, 105);
-            canvas.DrawTextMask(canvas.fontTag, L"TURBO READY", 318, 9, 118, 18, DT_CENTER | DT_VCENTER, 148, 163, 184);
+            canvas.DrawTextMask(canvas.fontTag, ui::tr(L"TURBO READY",L"ГОТОВО"), 318, 9, 118, 18, DT_CENTER | DT_VCENTER, 148, 163, 184);
         }
 
         canvas.FillRect(12, 33, kHudW - 24, 1, 148, 163, 184, 38);
@@ -504,37 +535,38 @@ struct LoadingHudRenderer {
         // Section 1: Active Phase Progress Bar + Speed + Live ETA (y = 38..66)
         // -------------------------------------------------------------------
         double phasePct = 0.0;
-        wchar_t phaseLabel[48] = L"LOADING";
+        wchar_t phaseLabel[48]{};
+        wcscpy(phaseLabel,ui::tr(L"LOADING",L"ЗАГРУЗКА"));
         wchar_t phaseSpeed[64] = L"";
         wchar_t phaseEta[32]   = L"";
 
         if (phase == HudPhase::Lua) {
-            wcscpy(phaseLabel, L"LUA SYNC");
+            wcscpy(phaseLabel, ui::tr(L"LUA SYNC",L"ФАЙЛЫ LUA"));
             if (luaTotal > 0) {
                 phasePct = std::clamp(100.0 * double(std::min(luaDone, luaTotal)) / double(luaTotal), 0.0, 100.0);
                 if (smoothLuaFps >= 1.0 && luaDone < luaTotal) {
                     double etaSec = double(luaTotal - luaDone) / smoothLuaFps;
-                    if (etaSec >= 1.0 && etaSec < 600.0) _snwprintf(phaseEta, 32, L"~%.0fs left", etaSec);
+                    if (etaSec >= 1.0 && etaSec < 600.0) _snwprintf(phaseEta, 32, ui::tr(L"~%.0fs left",L"осталось ~%.0f с"), etaSec);
                 }
             }
-            if (smoothLuaFps >= 0.5) _snwprintf(phaseSpeed, 64, L"%.0f files/s", smoothLuaFps);
-            else                     wcscpy(phaseSpeed, L"ASYNC PIPELINE");
+            if (smoothLuaFps >= 0.5) _snwprintf(phaseSpeed, 64, ui::tr(L"%.0f files/s",L"%.0f файл/с"), smoothLuaFps);
+            else                     wcscpy(phaseSpeed, ui::tr(L"ASYNC PIPELINE",L"ПОДГОТОВКА"));
         } else if (phase == HudPhase::Workshop) {
-            wcscpy(phaseLabel, L"WORKSHOP");
+            wcscpy(phaseLabel, ui::tr(L"WORKSHOP",L"МАСТЕРСКАЯ"));
             if (qTotal > 0) {
                 uint32_t done = (qTotal >= qRem) ? (qTotal - qRem) : 0;
                 phasePct = std::clamp(100.0 * double(done) / double(qTotal), 0.0, 100.0);
             }
-            if (smoothExtMBps >= 0.1) _snwprintf(phaseSpeed, 64, L"Unpack %.1f MB/s", smoothExtMBps);
-            else if (dlAct > 0)       _snwprintf(phaseSpeed, 64, L"%u active DL", dlAct);
-            else                      wcscpy(phaseSpeed, L"HYPER-MOUNT");
+            if (smoothExtMBps >= 0.1) _snwprintf(phaseSpeed, 64, ui::tr(L"Unpack %.1f MB/s",L"Распаковка %.1f МБ/с"), smoothExtMBps);
+            else if (dlAct > 0)       _snwprintf(phaseSpeed, 64, ui::tr(L"%u active DL",L"Загрузок: %u"), dlAct);
+            else                      wcscpy(phaseSpeed, ui::tr(L"HYPER-MOUNT",L"МОНТИРОВАНИЕ"));
         } else if (phase == HudPhase::FastDL) {
             wcscpy(phaseLabel, L"FASTDL 8x");
             phasePct = 100.0;
-            _snwprintf(phaseSpeed, 64, L"%llu prefetched", (unsigned long long)fastDlCnt);
+            _snwprintf(phaseSpeed, 64, ui::tr(L"%llu prefetched",L"Загружено: %llu"), (unsigned long long)fastDlCnt);
         } else {
-            wcscpy(phaseLabel, L"IDLE");
-            wcscpy(phaseSpeed, L"Ctrl+F11 to unpin");
+            wcscpy(phaseLabel, ui::tr(L"IDLE",L"ОЖИДАНИЕ"));
+            wcscpy(phaseSpeed, ui::tr(L"Ctrl+F11 to unpin",L"Скрыть Ctrl+F11"));
         }
 
         canvas.DrawTextMask(canvas.fontTag,   phaseLabel, 14, 39, 74, 15, DT_LEFT | DT_VCENTER, bdrR, bdrG, bdrB);
@@ -565,10 +597,10 @@ struct LoadingHudRenderer {
         double netMbps   = netMBps * 8.0;
         double scaleMbps = net.GetScaleMbps();
 
-        canvas.DrawTextMask(canvas.fontTag, L"NET", 14, 79, 34, 15, DT_LEFT | DT_VCENTER, 56, 189, 248);
+        canvas.DrawTextMask(canvas.fontTag, ui::tr(L"NET",L"СЕТЬ"), 14, 79, 34, 15, DT_LEFT | DT_VCENTER, 56, 189, 248);
         wchar_t netMain[48], netSub[48];
-        _snwprintf(netMain, 48, L"%.1f MB/s", netMBps);
-        _snwprintf(netSub,  48, L"%.0f Mbps", netMbps);
+        _snwprintf(netMain, 48, ui::tr(L"%.1f MB/s",L"%.1f МБ/с"), netMBps);
+        _snwprintf(netSub,  48, ui::tr(L"%.0f Mbps",L"%.0f Мбит/с"), netMbps);
         canvas.DrawTextMask(canvas.fontBig,   netMain, 48, 76, 118, 20, DT_LEFT | DT_VCENTER, 248, 250, 252);
         canvas.DrawTextMask(canvas.fontSmall, netSub,  166, 79, 86, 15, DT_LEFT | DT_VCENTER, 148, 163, 184);
 
@@ -576,13 +608,13 @@ struct LoadingHudRenderer {
         if (scaleMbps >= 1000.0) _snwprintf(scaleTag, 16, L"%.0fG", scaleMbps / 1000.0);
         else                     _snwprintf(scaleTag, 16, L"%.0fM", scaleMbps);
         if (phase == HudPhase::Lua) {
-            _snwprintf(netMeta, 96, L"CNetChan %.1fM | Split %dK | %dx MTU %d",
+            _snwprintf(netMeta, 96, ui::tr(L"CNetChan %.1fM | Split %dK | %dx MTU %d",L"CNetChan %.1fМ | Пакеты %dК | %dx MTU %d"),
                        double(g_cfg.net_rate) / (1024.0 * 1024.0),
                        g_cfg.net_splitpacket_maxrate / 1024,
                        g_cfg.net_splitrate,
                        g_cfg.net_maxroutable);
         } else {
-            _snwprintf(netMeta, 96, L"DL: %u  |  FIFO: %u  |  FastDL: %llu  |  %ls",
+            _snwprintf(netMeta, 96, ui::tr(L"DL: %u  |  FIFO: %u  |  FastDL: %llu  |  %ls",L"Загрузка: %u  |  FIFO: %u  |  FastDL: %llu  |  %ls"),
                        dlAct, dlPend, (unsigned long long)fastDlCnt, scaleTag);
         }
         canvas.DrawTextMask(canvas.fontSmall, netMeta, 14, 97, 276, 14, DT_LEFT | DT_VCENTER, 148, 163, 184);
@@ -620,10 +652,10 @@ struct LoadingHudRenderer {
         // Section 3: Parallel Worker Pool LEDs (y = 119..149)
         // -------------------------------------------------------------------
         if (phase == HudPhase::Lua) {
-            canvas.DrawTextMask(canvas.fontTag, L"LUA ENGINE", 14, 120, 74, 14, DT_LEFT | DT_VCENTER, 52, 211, 153);
+            canvas.DrawTextMask(canvas.fontTag, ui::tr(L"LUA ENGINE",L"КЭШ LUA"), 14, 120, 74, 14, DT_LEFT | DT_VCENTER, 52, 211, 153);
             wchar_t thrBuf[48], statBuf[64];
-            _snwprintf(thrBuf,  48, L"WORKERS  %d / %d", luaActiveVis, luaWorkers);
-            _snwprintf(statBuf, 64, L"DISK: %u  |  SPEC: %llu", luaSaved, (unsigned long long)specLua);
+            _snwprintf(thrBuf,  48, ui::tr(L"WORKERS  %d / %d",L"ПОТОКИ  %d / %d"), luaActiveVis, luaWorkers);
+            _snwprintf(statBuf, 64, ui::tr(L"DISK: %u  |  SPEC: %llu",L"ДИСК: %u  |  КЭШ: %llu"), luaSaved, (unsigned long long)specLua);
             canvas.DrawTextMask(canvas.fontSmall, statBuf, 94, 119, 198, 15, DT_LEFT | DT_VCENTER, 203, 213, 225);
             canvas.DrawTextMask(canvas.fontTag,   thrBuf,  302, 120, 132, 14, DT_RIGHT | DT_VCENTER,
                                 luaActiveVis > 0 ? 110 : 100, luaActiveVis > 0 ? 231 : 116, luaActiveVis > 0 ? 183 : 139);
@@ -642,10 +674,10 @@ struct LoadingHudRenderer {
                 }
             }
         } else {
-            canvas.DrawTextMask(canvas.fontTag, L"LZMA UNPACK", 14, 120, 82, 14, DT_LEFT | DT_VCENTER, 192, 132, 252);
+            canvas.DrawTextMask(canvas.fontTag, ui::tr(L"LZMA UNPACK",L"LZMA"), 14, 120, 82, 14, DT_LEFT | DT_VCENTER, 192, 132, 252);
             wchar_t thrBuf[48], statBuf[64];
-            _snwprintf(thrBuf,  48, L"THREADS  %d / %d", activeVisCount, totalWorkers);
-            _snwprintf(statBuf, 64, L"GMA: %u  |  Q: %u  |  SPEC: %llu", extDone, extQ, (unsigned long long)specLua);
+            _snwprintf(thrBuf,  48, ui::tr(L"THREADS  %d / %d",L"ПОТОКИ  %d / %d"), activeVisCount, totalWorkers);
+            _snwprintf(statBuf, 64, ui::tr(L"GMA: %u  |  Q: %u  |  SPEC: %llu",L"GMA: %u  |  ОЧЕРЕДЬ: %u  |  КЭШ: %llu"), extDone, extQ, (unsigned long long)specLua);
             canvas.DrawTextMask(canvas.fontSmall, statBuf, 100, 119, 196, 15, DT_LEFT | DT_VCENTER, 203, 213, 225);
             canvas.DrawTextMask(canvas.fontTag,   thrBuf,  302, 120, 132, 14, DT_RIGHT | DT_VCENTER,
                                 activeVisCount > 0 ? 216 : 100, activeVisCount > 0 ? 180 : 116, activeVisCount > 0 ? 254 : 139);
@@ -673,18 +705,20 @@ struct LoadingHudRenderer {
             for (int y = 0; y < kHudH; ++y) {
                 std::memcpy(dst + y * lr.Pitch, canvas.pixels + y * kHudW, kHudW * 4);
             }
-            tex->UnlockRect(0);
+            return SUCCEEDED(tex->UnlockRect(0));
         }
+        return false;
     }
 
     void Render(IDirect3DDevice9* dev) {
-        if (!dev || !g_cfg.show_loading_hud) return;
+        auto hide = [this] { if (stateBlock || tex) ReleaseD3D(); };
+        if (!dev || !g_cfg.show_loading_hud) return hide();
 
         bool pinned = g_hud.pinned_visible.load(std::memory_order_relaxed);
 
         // v5.0 Fix: Once player spawns in 3D world, NEVER allow the loading HUD to stay stuck on screen!
         if (!pinned && g_hud.in_world.load(std::memory_order_acquire)) {
-            return;
+            return hide();
         }
 
         uint64_t nowMs   = GetTickCount64();
@@ -701,12 +735,12 @@ struct LoadingHudRenderer {
 
         uint8_t fadeAlpha = 255;
         if (!pinned) {
-            if (lastAct == 0) return;
+            if (lastAct == 0) return hide();
             uint64_t idleMs = (nowMs >= lastAct) ? (nowMs - lastAct) : 0;
-            if (idleMs >= 2000) return; // Zero GPU overhead during normal gameplay!
+            if (idleMs >= 2000) return hide(); // Zero GPU overhead during normal gameplay!
             if (idleMs > 1400) {
                 fadeAlpha = static_cast<uint8_t>(255.0 * (1.0 - double(idleMs - 1400) / 600.0));
-                if (fadeAlpha < 4) return;
+                if (fadeAlpha < 4) return hide();
             }
         }
 
@@ -726,8 +760,8 @@ struct LoadingHudRenderer {
         }
 
         if (lastPaintMs == 0 || (nowMs - lastPaintMs >= 160)) {
+            if (!UpdateAndPaint(nowMs)) { backBuf->Release(); return; }
             lastPaintMs = nowMs;
-            UpdateAndPaint(nowMs);
         }
 
         // Flush right above LoadingDialogGMod.res (r10, b10, h=75) + 10px breathing gap
@@ -745,11 +779,16 @@ struct LoadingHudRenderer {
         };
 
         IDirect3DSurface9* oldRT = nullptr;
-        dev->GetRenderTarget(0, &oldRT);
-        stateBlock->Capture();
+        if (FAILED(dev->GetRenderTarget(0, &oldRT)) || !oldRT) { backBuf->Release(); return; }
+        if (FAILED(stateBlock->Capture())) { oldRT->Release(); backBuf->Release(); return; }
 
         if (SUCCEEDED(dev->BeginScene())) {
-            dev->SetRenderTarget(0, backBuf);
+            if (FAILED(dev->SetRenderTarget(0, backBuf))) {
+                dev->EndScene();
+                oldRT->Release();
+                backBuf->Release();
+                return;
+            }
             D3DVIEWPORT9 vp{ 0, 0, bbDesc.Width, bbDesc.Height, 0.0f, 1.0f };
             dev->SetViewport(&vp);
 
@@ -758,6 +797,12 @@ struct LoadingHudRenderer {
             dev->SetFVF(kHudFvf);
             dev->SetTexture(0, tex);
 
+            dev->SetRenderState(D3DRS_COLORWRITEENABLE, 0xf);
+            dev->SetRenderState(D3DRS_FILLMODE, D3DFILL_SOLID);
+            dev->SetRenderState(D3DRS_BLENDOP, D3DBLENDOP_ADD);
+            dev->SetRenderState(D3DRS_STENCILENABLE, FALSE);
+            dev->SetTextureStageState(0, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_DISABLE);
+            dev->SetTextureStageState(0, D3DTSS_TEXCOORDINDEX, 0);
             dev->SetRenderState(D3DRS_ZENABLE, FALSE);
             dev->SetRenderState(D3DRS_ZWRITEENABLE, FALSE);
             dev->SetRenderState(D3DRS_CULLMODE, D3DCULL_NONE);
@@ -807,6 +852,8 @@ struct LoadingHudRenderer {
 static LoadingHudRenderer g_renderer;
 
 } // namespace
+
+void LoadingHud_Poll() { throughput.update(); }
 
 void LoadingHud_Render(void* pD3DDevice9) {
     g_renderer.Render(static_cast<IDirect3DDevice9*>(pD3DDevice9));

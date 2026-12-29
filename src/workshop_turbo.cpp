@@ -1,3 +1,4 @@
+#include "process_storage.h"
 #include "config.h"
 #include "ui_text.h"
 #include "prewarm_plan.h"
@@ -413,7 +414,8 @@ static std::condition_variable  g_poolCv;
 static std::deque<ExtractTask>  g_extractQueue;
 static std::unordered_set<uint64_t> g_downloadRequested;
 static std::unordered_set<uint64_t> g_extractSubmitted;
-static std::vector<std::thread> g_extractWorkers;
+static ProcessStorage<std::vector<std::thread>> g_extractWorkersStorage;
+static auto& g_extractWorkers = g_extractWorkersStorage.get();
 static std::atomic<bool>        g_poolStarted{false};
 static std::atomic<bool>        g_poolStop{false};
 static std::wstring             g_cacheDir;
@@ -1163,7 +1165,8 @@ static std::unordered_set<std::wstring> g_luaCacheQueued;
 // owns the request, so even failed disk operations can be retried later.
 static constexpr size_t kLuaWriteLimit = 32 * 1024 * 1024, kLuaWriteCount = 4096;
 static size_t g_luaWriteBytes = 0; // protected by g_luaCacheMtx
-static std::vector<std::thread>    g_luaCacheWorkers;
+static ProcessStorage<std::vector<std::thread>> g_luaCacheWorkersStorage;
+static auto& g_luaCacheWorkers = g_luaCacheWorkersStorage.get();
 static std::atomic<bool>           g_luaCachePoolStarted{false};
 static std::atomic<bool>           g_luaCachePoolStop{false};
 static std::wstring                g_luaCacheDir;
@@ -1784,7 +1787,8 @@ static std::mutex              g_specQueueMtx;
 static std::condition_variable g_specQueueCv;
 static std::deque<SpecUnpackTask> g_specQueue;
 static std::unordered_set<SpecUnpackKey, SpecUnpackKeyHash> g_specQueuedKeys;
-static std::vector<std::thread>   g_specWorkers;
+static ProcessStorage<std::vector<std::thread>> g_specWorkersStorage;
+static auto& g_specWorkers = g_specWorkersStorage.get();
 static std::atomic<bool>       g_specPoolStarted{false};
 static std::atomic<bool>       g_specPoolStop{false};
 

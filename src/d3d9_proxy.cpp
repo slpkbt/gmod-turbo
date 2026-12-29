@@ -145,6 +145,11 @@ static bool LoadD3D9Exports(HMODULE h) {
 }
 
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
+    // Installed device callbacks and outstanding slab blocks require this
+    // proxy to outlive the engine. Pin once, outside DllMain.
+    HMODULE self=nullptr;
+    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_PIN|GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS,
+            reinterpret_cast<LPCWSTR>(&InitBackendOnce),&self)) return FALSE;
     TurboLogInit();
     TurboLog("============================================================");
     TurboLog("GMod Turbo x64 7.0.0 RC | FastBoot, repeat joins and live Workshop streaming");
@@ -536,7 +541,7 @@ static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT*
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
-    if (g_cfg.modernConsole) console::attach(g_deviceFocusHwnd);
+    console::attach(g_deviceFocusHwnd); // F11 text input also uses the game window.
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
@@ -548,7 +553,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
     LoadingHud_Render(dev);
-    if (g_cfg.modernConsole) console::attach(g_deviceFocusHwnd);
+    console::attach(g_deviceFocusHwnd); // F11 text input also uses the game window.
     TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
@@ -560,6 +565,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetRenderTarget(IDirect3DDevice9* dev, DWO
     // D3D9 implicitly resets viewport when RT 0 changes — keep viewport cache 100% coherent!
     if (idx == 0) {
         g_cache.viewportValid = false;
+        g_cache.scissorValid = false;
     }
     return g_origSetRenderTarget(dev, idx, rt);
 }
@@ -673,6 +679,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetFVF(IDirect3DDevice9* dev, DWORD fvf) {
         }
         return hr;
     }
+    g_cache.vdeclValid = false;
     return g_origSetFVF(dev, fvf);
 }
 
@@ -738,6 +745,7 @@ static HRESULT STDMETHODCALLTYPE Hook_SetVertexDecl(IDirect3DDevice9* dev, IDire
         }
         return hr;
     }
+    g_cache.fvfValid = false;
     return g_origSetVertexDecl(dev, decl);
 }
 
@@ -947,12 +955,12 @@ static void HookDeviceVTable(IDirect3DDevice9* dev, bool isEx) {
     ok |= PatchVTableSlot(dev, 89,  Hook_SetFVF,            &g_origSetFVF);
     ok |= PatchVTableSlot(dev, 92,  Hook_SetVertexShader,   &g_origSetVertexShader);
     ok |= PatchVTableSlot(dev, 94,  Hook_SetVSConstF,       &g_origSetVSConstF);
-    ok |= PatchVTableSlot(dev, 96,  Hook_SetVSConstB,       &g_origSetVSConstB);
+    ok |= PatchVTableSlot(dev, 98,  Hook_SetVSConstB,       &g_origSetVSConstB);
     ok |= PatchVTableSlot(dev, 100, Hook_SetStreamSource,   &g_origSetStreamSource);
     ok |= PatchVTableSlot(dev, 104, Hook_SetIndices,        &g_origSetIndices);
     ok |= PatchVTableSlot(dev, 107, Hook_SetPixelShader,    &g_origSetPixelShader);
     ok |= PatchVTableSlot(dev, 109, Hook_SetPSConstF,       &g_origSetPSConstF);
-    ok |= PatchVTableSlot(dev, 111, Hook_SetPSConstB,       &g_origSetPSConstB);
+    ok |= PatchVTableSlot(dev, 113, Hook_SetPSConstB,       &g_origSetPSConstB);
 
     if (isEx) {
         ok |= PatchVTableSlot(dev, 121, Hook_PresentEx, &g_origPresentEx);
@@ -1103,12 +1111,8 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {
         wchar_t* slash = wcsrchr(g_moduleDir, L'\\');
         if (slash) *slash = L'\0';
     } else if (reason == DLL_PROCESS_DETACH) {
-        TurboMenu_Shutdown();
-        LoadingHud_Shutdown();
-        RenderTurbo_Shutdown();
-        EnginePatch_Shutdown();
+        // Loader lock. Do not wait for threads, enter CRT locks or touch D3D.
         MemTurbo_Shutdown();
-        if (g_logFile) fflush(g_logFile);
     }
     return TRUE;
 }

@@ -1,3 +1,4 @@
+#include "process_storage.h"
 #include "config.h"
 #include "frame_profile.h"
 #include "prop_commands.h"
@@ -348,7 +349,8 @@ static inline size_t HashPtr(const void* p) {
 }
 
 #include "pose_worker.h"
-static PoseWorker g_poses;
+static ProcessStorage<PoseWorker> g_posesStorage;
+static auto& g_poses = g_posesStorage.get();
 static PoseTask* g_poseStorage = nullptr;
 
 // On the main thread we already have the entity origin during animation.
@@ -1656,7 +1658,8 @@ private:
     uint32_t                 workerCount_ = 0;
 };
 
-static RenderJobPool g_jobPool;
+static ProcessStorage<RenderJobPool> g_jobPoolStorage;
+static auto& g_jobPool = g_jobPoolStorage.get();
 static inline bool SmallForPreset(const Vec3& bmin, const Vec3& bmax, float distSq, TurboPreset preset) {
     if (preset == TurboPreset::Quality) return false;
     float minDistSq = 1400.0f * 1400.0f;
@@ -1686,7 +1689,8 @@ static inline bool SmallForPreset(const Vec3& bmin, const Vec3& bmax, float dist
 }
 #include "prop_prepass.h"
 #include "depth_worker.h"
-static DepthWorker g_depth;
+static ProcessStorage<DepthWorker> g_depthStorage;
+static auto& g_depth = g_depthStorage.get();
 
 template<class Task>
 static void RunMapTask(bool parallel, const Task& task) {
@@ -2536,9 +2540,7 @@ static void Hook_ShadowPreRender(void* self) {
             g_hud.lua_last_tick.store(0, std::memory_order_relaxed);
             g_hud.last_active_tick.store(0, std::memory_order_relaxed);
         }
-        if (FastJoin_IsInProgress()) {
-            FastJoin_OnFirstWorldFrame();
-        }
+        FastJoin_OnFirstWorldFrame();
     } else {
         g_hud.in_world.store(false, std::memory_order_release);
     }

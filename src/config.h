@@ -27,7 +27,7 @@ struct TurboConfig {
     bool frame_profile = false;
 
     // Rendering backend
-    bool use_dxvk = true;
+    bool use_dxvk = false; // Native D3D9 first, DXVK remains opt-in on clean installs.
     bool enable_borderless_fullscreen = true; // v4.1: Native-res borderless windowed (zero black-screen mode switch & instant Alt-Tab)
     bool enable_state_cache = true;
     bool queued_materials = true;
@@ -36,12 +36,12 @@ struct TurboConfig {
     bool enable_resource_cache = true; // v3.2: SetTexture/VS/PS/Decl/Stream/Indices/ConstB cache
 
     // v3.2/v3.6 Deep Engine Optimizations
-    bool enable_slab_allocator = true;  // tier0.dll g_pMemAlloc lock-free thread-local slab
+    bool enable_slab_allocator = true;  // tier0.dll g_pMemAlloc thread-local slab
     bool enable_bone_cache = true;      // Adaptive + Behind-Camera Frustum C_BaseAnimating::SetupBones cache
-    bool enable_smart_shadows = true;   // Half-rate RTT shadow cache in Quality preset
+    bool enable_smart_shadows = true;   // Optional Custom half-rate shadow cache
     bool enable_hiz_occlusion = true;   // Conservative BSP worldspawn software Hi-Z occlusion culler
     bool enable_staticprop_cull = true; // v3.6: StaticPropMgr Hi-Z + Screen-Size Projected Culler
-    bool enable_surface_turbo = true;   // v3.6/v4.1: VGUI_Surface030 GetTextSize/CharWidth L1 + DrawSetTextureRGBA + zero-alpha DrawPrintText
+    bool enable_surface_turbo = true;   // v3.6/v4.1: VGUI_Surface030 GetTextSize/CharWidth L1 + DrawSetTextureRGBA
     bool enable_filesystem_cache = true;// v4.1: VFileSystem022 lock-free negative-lookup cache (kills mid-combat ZwReadFile stalls)
     bool enable_particle_cull = true;   // v4.1: CNewParticleEffect behind-camera, distance & BSP Hi-Z culler
     bool enable_interp_throttle = true; // v4.1: Behind-camera & far C_BaseEntity/C_BaseAnimating::Interpolate throttle
@@ -100,8 +100,7 @@ struct TurboConfig {
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool remember_join_files = true;
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
-    bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
-    bool enable_fast_quit = false;         // v4.4 FastQuit: 0.6s clean exit watchdog after Host_WriteConfiguration (kills 5-10s quit hang)
+    bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: restore CEF priority and avoid redundant material recomputation
     bool enable_parallel_lua_unpack = true; // v4.4 Parallel Speculative LZMA unpack for GModDataPack Starting Lua (6-8 threads)
     bool enable_sqlite_wal = true;        // v4.4 SQLite WAL + 64MB mmap for cl.db/mn.db/sv.db (kills inventory/addon sql.Query microstutters)
     bool enable_fastdl_parallel = true;   // v4.4 8-thread WinHTTP keep-alive FastDL pre-downloader (sv_downloadurl)
@@ -171,7 +170,6 @@ struct TurboStats {
     std::atomic<uint64_t> fastjoin_workshop_bursts{0};
     std::atomic<double>   fastjoin_last_sec{0.0};
     std::atomic<double>   fastdisconnect_last_ms{0.0};
-    std::atomic<uint64_t> fastdisconnect_async_cancels{0};
     std::atomic<uint64_t> lua_spec_unpacked{0};
     std::atomic<uint64_t> fastdl_prefetched{0};
     std::atomic<uint64_t> console_spam_filtered{0};
@@ -297,6 +295,7 @@ void FileSystemTurbo_Invalidate();
 void FileSystemTurbo_Shutdown();
 
 // Native D3D9 Loading & Network Telemetry HUD Overlay
+void LoadingHud_Poll();
 void LoadingHud_Render(void* pD3DDevice9);
 void LoadingHud_OnReset();
 void LoadingHud_Shutdown();
@@ -320,4 +319,5 @@ void RenderTurbo_Shutdown();
 // v3.3 Server Browser Turbo (Steam priority hook + Async Winsock2 UDP A2S_INFO + Menu Lua/JS Batcher)
 void ServerBrowserTurbo_TryHook();
 void ServerBrowserTurbo_OnMenuCycle(void* pMenuLuaState);
+void ServerBrowserTurbo_OnMenuClose();
 void ServerBrowserTurbo_Shutdown();

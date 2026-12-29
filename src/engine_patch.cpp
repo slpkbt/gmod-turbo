@@ -2,7 +2,7 @@
 #include "visual_policy.h"
 #include "ui_text.h"
 #include "console.h"
-#include "frame_profile.h"
+#include "frame_window.h"
 #include "gc_pacing.h"
 #include "read_ahead.h"
 #include "fastboot_v4.h"
@@ -93,7 +93,8 @@ void FastBoot_InjectCommandLine() {
     // Only inject if user didn't explicitly pass -fullscreen / -windowed / -sw in Steam Launch Options.
     if (g_cfg.enable_borderless_fullscreen &&
         fnFind(pCmd, "-fullscreen") == 0 &&
-        fnFind(pCmd, "-full") == 0) {
+        fnFind(pCmd, "-full") == 0 && fnFind(pCmd, "-windowed") == 0 &&
+        fnFind(pCmd, "-sw") == 0 && fnFind(pCmd, "-startwindowed") == 0) {
         DEVMODEW dm{};
         dm.dmSize = sizeof(dm);
         DWORD natW = 0, natH = 0;
@@ -102,12 +103,10 @@ void FastBoot_InjectCommandLine() {
             natW = dm.dmPelsWidth;
             natH = dm.dmPelsHeight;
         }
-        if (fnFind(pCmd, "-windowed") == 0 && fnFind(pCmd, "-sw") == 0 && fnFind(pCmd, "-startwindowed") == 0) {
-            fnAppend(pCmd, "-windowed", nullptr);
-            if (!addedList.empty()) addedList += ' ';
-            addedList += "-windowed";
-            ++added;
-        }
+        fnAppend(pCmd, "-windowed", nullptr);
+        if (!addedList.empty()) addedList += ' ';
+        addedList += "-windowed";
+        ++added;
         if (fnFind(pCmd, "-noborder") == 0) {
             fnAppend(pCmd, "-noborder", nullptr);
             if (!addedList.empty()) addedList += ' ';
@@ -338,38 +337,17 @@ using FnNtQueryInfoThread    = LONG (NTAPI*)(HANDLE ThreadHandle, ULONG ThreadIn
 static constexpr ULONG kThreadQuerySetWin32StartAddress = 9;
 
 // ---------------------------------------------------------------------------
-// Universal CPU Topology (Hybrid P/E-Cores AND Homogeneous AMD/Intel CPUs)
-//   - Tier A (>= 6 fast/physical cores): Exclusive Core 0 (Main), Core 1 (Render),
-//     Cores 2..N-1 (Workers/Hi-Z/DXVK), E-cores or Cores 2..N-1 (CEF/BG).
-//   - Tier B (4..5 physical cores): Core 0 isolated for Main (hard-pin if >=8 logical),
-//     Cores 1..N-1 for Render/Workers/2-thread Hi-Z.
-//   - Tier C (<= 3 physical cores, weak CPUs): No hard affinity pins (OS balanced),
-//     ideal-processor hints only, single-threaded Hi-Z so cores are never oversubscribed.
+// Evaluate process limits before computing fast-core slots and worker masks.
 // ---------------------------------------------------------------------------
-struct CpuTopology {
-    DWORD_PTR pCoreMask       = 0;
-    DWORD_PTR mainCoreMask    = 0;
-    DWORD_PTR renderCoreMask  = 0;
-    DWORD_PTR workerPCoreMask = 0;
-    DWORD_PTR bgMask          = 0;
-    DWORD_PTR eCoreMask       = 0;
-    DWORD_PTR allMask         = 0;
-    uint32_t  pCorePhysicalCount = 0;
-    uint32_t  pCoreLogicalCount  = 0;
-    uint32_t  eCoreCount         = 0;
-    uint32_t  totalLogical       = 0;
-    uint32_t  hizWorkerCount     = 0;
-    uint8_t   pCorePrimaryCpus[64] = {};
-    DWORD_PTR pCoreFullMasks[64]   = {};
-    bool      isHybrid           = false;
-    bool      hasAVX2            = false;
-};
-
-static CpuTopology g_topo;
+#include "cpu_topology.h"
+static cpu::Topology g_topo;
 static DWORD       g_mainThreadId   = 0;
 static std::atomic<DWORD> g_renderThreadId{0};
 static std::atomic<bool>  g_running{false};
 static HANDLE      g_watcherThread  = nullptr;
+static HANDLE      g_stopWatcher    = nullptr;
+static bool        g_timerPeriod    = false;
+static bool        g_timerHigh      = false;
 static bool        g_bannerPrinted  = false;
 
 static LARGE_INTEGER g_qpcFreq{};
@@ -426,97 +404,15 @@ static void BoostCurrentThreadMmcss(int avrtPrio, const char* label) {
 }
 
 static void DetectCpuTopology() {
-    DWORD len = 0;
-    GetLogicalProcessorInformationEx(RelationProcessorCore, nullptr, &len);
-    if (len == 0) return;
-
-    std::vector<uint8_t> buf(len);
-    if (!GetLogicalProcessorInformationEx(RelationProcessorCore,
-        reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data()), &len)) {
-        return;
-    }
-
-    BYTE maxEff = 0;
-    BYTE minEff = 255;
-    size_t off = 0;
-    while (off < len) {
-        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (info->Relationship == RelationProcessorCore) {
-            if (info->Processor.EfficiencyClass > maxEff) maxEff = info->Processor.EfficiencyClass;
-            if (info->Processor.EfficiencyClass < minEff) minEff = info->Processor.EfficiencyClass;
-        }
-        off += info->Size;
-    }
-
-    g_topo.isHybrid = (maxEff > minEff);
-
-    off = 0;
-    while (off < len) {
-        auto* info = reinterpret_cast<PSYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX>(buf.data() + off);
-        if (info->Relationship == RelationProcessorCore && info->Processor.GroupCount > 0 && info->Processor.GroupMask[0].Group == 0) {
-            DWORD_PTR mask = info->Processor.GroupMask[0].Mask;
-            uint32_t bits = 0;
-            uint8_t firstBit = 255;
-            for (uint8_t b = 0; b < 64; ++b) {
-                if (mask & (DWORD_PTR(1) << b)) {
-                    if (firstBit == 255) firstBit = b;
-                    ++bits;
-                }
-            }
-            g_topo.allMask |= mask;
-            g_topo.totalLogical += bits;
-            if (info->Processor.EfficiencyClass == maxEff) {
-                g_topo.pCoreMask |= mask;
-                g_topo.pCoreLogicalCount += bits;
-                if (g_topo.pCorePhysicalCount < 64 && firstBit != 255) {
-                    g_topo.pCorePrimaryCpus[g_topo.pCorePhysicalCount] = firstBit;
-                    g_topo.pCoreFullMasks[g_topo.pCorePhysicalCount]   = mask;
-                }
-                g_topo.pCorePhysicalCount++;
-            } else {
-                g_topo.eCoreMask |= mask;
-                g_topo.eCoreCount += bits;
-            }
-        }
-        off += info->Size;
-    }
-
-    if (g_topo.pCoreMask == 0) {
-        DWORD_PTR procMask = 0, sysMask = 0;
-        GetProcessAffinityMask(GetCurrentProcess(), &procMask, &sysMask);
-        g_topo.pCoreMask = procMask;
-        g_topo.allMask   = procMask;
-    }
-
+    g_topo = cpu::detect();
     g_topo.hasAVX2 = DetectAVX2Support();
-
-    // Universal scheduling tier selection (works cleanly on Hybrid Intel, AMD Ryzen, old 4-core & weak 2-core CPUs!)
-    if (g_topo.pCorePhysicalCount >= 6 && g_topo.pCoreFullMasks[0] != 0 && g_topo.pCoreFullMasks[1] != 0) {
-        // Tier A (6+ fast/physical cores): Exclusive Core 0 (Main) + Core 1 (Render) + Cores 2..N-1 (Workers/Hi-Z)
-        g_topo.mainCoreMask    = DWORD_PTR(1) << g_topo.pCorePrimaryCpus[0];
-        g_topo.renderCoreMask  = DWORD_PTR(1) << g_topo.pCorePrimaryCpus[1];
-        DWORD_PTR rest         = g_topo.pCoreMask & ~g_topo.pCoreFullMasks[0] & ~g_topo.pCoreFullMasks[1];
-        g_topo.workerPCoreMask = rest ? rest : g_topo.pCoreMask;
-        g_topo.bgMask          = g_topo.eCoreMask ? g_topo.eCoreMask : g_topo.workerPCoreMask;
-        g_topo.hizWorkerCount  = std::min<uint32_t>(4u, g_topo.pCorePhysicalCount - 2u);
-    } else if (g_topo.pCorePhysicalCount >= 4 && g_topo.pCoreFullMasks[0] != 0) {
-        // Tier B (4..5 physical cores): Isolate Core 0 for Main (hard-pin if >=8 logical threads), Cores 1..N-1 for Workers/2-thr Hi-Z
-        DWORD_PTR nonCore0     = g_topo.pCoreMask & ~g_topo.pCoreFullMasks[0];
-        g_topo.mainCoreMask    = (g_topo.pCoreLogicalCount >= 8) ? (DWORD_PTR(1) << g_topo.pCorePrimaryCpus[0]) : g_topo.pCoreMask;
-        g_topo.renderCoreMask  = nonCore0 ? nonCore0 : g_topo.pCoreMask;
-        g_topo.workerPCoreMask = nonCore0 ? nonCore0 : g_topo.pCoreMask;
-        g_topo.bgMask          = g_topo.eCoreMask ? g_topo.eCoreMask : g_topo.workerPCoreMask;
-        g_topo.hizWorkerCount  = 2u;
-    } else {
-        // Tier C (<= 3 physical cores / weak CPUs): No hard affinity pins (OS balanced), single-threaded Hi-Z
-        g_topo.mainCoreMask    = g_topo.pCoreMask;
-        g_topo.renderCoreMask  = g_topo.pCoreMask;
-        g_topo.workerPCoreMask = g_topo.pCoreMask;
-        g_topo.bgMask          = g_topo.eCoreMask ? g_topo.eCoreMask : g_topo.allMask;
-        g_topo.hizWorkerCount  = 0u;
+    if (!g_cfg.enable_hybrid_affinity) {
+        // Background readers and the watcher also use these masks directly.
+        g_topo.eCoreMask = g_topo.bgMask = 0;
+        g_topo.mainCoreMask = g_topo.renderCoreMask = 0;
     }
 
-    TurboLog("CPU Topology v6.0: hybrid=%d AVX2=%d | FastCores=%u (%u logical) E-cores=%u total=%u | Main=0x%llX Render=0x%llX Workers=0x%llX BG=0x%llX HiZWorkers=%u",
+    TurboLog("CPU Topology v7: hybrid=%d AVX2=%d | FastCores=%u (%u logical) E-cores=%u total=%u | Main=0x%llX Render=0x%llX Workers=0x%llX BG=0x%llX HiZWorkers=%u",
              g_topo.isHybrid ? 1 : 0, g_topo.hasAVX2 ? 1 : 0,
              g_topo.pCorePhysicalCount, g_topo.pCoreLogicalCount, g_topo.eCoreCount, g_topo.totalLogical,
              (unsigned long long)g_topo.mainCoreMask, (unsigned long long)g_topo.renderCoreMask,
@@ -529,10 +425,8 @@ static void PinThreadToPCores(DWORD tid, int priority, uint32_t idealCoreSlot) {
     HANDLE h = OpenThread(THREAD_SET_INFORMATION | THREAD_QUERY_INFORMATION, FALSE, tid);
     if (!h) return;
     DisableThreadPowerThrottling(h);
-    DWORD_PTR mask = g_topo.pCoreMask;
-    if (idealCoreSlot == 0 && g_topo.mainCoreMask != 0)        mask = g_topo.mainCoreMask;
-    else if (idealCoreSlot == 1 && g_topo.renderCoreMask != 0) mask = g_topo.renderCoreMask;
-    SetThreadAffinityMask(h, mask);
+    const auto mask = idealCoreSlot == 0 ? g_topo.mainCoreMask : g_topo.renderCoreMask;
+    if (mask) SetThreadAffinityMask(h, mask);
     if (g_topo.pCorePhysicalCount > 0) {
         DWORD ideal = g_topo.pCorePrimaryCpus[idealCoreSlot % g_topo.pCorePhysicalCount];
         SetThreadIdealProcessor(h, ideal);
@@ -543,24 +437,16 @@ static void PinThreadToPCores(DWORD tid, int priority, uint32_t idealCoreSlot) {
 
 DWORD_PTR EnginePatch_GetHiZWorkerMask() {
     if (!g_cfg.enable_hybrid_affinity || !g_cfg.pin_visibility_workers) return 0;
-    return g_topo.workerPCoreMask ? g_topo.workerPCoreMask : g_topo.allMask;
+    return g_topo.workerPCoreMask;
 }
-DWORD_PTR EnginePatch_GetBgMask()         { return g_topo.bgMask ? g_topo.bgMask : g_topo.allMask; }
+DWORD_PTR EnginePatch_GetBgMask()         { return g_topo.bgMask; }
 uint32_t  EnginePatch_GetHiZWorkerCount() { return g_topo.hizWorkerCount; }
 bool      EnginePatch_HasAVX2()           { return g_topo.hasAVX2; }
 
 // ---------------------------------------------------------------------------
 // Module Helper & Wildcard Signature Scanner
 // ---------------------------------------------------------------------------
-static bool AddressInModule(uintptr_t addr, const char* modName) {
-    HMODULE h = GetModuleHandleA(modName);
-    if (!h) return false;
-    auto* dos = reinterpret_cast<const IMAGE_DOS_HEADER*>(h);
-    auto* nt  = reinterpret_cast<const IMAGE_NT_HEADERS*>(reinterpret_cast<const uint8_t*>(h) + dos->e_lfanew);
-    uintptr_t start = reinterpret_cast<uintptr_t>(h);
-    uintptr_t end   = start + nt->OptionalHeader.SizeOfImage;
-    return addr >= start && addr < end;
-}
+#include "cpu_watcher.h"
 
 static uint8_t* FindPatternInModule(HMODULE hMod, const int16_t* pat, size_t patLen) {
     if (!hMod) return nullptr;
@@ -596,12 +482,16 @@ static uint8_t* FindPatternInModule(HMODULE hMod, const int16_t* pat, size_t pat
 using FnIThreadPool_NumThreads = int (*)(void* self);
 
 static void RefreshThreadPoolCount() {
+    // Init and LuaInit own the engine interface. Dedicated Present and
+    // the background watcher consume the last published sample only.
+    if (GetCurrentThreadId() != g_mainThreadId) return;
     HMODULE hVstd = GetModuleHandleA("vstdlib.dll");
     if (!hVstd) return;
     auto** ppPool = reinterpret_cast<void**>(GetProcAddress(hVstd, "g_pThreadPool"));
     if (ppPool && *ppPool) {
         void* pool = *ppPool;
         void** vt = *reinterpret_cast<void***>(pool);
+        if (!vt || !vt[7]) return;
         auto fnNumThreads = reinterpret_cast<FnIThreadPool_NumThreads>(vt[7]);
         int n = fnNumThreads(pool);
         if (n >= 0 && n <= 128) {
@@ -628,28 +518,12 @@ static void PatchGlobalThreadPool() {
         0xC7, 0x44, 0x24, 0x24, 0x04, 0x00, 0x00, 0x00
     };
 
-    uint32_t targetThreads = 6;
-    if (g_cfg.threadpool_max_threads > 0) {
-        targetThreads = static_cast<uint32_t>(std::clamp(g_cfg.threadpool_max_threads, 4, 16));
-    } else if (g_topo.pCorePhysicalCount >= 4) {
-        // 4+ physical cores: full parallel bone-setup headroom on workerPCoreMask (off Core 0!)
-        targetThreads = std::clamp(g_topo.pCorePhysicalCount + 2u, 6u, 12u);
-    } else {
-        // Weak 2-3 core CPUs: match logical threads (min 4) so we never oversubscribe!
-        targetThreads = std::clamp(g_topo.totalLogical, 4u, 6u);
+    const uint32_t targetThreads = cpu::poolCap(g_topo, g_cfg.threadpool_max_threads);
+    if (!targetThreads) {
+        TurboLog("ThreadPool: keeping stock limits for this CPU allocation.");
+        return;
     }
-
     uint8_t* hit4 = FindPatternInModule(hVstd, kCap4Pattern, sizeof(kCap4Pattern) / sizeof(kCap4Pattern[0]));
-    if (hit4) {
-        uint8_t* immPtr = hit4 + 16;
-        DWORD oldProt = 0;
-        if (VirtualProtect(immPtr, sizeof(uint32_t), PAGE_EXECUTE_READWRITE, &oldProt)) {
-            *reinterpret_cast<uint32_t*>(immPtr) = targetThreads;
-            VirtualProtect(immPtr, sizeof(uint32_t), oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), immPtr, sizeof(uint32_t));
-            TurboLog("ThreadPool: Patched CGlobalThreadPool::Start cap 4 -> %u at %p", targetThreads, immPtr);
-        }
-    }
 
     // Patch 2: CThreadPool::Start hidden 3-thread clamp ("Defaulting to limit of 3 worker threads"):
     //   x86-64 beta: 83 C5 FE 83 FD 03 7E 12  (add ebp,-2; cmp ebp,3; jle +0x12)
@@ -668,16 +542,25 @@ static void PatchGlobalThreadPool() {
     if (!hit3) {
         hit3 = FindPatternInModule(hVstd, kCap3PatternPub, sizeof(kCap3PatternPub) / sizeof(kCap3PatternPub[0]));
     }
-    if (hit3) {
-        uint8_t* jlePtr = hit3 + 6;
-        DWORD oldProt = 0;
-        if (VirtualProtect(jlePtr, 1, PAGE_EXECUTE_READWRITE, &oldProt)) {
-            *jlePtr = 0xEB; // jle -> jmp (skips clamp to 3)
-            VirtualProtect(jlePtr, 1, oldProt, &oldProt);
-            FlushInstructionCache(GetCurrentProcess(), jlePtr, 1);
-            TurboLog("ThreadPool: Bypassed CThreadPool::Start hidden 3-thread clamp at %p (real cap=%u)", jlePtr, targetThreads);
-        }
+    // Never unlock the hidden clamp if its companion cap wasn't found.
+    if (!hit4 || !hit3) {
+        TurboLog("ThreadPool: incomplete signature pair, stock limits retained.");
+        return;
     }
+    uint8_t* cap = hit4 + 16;
+    uint8_t* branch = hit3 + 6;
+    DWORD oldCap = 0, oldBranch = 0, ignored = 0;
+    if (!VirtualProtect(cap, sizeof(targetThreads), PAGE_EXECUTE_READWRITE, &oldCap)) return;
+    const bool writable = VirtualProtect(branch, 1, PAGE_EXECUTE_READWRITE, &oldBranch);
+    if (writable) {
+        std::memcpy(cap, &targetThreads, sizeof(targetThreads));
+        *branch = 0xEB;
+        VirtualProtect(branch, 1, oldBranch, &ignored);
+        FlushInstructionCache(GetCurrentProcess(), branch, 1);
+        FlushInstructionCache(GetCurrentProcess(), cap, sizeof(targetThreads));
+        TurboLog("ThreadPool: applied both limits, requested cap=%u", targetThreads);
+    }
+    VirtualProtect(cap, sizeof(targetThreads), oldCap, &ignored);
 
     RefreshThreadPoolCount();
     TurboLog("ThreadPool: initial NumThreads()=%u", g_stats.threadpool_threads.load());
@@ -927,17 +810,18 @@ void EnginePatch_OnHotReloadMainThread() {
         return;
     }
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GMod Turbo 7.0.0] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
+    TurboConsoleMsg(ui::tr("[GMod Turbo 7.0.0] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
+                "[GMod Turbo 7.0.0] Настройки загружены | Профиль %s | Состояния %s | Ресурсы %s | Кости %s | Hi-Z %s | Объекты %s | Частицы %s | Интерполяция %s | VGUI %s | Файлы %s"),
                     TurboPresetName(g_cfg.preset),
-                    g_cfg.enable_state_cache ? "ON" : "OFF",
-                    g_cfg.enable_resource_cache ? "ON" : "OFF",
-                    g_cfg.enable_bone_cache ? "ON" : "OFF",
-                    g_cfg.enable_hiz_occlusion ? "ON" : "OFF",
-                    g_cfg.enable_staticprop_cull ? "ON" : "OFF",
-                    g_cfg.enable_particle_cull ? "ON" : "OFF",
-                    g_cfg.enable_interp_throttle ? "ON" : "OFF",
-                    g_cfg.enable_surface_turbo ? "ON" : "OFF",
-                    g_cfg.enable_filesystem_cache ? "ON" : "OFF");
+                    g_cfg.enable_state_cache ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_resource_cache ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_bone_cache ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_hiz_occlusion ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_staticprop_cull ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_particle_cull ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_interp_throttle ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_surface_turbo ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."),
+                    g_cfg.enable_filesystem_cache ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."));
 }
 
 static std::atomic<bool> g_combatProfActive{false};
@@ -965,7 +849,8 @@ static bool IsSystemWaitModuleName(const char* name) {
 
 void EnginePatch_StartCombatProfiler() {
     if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
-        TurboConsoleMsg("[GMod Turbo 7.0.0] Combat Profiler already running (wait for 10s capture to finish)...");
+        TurboConsoleMsg(ui::tr("[GMod Turbo 7.0.0] Combat Profiler already running (wait for 10s capture to finish)...",
+                "[GMod Turbo 7.0.0] Профилирование уже идёт. Дождитесь конца записи."));
         return;
     }
 
@@ -975,7 +860,8 @@ void EnginePatch_StartCombatProfiler() {
     DWORD mainTid   = g_mainThreadId;
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
 
-    TurboConsoleMsg("[GMod Turbo 7.0.0] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
+    TurboConsoleMsg(ui::tr("[GMod Turbo 7.0.0] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
+                "[GMod Turbo 7.0.0] Профилирование начато на 10 с, 100 Гц. Основной поток %lu, рендер %lu."),
                     mainTid, renderTid);
 
     std::thread([mainTid, renderTid]() {
@@ -1125,7 +1011,8 @@ void EnginePatch_StartCombatProfiler() {
                          modVec[i].first.c_str(), 100.0 * double(modVec[i].second) / double(rips.size()));
                 modLine += tmp;
             }
-            TurboConsoleMsg("[CombatProf %s MODS | %zu samples] %s", title, rips.size(), modLine.c_str());
+            TurboConsoleMsg(ui::tr("[CombatProf %s MODS | %zu samples] %s",
+                "[Профиль %s | Модули, выборок %zu] %s"), title, rips.size(), modLine.c_str());
 
             std::vector<std::pair<std::string, uint32_t>> hotVec(byBucket.begin(), byBucket.end());
             std::sort(hotVec.begin(), hotVec.end(), [](const auto& a, const auto& b) { return a.second > b.second; });
@@ -1137,10 +1024,12 @@ void EnginePatch_StartCombatProfiler() {
                          hotVec[i].first.c_str(), 100.0 * double(hotVec[i].second) / double(rips.size()));
                 hotLine += tmp;
             }
-            TurboConsoleMsg("[CombatProf %s TOP-%d] %s", title, topN, hotLine.c_str());
+            TurboConsoleMsg(ui::tr("[CombatProf %s TOP-%d] %s",
+                "[Профиль %s | Первые %d] %s"), title, topN, hotLine.c_str());
         };
 
-        TurboConsoleMsg("========== [GModTurbo v6.1 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+        TurboConsoleMsg(ui::tr("========== [GMod Turbo 7.0.0 Combat Profiler DONE: %.1f FPS over %.1fs | Preset=%s | Draws/f=%.0f] ==========",
+                "[GMod Turbo 7.0.0] Замер завершён | %.1f FPS за %.1f с | Профиль %s | Отрисовок на кадр %.0f"),
                         avgFps, sec, TurboPresetName(g_cfg.preset), g_stats.last_avg_draws.load(std::memory_order_relaxed));
         reportThread("MAIN", mainRips, 8);
 
@@ -1162,7 +1051,8 @@ void EnginePatch_StartCombatProfiler() {
                          wVec[i].first.c_str(), 100.0 * double(wVec[i].second) / double(mainRips.size()));
                 wLine += tmp;
             }
-            TurboConsoleMsg("[CombatProf MAIN WAIT-CALLERS | %zu/%zu] %s",
+            TurboConsoleMsg(ui::tr("[CombatProf MAIN WAIT-CALLERS | %zu/%zu] %s",
+                "[Основной поток | Ожидания %zu/%zu] %s"),
                             mainWaitCallers.size(), mainRips.size(), wLine.c_str());
         }
 
@@ -1186,12 +1076,17 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
+        ui::tr(
         "[GMod Turbo 7.0.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
         "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | Part=%llu | Interp=%llu | FS=%llu | VGUI=%llu/%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
+        "[GMod Turbo 7.0.0] Профиль %s | Вывод %s | FPS %.1f (1%% Low %.1f) | Отрисовок на кадр %.0f\n"
+        "  ЦП %uP/%uE | Пул %u | Прогрев %llu МБ (%.0f мс) | Состояния %.1f%% Константы %.1f%% Ресурсы %.1f%%\n"
+        "  Кости %llu | Hi-Z %llu (%llu треуг.) | Статика %llu | Мелкие %llu | Частицы %llu | Интерполяция %llu | Файлы %llu | VGUI %llu/%llu/%llu | Тени %llu | Slab %llu\n"
+        "  LuaJIT %llu состояний (%d МБ, %llu GC) | Мастерская %llu в очереди / %llu распаковано | Кэш Lua %llu"),
         TurboPresetName(g_cfg.preset),
-        g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
+        g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : ui::tr("Native DX9","Штатный DX9"),
         g_stats.last_avg_fps.load(std::memory_order_relaxed),
         g_stats.last_low1_fps.load(std::memory_order_relaxed),
         g_stats.last_avg_draws.load(std::memory_order_relaxed),
@@ -1361,60 +1256,10 @@ static FnCacheUsedMaterials     g_origCacheUsedMaterials     = nullptr;
 static std::atomic<bool>        g_matSysHooked{false};
 static std::mutex               g_matSysHookMtx;
 static std::atomic<uint64_t>    g_lastDisconnectTickMs{0};
-static std::atomic<bool>        g_cefDemotedActive{false};
+static cpu::Chromium g_chromium;
 
 static void RestoreChromiumPriorityNow() {
-    if (!g_cefDemotedActive.exchange(false, std::memory_order_acq_rel)) return;
-    DWORD myPid = GetCurrentProcessId();
-    DWORD_PTR fullMask = g_topo.allMask;
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-    if (snap != INVALID_HANDLE_VALUE) {
-        PROCESSENTRY32W pe{};
-        pe.dwSize = sizeof(pe);
-        if (Process32FirstW(snap, &pe)) {
-            do {
-                if (pe.th32ParentProcessID == myPid && pe.th32ProcessID != myPid) {
-                    HANDLE hChild = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                    if (hChild) {
-                        SetPriorityClass(hChild, NORMAL_PRIORITY_CLASS);
-                        if (fullMask != 0) SetProcessAffinityMask(hChild, fullMask);
-                        CloseHandle(hChild);
-                    }
-                }
-            } while (Process32NextW(snap, &pe));
-        }
-        CloseHandle(snap);
-    }
-
-    static FnNtQueryInfoThread fnNtQueryThread = reinterpret_cast<FnNtQueryInfoThread>(
-        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
-    if (!fnNtQueryThread) return;
-
-    HANDLE tsnap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
-    if (tsnap != INVALID_HANDLE_VALUE) {
-        THREADENTRY32 te{};
-        te.dwSize = sizeof(te);
-        if (Thread32First(tsnap, &te)) {
-            do {
-                if (te.th32OwnerProcessID != myPid) continue;
-                HANDLE hTh = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, te.th32ThreadID);
-                if (!hTh) continue;
-                uintptr_t startAddr = 0;
-                if (fnNtQueryThread(hTh, kThreadQuerySetWin32StartAddress, &startAddr, sizeof(startAddr), nullptr) == 0 && startAddr != 0) {
-                    if (AddressInModule(startAddr, "libcef.dll") ||
-                        AddressInModule(startAddr, "html_chromium.dll") ||
-                        AddressInModule(startAddr, "chrome_elf.dll") ||
-                        AddressInModule(startAddr, "bass.dll")) {
-                        if (fullMask != 0) SetThreadAffinityMask(hTh, fullMask);
-                        SetThreadPriority(hTh, THREAD_PRIORITY_NORMAL);
-                    }
-                }
-                CloseHandle(hTh);
-            } while (Thread32Next(tsnap, &te));
-        }
-        CloseHandle(tsnap);
-    }
+    g_chromium.restore();
 }
 
 static void Hook_UncacheUnusedMaterials(void* self, bool bRecomputeStateSnapshots) {
@@ -1678,16 +1523,9 @@ static void FinishJoin(bool firstFrame) {
     g_hud.lua_last_tick.store(0, std::memory_order_relaxed);
     g_hud.last_active_tick.store(0, std::memory_order_relaxed);
     uint64_t now = GetTickCount64();
-    if (firstFrame) {
-        LARGE_INTEGER boundary{};
-        QueryPerformanceCounter(&boundary);
-        g_spkFrameStartQpc.store(boundary.QuadPart);
-        g_spkFrameSeq.fetch_add(1,std::memory_order_release);
-        g_worldStartQpc.store(boundary.QuadPart,std::memory_order_release);
-    }
     g_fastJoinSpawnedTick.store(now, std::memory_order_release);
     // Re-enforce active preset CVars immediately after spawn AND again +2.5s later
-    // (overrides server InitPostEntity scripts that silently disable r_3dsky / detail props / water!)
+    // Quality leaves the game’s visual values untouched.
     EnginePatch_RequestApplyCVars();
     g_postSpawnCvarTick.store(now + 2500ULL, std::memory_order_release);
 
@@ -1708,7 +1546,8 @@ static void FinishJoin(bool firstFrame) {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GMod Turbo 7.0.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop ready: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+            ui::tr("[GMod Turbo 7.0.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop ready: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+                "[GMod Turbo 7.0.0] Вход [%s] за %.1f с до 3D | Мастерская %.1f с (пакетов %llu) | До Lua %.1f с | Lua и мир %.1f с | Материалы %u мс | Скрипты %llu"),
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
@@ -1721,7 +1560,18 @@ static void FinishJoin(bool firstFrame) {
     }
 }
 
-void FastJoin_OnFirstWorldFrame() { FinishJoin(true); }
+void FastJoin_OnFirstWorldFrame() {
+    // The world exists even if acceleration was disabled or timed out.
+    if (g_worldStartQpc.load(std::memory_order_relaxed) ||
+        !g_fastJoinLuaInitTick.load(std::memory_order_acquire)) return;
+    LARGE_INTEGER boundary{};
+    QueryPerformanceCounter(&boundary);
+    int64_t expected = 0;
+    if (!g_worldStartQpc.compare_exchange_strong(expected, boundary.QuadPart)) return;
+    g_spkFrameStartQpc.store(boundary.QuadPart);
+    g_spkFrameSeq.fetch_add(1, std::memory_order_release);
+    FinishJoin(true);
+}
 
 // ---------------------------------------------------------------------------
 // SQLite WAL Turbo (v4.4: cl.db / mn.db / sv.db)
@@ -1743,20 +1593,18 @@ static void TryApplySqliteWalTurbo(void* L, std::atomic<void*>& tracker, const c
         "if not (sql and sql.Query) then return '0' end "
         "local p = { "
         "  'PRAGMA journal_mode=WAL;', "
-        "  'PRAGMA synchronous=OFF;', "
         "  'PRAGMA temp_store=MEMORY;', "
         "  'PRAGMA cache_size=-16384;', "
         "  'PRAGMA mmap_size=67108864;', "
         "  'PRAGMA busy_timeout=5000;' "
         "} "
-        "for i = 1, #p do pcall(sql.Query, p[i]) end "
+        "for i = 1, #p do local ok,r=pcall(sql.Query, p[i]) if not ok or r==false then return 'failed' end end "
         "return '1'";
     if (g_luaL_loadstring(L, kSqliteWalScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
         const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
-        if (ok && ok[0] == '1') {
-            tracker.store(L, std::memory_order_release);
-            TurboLog("SQLite Turbo v6.0: Enabled WAL + 64MB mmap + 16MB cache on %s (%p).", stateName, L);
-        }
+        tracker.store(L, std::memory_order_release);
+        TurboLog("SQLite | %s settings %s, existing durability retained",stateName,
+                 ok && ok[0]=='1' ? "requested" : "unavailable");
     }
     g_lua_settop(L, savedTop);
 }
@@ -1781,9 +1629,20 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
 
             // FastJoin Zero-Pause Starting Lua: pause GC (+ disable JIT compiler in Hyper/Absurd mode!)
             // Works on BOTH CLIENT (type=0) AND local singleplayer/listen SERVER (type=1)!
-            if (g_cfg.enable_fast_join && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+            const bool client = pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed);
+            if (client && !g_cfg.enable_fast_join)
+                g_fastJoinLuaInitTick.store(GetTickCount64(), std::memory_order_release);
+            if (g_cfg.enable_fast_join && client) {
                 uint64_t now = GetTickCount64();
                 if (g_fastJoinConnectTick.load(std::memory_order_relaxed) == 0) {
+                    // A local map can start without passing through the browser.
+                    g_fastJoinSessionMatSkips = 0;
+                    g_joinMatBeforeLua = 0;
+                    g_joinScriptUs = 0;
+                    g_joinLongestUs = 0;
+                    g_joinScriptCalls = 0;
+                    g_fastJoinWorkshopDoneTick = 0;
+                    g_fastJoinSessionBurstBase = g_stats.fastjoin_workshop_bursts.load();
                     g_fastJoinConnectTick.store(now, std::memory_order_release);
                     g_fastJoinInProgress.store(true, std::memory_order_release);
                 }
@@ -1798,7 +1657,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                                g_luaJIT_setmode && JoinLoopThreshold(L,true);
                 g_joinHotLoops.store(hot);
                 g_fastJoinJitDeferred.store(hot);
-                if (!hot && g_cfg.fastjoin_mode >= 1 && g_luaJIT_setmode) {
+                if (!hot && g_cfg.enable_luajit_turbo && g_cfg.fastjoin_mode >= 1 && g_luaJIT_setmode) {
                     g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
                     g_fastJoinJitDeferred.store(true, std::memory_order_release);
                     jitOff = true;
@@ -1816,7 +1675,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                     g_lua_gc(L, kLUA_GCSTOP, 0);
                     g_fastJoinSrvGcDeferred.store(true, std::memory_order_release);
                 }
-                if (g_luaJIT_setmode) {
+                if (g_cfg.enable_luajit_turbo && g_luaJIT_setmode) {
                     g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
                     g_fastJoinSrvJitDeferred.store(true, std::memory_order_release);
                 }
@@ -1833,7 +1692,7 @@ static uintptr_t Hook_LuaInterface_Init(void* pLuaIface, void* pCallback, bool b
                     g_lua_gc(L, kLUA_GCSTOP, 0);
                     g_fastBootMenuGcDeferred.store(true, std::memory_order_release);
                 }
-                if (g_luaJIT_setmode) {
+                if (g_cfg.enable_luajit_turbo && g_luaJIT_setmode) {
                     g_luaJIT_setmode(L, 0, kLUAJIT_MODE_ENGINE | kLUAJIT_MODE_OFF);
                     g_fastBootMenuJitDeferred.store(true, std::memory_order_release);
                 }
@@ -1928,7 +1787,7 @@ static void TryInstallAndSyncHudRtCompositor(void* L) {
                 g_clientHudRtInstalledL.store(L, std::memory_order_release);
                 g_lastPushedHudRtFlag = -1;
                 TurboLog("LuaTurbo v6.0: Installed 60Hz Offscreen RT HUD Compositor (live F11 toggle, currently %s) on CLIENT %p.",
-                         g_cfg.enable_hud_rt_cache ? "ON" : "OFF", L);
+                         g_cfg.enable_hud_rt_cache ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."), L);
             }
         }
         g_lua_settop(L, savedTop);
@@ -2130,7 +1989,7 @@ static void TryInstallClientLuaExtras(void* L) {
         g_lua_settop(L, savedTop);
     }
 
-    // 2. SpawnIcon:SetModel Frame-Budget Queue + Hidden DHTML Throttle (v4.4/v5.1)
+    // 2. SpawnIcon:SetModel Frame-Budget Queue (v4.4/v5.1)
     if (g_cfg.enable_spawnicon_throttle && g_clientSpawnIconInstalledL.load(std::memory_order_relaxed) != L) {
         int savedTop = g_lua_gettop(L);
         static const char* kSpawnIconScript =
@@ -2195,24 +2054,12 @@ static void TryInstallClientLuaExtras(void* L) {
             "    end "
             "  end "
             "end "
-            "local dt = vgui.GetControlTable('DHTML') "
-            "if dt and dt.Think and not dt.__gt_th then "
-            "  local origThink = dt.Think "
-            "  dt.__gt_th = true "
-            "  dt.Think = function(self) "
-            "    if self.IsVisible and not self:IsVisible() then "
-            "      local f = FrameNumber() "
-            "      if (f % 8) ~= 0 then return end "
-            "    end "
-            "    return origThink(self) "
-            "  end "
-            "end "
             "return '1'";
         if (g_luaL_loadstring(L, kSpawnIconScript) == 0 && g_lua_pcall(L, 0, 1, 0) == 0) {
             const char* ok = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
             if (ok && ok[0] == '1') {
                 g_clientSpawnIconInstalledL.store(L, std::memory_order_release);
-                TurboLog("LuaTurbo v6.0: Installed SpawnIcon:SetModel frame-budget queue + hidden DHTML throttle on CLIENT %p.", L);
+                TurboLog("LuaTurbo v6.0: Installed SpawnIcon:SetModel frame-budget queue on CLIENT %p.", L);
             }
         }
         g_lua_settop(L, savedTop);
@@ -2226,7 +2073,7 @@ static void TryInstallClientLuaEntCache(void* L) {
 
     int savedTop = g_lua_gettop(L);
     // Zero-_G-footprint event-invalidated caches for ents.GetAll(), player.GetAll(),
-    // ents.FindByClass(), ents.FindByModel(), ents.FindByName() + 1-frame spatial
+    // ents.FindByClass() + 1-frame spatial
     // ents.FindInSphere()/FindInBox() + weak-key Entity:GetClass():
     //   - Live DarkRP callgraph profiling proved client.dll+0xCBBF0 (ents.FindByClass) ALONE
     //     consumed 11.0% of the entire Main Thread walking NextEnt + GetClassname every frame!
@@ -2240,8 +2087,6 @@ static void TryInstallClientLuaEntCache(void* L) {
         "local origEntsAll = ents.GetAll "
         "local origPlyAll = player.GetAll "
         "local origFindCls = ents.FindByClass "
-        "local origFindMdl = ents.FindByModel "
-        "local origFindNam = ents.FindByName "
         "local origFindSph = ents.FindInSphere "
         "local origFindBox = ents.FindInBox "
         "local floor, FrameNumber = math.floor, FrameNumber "
@@ -2293,7 +2138,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         "end "
         "ents.GetAll = function() "
         "  local f = FrameNumber() "
-        "  if not eSnap or f < eFrame or (f - eFrame) >= 12 then "
+        "  if not eSnap or f ~= eFrame then "
         "    eSnap = origEntsAll() "
         "    eFrame = f "
         "  end "
@@ -2301,7 +2146,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         "end "
         "player.GetAll = function() "
         "  local f = FrameNumber() "
-        "  if not pSnap or f < pFrame or (f - pFrame) >= 15 then "
+        "  if not pSnap or f ~= pFrame then "
         "    pSnap = origPlyAll() "
         "    pFrame = f "
         "  end "
@@ -2314,7 +2159,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         "    if type(key) ~= 'string' then return find(key) end "
         "    local f, gen = FrameNumber(), generation "
         "    local e = map[key] "
-        "    if e and e.gen == gen and f >= e.frame and f - e.frame < 20 then return shallowCopy(e.list) end "
+        "    if e and e.gen == gen and f == e.frame then return shallowCopy(e.list) end "
         "    local list = find(key) "
         "    e = map[key] "
         "    if not e then "
@@ -2328,8 +2173,6 @@ static void TryInstallClientLuaEntCache(void* L) {
         "  end "
         "end "
         "if origFindCls then ents.FindByClass = cacheFind(origFindCls) end "
-        "if origFindMdl then ents.FindByModel = cacheFind(origFindMdl) end "
-        "if origFindNam then ents.FindByName = cacheFind(origFindNam) end "
         "if origFindSph then "
         "  ents.FindInSphere = function(pos, rad) "
         "    if not (pos and pos.x and type(rad) == 'number') then return origFindSph(pos, rad) end "
@@ -2416,7 +2259,7 @@ static void TryInstallClientLuaEntCache(void* L) {
         const char* okStr = g_lua_tolstring ? g_lua_tolstring(L, -1, nullptr) : nullptr;
         if (okStr && okStr[0] == '1') {
             g_clientEntCacheInstalledL.store(L, std::memory_order_release);
-            TurboLog("LuaTurbo v6.0: Installed pre-addon event-driven ents.GetAll/FindByClass/FindByModel/FindByName/FindInSphere/FindInBox + Entity:GetClass cache on CLIENT %p.", L);
+            TurboLog("LuaTurbo v6.0: Installed pre-addon event-driven ents.GetAll/FindByClass/FindInSphere/FindInBox + Entity:GetClass cache on CLIENT %p.", L);
         }
     }
     g_lua_settop(L, savedTop);
@@ -3034,7 +2877,7 @@ static void TryRunPostSpawnExtras(void* L) {
                 g_lastPushedSkySkipFlag = g_cfg.skip_skybox_lua_pass ? 1 : 0;
                 g_postSpawnExtrasCheckTick = nowTick;
                 g_spkSummaryTick = nowTick;
-                TurboLog("LuaTurbo v6.1: Installed post-spawn hook.Call wrapper (SkyboxSkip=%d, SpikeLua ring) + ModelPrewarm=%d on CLIENT %p.",
+                TurboLog("LuaTurbo v6.1: Initialized post-spawn extensions (SkyboxSkip=%d) + ModelPrewarm=%d on CLIENT %p.",
                          g_cfg.skip_skybox_lua_pass ? 1 : 0, g_cfg.enable_model_prewarm ? 1 : 0, L);
             }
         } else {
@@ -3180,7 +3023,7 @@ static std::string consoleArguments(void* iface, const char* query) {
 
 static void Hook_LuaInterface_Cycle(void* pLuaIface) {
     // v6.1 Spike Catcher: mark the main-thread frame boundary (client state Cycle runs once per frame)
-    if (pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
+    if (g_cfg.enable_spike_catcher && pLuaIface && pLuaIface == g_clientLuaIface.load(std::memory_order_relaxed)) {
         LARGE_INTEGER q{};
         QueryPerformanceCounter(&q);
         g_spkFrameStartQpc.store(q.QuadPart, std::memory_order_relaxed);
@@ -3307,7 +3150,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                 TurboLog("FastJoin: client automatic GC resumed at cycle %u.",cyc);
             }
             if (timeout && !spawnTick) FinishJoin(false);
-        } else if (g_cfg.enable_frame_budget_gc) {
+        } else if (g_cfg.enable_luajit_turbo && g_cfg.enable_frame_budget_gc) {
             frame::Scope timer(frame::Gc);
             LARGE_INTEGER now{};
             QueryPerformanceCounter(&now);
@@ -3368,8 +3211,9 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                         } else if (ctrl) {
                             bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                             g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                            TurboConsoleMsg("[GMod Turbo 7.0.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
-                                            next ? "ON" : "OFF");
+                            TurboConsoleMsg(ui::tr("[GMod Turbo 7.0.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                "[GMod Turbo 7.0.0] Закрепление панели загрузки %s"),
+                                            next ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."));
                         } else if (shift) {
                             EnginePatch_OnHotReloadMainThread();
                         } else {
@@ -3476,24 +3320,8 @@ static void* Hook_CreateLuaInterface(void* pLuaShared, unsigned char stateType, 
 }
 
 // ---------------------------------------------------------------------------
-// FastDisconnect v4.3: Non-Blocking ILuaThreadedCall::Cancel() for client.dll
-//   Root cause of 10+ second disconnect freezes on DarkRP servers:
-//   During CLuaInterface::Shutdown(), GMod calls Cancel() (vt[3] on the
-//   ILuaThreadedCall sub-vtable at offset +0x20) on every in-flight
-//   CLuaCurlHTTPRequest (http.Fetch/Post) and CPlaySoundThread (sound.PlayURL).
-//   Stock Cancel() calls Bootil::Threads::Thread::Join() -> WaitForSingleObject(INFINITE)
-//   on the Main Thread until blocked/dead curl/BASS connections hit their 10s timeout!
-//   Both destructors (~CLuaCurlHTTPRequest & ~CPlaySoundThread) are 100% pure
-//   C++/libcurl/BASS cleanup with ZERO touches to lua_State/CLuaInterface/VGUI.
-//   So we set the cancel flag immediately on Main Thread and offload Join()+delete
-//   to a detached background thread -> disconnect returns to Main Menu in < 0.1s!
-// ---------------------------------------------------------------------------
-using FnThreadedCallCancel = void (*)(void* self);
-static FnThreadedCallCancel g_origCurlHttpCancel  = nullptr;
-static FnThreadedCallCancel g_origPlaySoundCancel = nullptr;
-static std::atomic<bool>    g_fastDiscCallsHooked{false};
-static std::mutex           g_fastDiscHookMtx;
-
+// HTTP and BASS cancellation remains with the owner. A detached call
+// cannot borrow an object after the client begins destroying its Lua state.
 static void** FindRttiVTableWithOffset(HMODULE hMod, const char* rttiName, uint32_t voff) {
     if (!hMod || !rttiName) return nullptr;
     auto* base = reinterpret_cast<const uint8_t*>(hMod);
@@ -3558,79 +3386,6 @@ static void** FindRttiVTableWithOffset(HMODULE hMod, const char* rttiName, uint3
         }
     }
     return nullptr;
-}
-
-static void Hook_CurlHttp_Cancel(void* self) {
-    if (!g_origCurlHttpCancel) return;
-    if (!self || !g_cfg.enable_fast_disconnect || !g_running.load(std::memory_order_acquire)) {
-        g_origCurlHttpCancel(self);
-        return;
-    }
-    // Mirror stock `xchg byte ptr [rcx + 0xa], 1` immediately so curl starts aborting right away
-    __atomic_exchange_n(reinterpret_cast<uint8_t*>(reinterpret_cast<uintptr_t>(self) + 0x0a), static_cast<uint8_t>(1), __ATOMIC_SEQ_CST);
-    g_stats.fastdisconnect_async_cancels.fetch_add(1, std::memory_order_relaxed);
-    FnThreadedCallCancel orig = g_origCurlHttpCancel;
-    try {
-        std::thread([orig, self]() { orig(self); }).detach();
-    } catch (...) {
-        orig(self);
-    }
-}
-
-static void Hook_PlaySound_Cancel(void* self) {
-    if (!g_origPlaySoundCancel) return;
-    if (!self || !g_cfg.enable_fast_disconnect || !g_running.load(std::memory_order_acquire)) {
-        g_origPlaySoundCancel(self);
-        return;
-    }
-    // Signal Bootil::Threads::Thread m_bWantsToClose = 1 on base object (self - 0x20)
-    uintptr_t baseObj = reinterpret_cast<uintptr_t>(self) - 0x20;
-    *reinterpret_cast<volatile uint8_t*>(baseObj + 0x19) = 1;
-    g_stats.fastdisconnect_async_cancels.fetch_add(1, std::memory_order_relaxed);
-    FnThreadedCallCancel orig = g_origPlaySoundCancel;
-    try {
-        std::thread([orig, self]() { orig(self); }).detach();
-    } catch (...) {
-        orig(self);
-    }
-}
-
-static void TryHookFastDisconnectThreadedCalls() {
-    if (g_fastDiscCallsHooked.load(std::memory_order_acquire)) return;
-    HMODULE hClient = GetModuleHandleA("client.dll");
-    if (!hClient) return;
-
-    std::lock_guard<std::mutex> lk(g_fastDiscHookMtx);
-    if (g_fastDiscCallsHooked.load(std::memory_order_relaxed)) return;
-
-    void** vtHttp  = FindRttiVTableWithOffset(hClient, ".?AVCLuaCurlHTTPRequest@@", 0x20);
-    void** vtSound = FindRttiVTableWithOffset(hClient, ".?AVCPlaySoundThread@@", 0x20);
-    int hooked = 0;
-
-    if (vtHttp && vtHttp[3]) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(&vtHttp[3], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-            g_origCurlHttpCancel = reinterpret_cast<FnThreadedCallCancel>(vtHttp[3]);
-            vtHttp[3] = reinterpret_cast<void*>(&Hook_CurlHttp_Cancel);
-            VirtualProtect(&vtHttp[3], sizeof(void*), oldProt, &oldProt);
-            ++hooked;
-        }
-    }
-    if (vtSound && vtSound[3]) {
-        DWORD oldProt = 0;
-        if (VirtualProtect(&vtSound[3], sizeof(void*), PAGE_EXECUTE_READWRITE, &oldProt)) {
-            g_origPlaySoundCancel = reinterpret_cast<FnThreadedCallCancel>(vtSound[3]);
-            vtSound[3] = reinterpret_cast<void*>(&Hook_PlaySound_Cancel);
-            VirtualProtect(&vtSound[3], sizeof(void*), oldProt, &oldProt);
-            ++hooked;
-        }
-    }
-
-    g_fastDiscCallsHooked.store(true, std::memory_order_release);
-    if (hooked > 0) {
-        TurboLog("FastDisconnect v6.0: Hooked %d ILuaThreadedCall::Cancel vtables (CLuaCurlHTTPRequest=%p, CPlaySoundThread=%p) -> 0ms async disconnect!",
-                 hooked, reinterpret_cast<void*>(g_origCurlHttpCancel), reinterpret_cast<void*>(g_origPlaySoundCancel));
-    }
 }
 
 // ---------------------------------------------------------------------------
@@ -3837,8 +3592,8 @@ static bool IsEngineHostShuttingDown() {
             }
         }
     }
-    // If signature found, require isdown != 0 (protects against dev `menu_reload`!); if not found, still allow safe watchdog
-    return s_pIsDown ? (*s_pIsDown != 0) : true;
+    // A menu reload is not a shutdown. Unknown builds keep the stock path.
+    return s_pIsDown && *s_pIsDown != 0;
 }
 
 static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
@@ -3864,10 +3619,10 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         g_hud.lua_spec_ready.store(0, std::memory_order_relaxed);
         g_hud.last_active_tick.store(0, std::memory_order_relaxed);
 
+        // Restore owned browser settings before DHTML panels are destroyed,
+        // independently of whether the Lua teardown acceleration is selected.
+        RestoreChromiumPriorityNow();
         if (g_cfg.enable_fast_disconnect) {
-            // Immediately un-throttle Chromium subprocesses & libcef threads BEFORE DHTML panels tear down
-            // and MainMenu Chromium repaints (fixes 5-10s disconnect IPC stall on DHTML-heavy DarkRP servers!)
-            RestoreChromiumPriorityNow();
             void* L = *reinterpret_cast<void**>(reinterpret_cast<uintptr_t>(pLuaIface) + 8);
             FastDisconnect_PrepareClientLuaClose(L);
         }
@@ -3889,14 +3644,13 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
             if (L && g_lua_gc)         g_lua_gc(L, kLUA_GCSTOP, 0);
         }
     } else if (isMenu) {
+        ServerBrowserTurbo_OnMenuClose();
         g_menuLuaIface.store(nullptr, std::memory_order_release);
         g_sqliteWalMenuL.store(nullptr, std::memory_order_release);
     }
 
     LARGE_INTEGER freq{}, t0{}, t1{};
-    uint64_t asyncBase = 0;
     if (isClient || isServer) {
-        asyncBase = g_stats.fastdisconnect_async_cancels.load(std::memory_order_relaxed);
         QueryPerformanceFrequency(&freq);
         QueryPerformanceCounter(&t0);
     }
@@ -3906,33 +3660,23 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     if (isClient) {
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
-        uint64_t asyncOffloaded = g_stats.fastdisconnect_async_cancels.load(std::memory_order_relaxed) - asyncBase;
         g_stats.fastdisconnect_last_ms.store(ms, std::memory_order_relaxed);
-        TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (asyncCancelled=%llu, Chromium restored, returned to Menu).",
-                 pLuaIface, ms, (unsigned long long)asyncOffloaded);
+        TurboLog("FastDisconnect: Client LuaInterface closed (%p) in %.0f ms (returning to menu).", pLuaIface, ms);
         TurboLogFlush();
     } else if (isServer) {
         QueryPerformanceCounter(&t1);
         double ms = (freq.QuadPart > 0) ? double(t1.QuadPart - t0.QuadPart) * 1000.0 / double(freq.QuadPart) : 0.0;
         TurboLog("FastDisconnect: Server LuaInterface closed (%p) in %.0f ms.", pLuaIface, ms);
         TurboLogFlush();
-    } else if (isMenu && g_cfg.enable_fast_quit && IsEngineHostShuttingDown()) {
-        // Menu LuaInterface closing while engine.dll Host_Shutdown isdown==1:
-        // Host_WriteConfiguration() has ALREADY saved config.cfg AND all Lua/SQLite states have cleanly closed!
-        // Arm a 450ms clean-exit watchdog to skip 5-10s CefShutdown/SteamAPI_Shutdown/heap teardown hangs.
-        TurboLog("FastQuit v6.0: Host_Shutdown verified & Menu Lua/config saved, arming 450ms clean-exit watchdog.");
-        TurboLogFlush();
-        try {
-            std::thread([]() {
-                Sleep(450);
-                TerminateProcess(GetCurrentProcess(), 0);
-            }).detach();
-        } catch (...) {}
+    } else if (isMenu && IsEngineHostShuttingDown()) {
+        // Still on the engine thread. Workers can terminate here outside
+        // the loader lock. Never terminate the host or skip its finalizers.
+        EnginePatch_Shutdown();
     }
 }
 
 static void TryHookLuaShared() {
-    if (!g_cfg.enable_luajit_turbo || g_luaSharedHooked.load(std::memory_order_acquire)) return;
+    if (g_luaSharedHooked.load(std::memory_order_acquire)) return;
 
     HMODULE hLua = GetModuleHandleA("lua_shared.dll");
     if (!hLua) return;
@@ -3985,15 +3729,12 @@ static void TryHookLuaShared() {
 }
 
 // ---------------------------------------------------------------------------
-// 4. Background Watcher: One-Shot Thread Affinity Sweep + Chromium Subprocess Demotion
-//    (v5.0.1 Anti-Stutter Fix: tune each TID ONCE so we never migrate cores or spam
-//     global kernel snapshots every 2s; NEVER elevate DXVK shader compilers onto P-cores!)
+// 4. Background watcher. Cache worker identities across scans. Windows may
+// reuse a TID, so verify the creation time before skipping a known worker.
 // ---------------------------------------------------------------------------
-static std::unordered_set<DWORD> g_tunedWorkerTids;
-static std::unordered_set<DWORD> g_tunedCefTids;
-static uint32_t                  g_nextWorkerSlot = 0;
-static uint32_t                  g_nextSubmitSlot = 0;
-static bool                      g_prevDemoteCefState = false;
+static std::unordered_map<DWORD, FILETIME> g_tunedWorkers;
+static uint32_t g_nextWorkerSlot = 0;
+static uint32_t g_nextSubmitSlot = 0;
 
 // Set a preference rather than starving a busy queue on a fixed mask.
 // The OS can borrow other cores if several Source workers become ready at once.
@@ -4011,102 +3752,114 @@ static void ScheduleRenderWorker(HANDLE thread, bool submit) {
 }
 
 static void SweepThreadsAndSubprocesses() {
-    DWORD myPid = GetCurrentProcessId();
-    // FastBoot Smart Scheduling: keep Chromium/CEF on full P-cores during startup AND after disconnect!
-    // Only demote Chromium/DHTML to E-cores + BELOW_NORMAL while actively in-game (CLIENT state active).
-    bool demoteCefNow = g_cfg.demote_chromium_subprocesses && g_inGameClientActive.load(std::memory_order_relaxed);
-    if (demoteCefNow != g_prevDemoteCefState) {
-        g_tunedCefTids.clear();
-        g_prevDemoteCefState = demoteCefNow;
-    }
-
-    if (demoteCefNow) {
-        g_cefDemotedActive.store(true, std::memory_order_release);
-        HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-        if (snap != INVALID_HANDLE_VALUE) {
-            PROCESSENTRY32W pe{};
-            pe.dwSize = sizeof(pe);
-            if (Process32FirstW(snap, &pe)) {
-                do {
-                    if (pe.th32ParentProcessID == myPid && pe.th32ProcessID != myPid) {
-                        HANDLE hChild = OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pe.th32ProcessID);
-                        if (hChild) {
-                            SetPriorityClass(hChild, BELOW_NORMAL_PRIORITY_CLASS);
-                            if (g_cfg.enable_hybrid_affinity && g_topo.bgMask != 0) {
-                                SetProcessAffinityMask(hChild, g_topo.bgMask);
-                            }
-                            CloseHandle(hChild);
-                        }
-                    }
-                } while (Process32NextW(snap, &pe));
-            }
-            CloseHandle(snap);
-        }
-    } else if (g_cefDemotedActive.load(std::memory_order_relaxed)) {
-        RestoreChromiumPriorityNow();
-    }
-
-    if (!g_cfg.enable_hybrid_affinity) return;
+    const DWORD myPid = GetCurrentProcessId();
+    const bool demote = g_cfg.demote_chromium_subprocesses && g_inGameClientActive.load(std::memory_order_acquire);
+    if (demote) g_chromium.prune();
+    else RestoreChromiumPriorityNow();
 
     static FnNtQueryInfoThread fnNtQueryThread = reinterpret_cast<FnNtQueryInfoThread>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtQueryInformationThread"));
-    if (!fnNtQueryThread) return;
-
-    HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0);
+    const bool threads = g_cfg.enable_hybrid_affinity && g_topo.pCoreMask && fnNtQueryThread;
+    if (!demote && !threads) return;
+    const DWORD flags = (demote ? TH32CS_SNAPPROCESS : 0) | (threads ? TH32CS_SNAPTHREAD : 0);
+    HANDLE snap = CreateToolhelp32Snapshot(flags, 0);
     if (snap == INVALID_HANDLE_VALUE) return;
 
-    if (g_tunedWorkerTids.size() > 512) g_tunedWorkerTids.clear();
-    if (g_tunedCefTids.size() > 512)    g_tunedCefTids.clear();
+    if (demote) {
+        PROCESSENTRY32W pe{};
+        pe.dwSize = sizeof(pe);
+        if (Process32FirstW(snap, &pe)) {
+            do {
+                const DWORD pid = pe.th32ProcessID;
+                if (pe.th32ParentProcessID != myPid || pid == myPid || g_chromium.contains(pid, true)) continue;
+                HANDLE child = OpenProcess(SYNCHRONIZE | PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+                if (!child) continue;
+                if (cpu::sameImage(child) && cpu::hasCef(pid) &&
+                    g_chromium.demote(child, pid, true, g_topo.bgMask, g_inGameClientActive)) continue;
+                CloseHandle(child);
+            } while (Process32NextW(snap, &pe));
+        }
+    }
+    if (!threads) { CloseHandle(snap); return; }
 
+    const cpu::Images dll(demote);
+    if (g_tunedWorkers.size() > 512) g_tunedWorkers.clear();
     THREADENTRY32 te{};
     te.dwSize = sizeof(te);
-    DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
-    DWORD myTid     = GetCurrentThreadId();
-
+    const DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
+    const DWORD myTid = GetCurrentThreadId();
     if (Thread32First(snap, &te)) {
         do {
             if (te.th32OwnerProcessID != myPid) continue;
-            DWORD tid = te.th32ThreadID;
-            if (tid == myTid || tid == g_mainThreadId || (renderTid != 0 && tid == renderTid)) continue;
-            if (g_tunedWorkerTids.find(tid) != g_tunedWorkerTids.end()) continue;
-            if (g_tunedCefTids.find(tid) != g_tunedCefTids.end()) continue;
+            const DWORD tid = te.th32ThreadID;
+            if (tid == myTid || tid == g_mainThreadId || tid == renderTid ||
+                (demote && g_chromium.contains(tid, false))) continue;
+            HANDLE h = OpenThread(SYNCHRONIZE | THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, tid);
+            if (!h) continue;
+            if (GetProcessIdOfThread(h) != myPid) { CloseHandle(h); continue; }
+            FILETIME born{}, ended{}, kernel{}, user{};
+            const auto known = g_tunedWorkers.find(tid);
+            if (known != g_tunedWorkers.end() && GetThreadTimes(h, &born, &ended, &kernel, &user) &&
+                CompareFileTime(&known->second, &born) == 0) { CloseHandle(h); continue; }
 
-            HANDLE hTh = OpenThread(THREAD_QUERY_INFORMATION | THREAD_SET_INFORMATION, FALSE, tid);
-            if (!hTh) continue;
-
-            uintptr_t startAddr = 0;
-            if (fnNtQueryThread(hTh, kThreadQuerySetWin32StartAddress, &startAddr, sizeof(startAddr), nullptr) == 0 && startAddr != 0) {
-                if ((demoteCefNow && (AddressInModule(startAddr, "libcef.dll") ||
-                                      AddressInModule(startAddr, "html_chromium.dll") ||
-                                      AddressInModule(startAddr, "chrome_elf.dll"))) ||
-                    AddressInModule(startAddr, "bass.dll") ||
-                    AddressInModule(startAddr, "vaudio_speex.dll")) {
-                    if (g_topo.bgMask != 0) {
-                        SetThreadAffinityMask(hTh, g_topo.bgMask);
-                    }
-                    SetThreadPriority(hTh, THREAD_PRIORITY_BELOW_NORMAL);
-                    g_tunedCefTids.insert(tid);
-                } else if (AddressInModule(startAddr, "d3d9_dxvk.dll")) {
-                    // Keep background compilation away from latency-sensitive submission.
-                    int curPrio = GetThreadPriority(hTh);
-                    if (curPrio != THREAD_PRIORITY_ERROR_RETURN && curPrio < THREAD_PRIORITY_NORMAL) {
-                        if (g_topo.bgMask != 0) SetThreadAffinityMask(hTh, g_topo.bgMask);
-                    } else {
-                        ScheduleRenderWorker(hTh, true);
-                    }
-                    g_tunedWorkerTids.insert(tid);
-                } else if (AddressInModule(startAddr, "materialsystem.dll") ||
-                           AddressInModule(startAddr, "vstdlib.dll") ||
-                           AddressInModule(startAddr, "studiorender.dll")) {
-                    ScheduleRenderWorker(hTh, false);
-                    SetThreadPriority(hTh, THREAD_PRIORITY_ABOVE_NORMAL);
-                    g_tunedWorkerTids.insert(tid);
-                }
+            uintptr_t addr = 0;
+            if (fnNtQueryThread(h, kThreadQuerySetWin32StartAddress, &addr, sizeof(addr), nullptr) == 0 && addr) {
+                bool tuned = true;
+                if (dll.chromium(addr)) {
+                    if (g_chromium.demote(h, tid, false, g_topo.bgMask, g_inGameClientActive)) continue;
+                    tuned = false;
+                } else if (dll.audio.has(addr) || dll.speech.has(addr)) {
+                    if (g_topo.bgMask) SetThreadAffinityMask(h, g_topo.bgMask);
+                    SetThreadPriority(h, THREAD_PRIORITY_BELOW_NORMAL);
+                } else if (dll.dxvk.has(addr)) {
+                    const int priority = GetThreadPriority(h);
+                    if (priority == THREAD_PRIORITY_ERROR_RETURN) tuned = false;
+                    else if (priority < THREAD_PRIORITY_NORMAL) {
+                        if (g_topo.bgMask) SetThreadAffinityMask(h, g_topo.bgMask);
+                    } else ScheduleRenderWorker(h, true);
+                } else if (dll.worker(addr)) {
+                    ScheduleRenderWorker(h, false);
+                    SetThreadPriority(h, THREAD_PRIORITY_ABOVE_NORMAL);
+                } else tuned = false;
+                if (tuned && GetThreadTimes(h, &born, &ended, &kernel, &user)) g_tunedWorkers[tid] = born;
             }
-            CloseHandle(hTh);
+            CloseHandle(h);
         } while (Thread32Next(snap, &te));
     }
     CloseHandle(snap);
+}
+
+static frame::Mailbox g_reports;
+static frame::Window g_window;
+static void CollectFrameReport() {
+    g_reports.consume([](frame::Window& w){
+        frame::Tails tails(w.samples,w.fps);
+        g_stats.last_low1_fps.store(tails.low1,std::memory_order_relaxed);
+        if (!w.log) return;
+        frame::report(w.samples,double(g_qpcFreq.QuadPart),g_mainThreadId,w.present);
+        TurboLog("TAILS | frames=%zu clipped=%d dropped=%llu low01=%.2f p50=%.3f p95=%.3f p99=%.3f p99.9=%.3f over16.67=%zu over33.33=%zu over50=%zu over100=%zu over250=%zu",
+                  w.samples.ms.size(),int(w.clipped),g_reports.drops.load(),tails.low01,tails.p50,tails.p95,tails.p99,tails.p999,
+                  tails.count[0],tails.count[1],tails.count[2],tails.count[3],tails.count[4]);
+        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu(SENT:%llu) | SP: %llu | Small: %llu | Part: %llu | Interp: %llu | Anim: %llu | Think: %llu | FS: %llu | VGUI: %llu/%llu/%llu | Shadows: %llu | Slab: %llu | Pool: %u",
+                 w.fps, tails.low1, w.mean, w.peak, w.draws, w.states, w.constants,
+                 (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.sent_hiz_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.particles_culled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.interp_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.anim_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.think_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.fs_neg_cache_hits.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.surface_draw_skipped.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
+                 (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
+                 g_stats.threadpool_threads.load(std::memory_order_relaxed));
+
+    });
 }
 
 static DWORD WINAPI WatcherThreadProc(LPVOID) {
@@ -4119,9 +3872,10 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
     uint64_t startMs = GetTickCount64();
     bool prevInGame = false;
     while (g_running.load(std::memory_order_relaxed)) {
+        CollectFrameReport();
+        LoadingHud_Poll();
         FastBoot_TryHookStartupWorkshop();
         TryHookLuaShared();
-        TryHookFastDisconnectThreadedCalls();
         TryHookConsoleSpamDedup();
         TryHookMaterialSystem();
         TryPatchShaderApiTransitionDedup();
@@ -4159,8 +3913,12 @@ static DWORD WINAPI WatcherThreadProc(LPVOID) {
         }
         ++tick;
         // 25ms rapid poll during first 8s of boot so SteamUGC vt[74]/vt[75] is ALWAYS hooked before menusystem!
-        Sleep(fastBootPhase ? 25 : 500);
+        const DWORD delay=fastBootPhase ? 25 : 500;
+        if (g_stopWatcher) {
+            if (WaitForSingleObject(g_stopWatcher,delay)==WAIT_OBJECT_0) break;
+        } else Sleep(delay);
     }
+    RestoreChromiumPriorityNow();
     return 0;
 }
 
@@ -4177,11 +3935,10 @@ static uint64_t      g_prevConstTotal    = 0;
 static uint64_t      g_prevConstFiltered = 0;
 static double        g_worstFrameMs      = 0.0;
 
-static frame::Distribution g_samples;
 
 void EnginePatch_Init() {
     frame::compare = std::wcsstr(GetCommandLineW(), L"-turboab") != nullptr;
-    g_samples.ms.reserve(16384);
+    g_reports.prepare(g_window);
     TurboLog("Parallel scene | benchmark=%d", int(frame::compare));
     QueryPerformanceFrequency(&g_qpcFreq);
     QueryPerformanceCounter(&g_lastReportQpc);
@@ -4203,12 +3960,12 @@ void EnginePatch_Init() {
     }
 
     if (g_cfg.timer_resolution_05ms) {
-        timeBeginPeriod(1);
+        g_timerPeriod=timeBeginPeriod(1)==TIMERR_NOERROR;
         auto fnNtTimer = reinterpret_cast<FnNtSetTimerResolution>(
             GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtSetTimerResolution"));
         if (fnNtTimer) {
             ULONG cur = 0;
-            fnNtTimer(5000, TRUE, &cur);
+            g_timerHigh=fnNtTimer(5000, TRUE, &cur)>=0;
             TurboLog("Windows timer resolution set to 0.5ms (current=%.2fms).", cur / 10000.0);
         }
     }
@@ -4218,7 +3975,6 @@ void EnginePatch_Init() {
     PatchGlobalThreadPool();
     FastBoot_TryHookStartupWorkshop();
     TryHookLuaShared();
-    TryHookFastDisconnectThreadedCalls();
     TryHookConsoleSpamDedup();
     TryHookMaterialSystem();
     TryPatchShaderApiTransitionDedup();
@@ -4232,11 +3988,16 @@ void EnginePatch_Init() {
     TurboLogFlush();
 
     g_running.store(true, std::memory_order_release);
+    g_stopWatcher=CreateEventW(nullptr,TRUE,FALSE,nullptr);
     g_watcherThread = CreateThread(nullptr, 0, WatcherThreadProc, nullptr, 0, nullptr);
     SpikeCatcher_StartOnce();
 }
 
 void EnginePatch_OnPresent(DWORD renderThreadId) {
+    // An auxiliary device may Present on another thread during a transition.
+    static std::atomic_flag reporting=ATOMIC_FLAG_INIT;
+    if (reporting.test_and_set(std::memory_order_acquire)) return;
+    struct Release { ~Release(){ reporting.clear(std::memory_order_release); } } release;
     if (renderThreadId != g_mainThreadId) {
         DWORD prevRender = g_renderThreadId.exchange(renderThreadId, std::memory_order_relaxed);
         if (prevRender != renderThreadId) {
@@ -4268,7 +4029,8 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         if (g_cfg.enable_spike_catcher)
             TurboLog("[Spawn] boundary gap=%.2fms loading=%.2fms firstWorld=%.2fms",
                      dtMs,span.loading*scale,span.play*scale);
-        g_samples.ms.clear();
+        g_window.samples.ms.clear();
+        g_window.clipped=false;
         g_worstFrameMs=0;
         g_lastReportQpc.QuadPart=now.QuadPart-span.play;
         g_prevFrames=frames-1;
@@ -4287,9 +4049,9 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                      (unsigned long long)worldFrame,age-dtMs,dtMs);
     }
     g_lastFrameQpc = now;
-    if (g_cfg.log_stats && dtMs > 0) {
+    if (dtMs > 0) {
         g_worstFrameMs = std::max(g_worstFrameMs, dtMs);
-        g_samples.ms.push_back(dtMs);
+        frame::Mailbox::push(g_window,dtMs);
     }
 
     if (!g_bannerPrinted && frames == 30 && g_cfg.print_console_banner) {
@@ -4302,20 +4064,22 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GMod Turbo 7.0.0] Active | FastBoot v%d: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            ui::tr("[GMod Turbo 7.0.0] FastBoot v%d to frame 30 in %.2fs (device %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+                "[GMod Turbo 7.0.0] Запуск v%d до кадра 30 за %.2f с (устройство %.2f с, пропущено дополнений %u, запросы %llu МБ за %.0f мс) | Профиль %s | %s | ЦП %uP/%uE, пул %u | F11 — меню | Alt+F11 — замер"),
             g_cfg.fastboot_v4 && g_cfg.enable_fast_boot ? 4 : 3, bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
             g_stats.prewarm_ms.load(std::memory_order_relaxed),
             TurboPresetName(g_cfg.preset),
-            g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : "Native DX9",
+            g_stats.dxvk_active.load() ? "DXVK 3.2 Vulkan" : ui::tr("Native DX9","Штатный DX9"),
             g_topo.pCorePhysicalCount, g_topo.eCoreCount,
             g_stats.threadpool_threads.load());
     }
 
-    if (!g_cfg.log_stats) return;
     double elapsed = (double)(now.QuadPart - g_lastReportQpc.QuadPart) / (double)g_qpcFreq.QuadPart;
-    if (elapsed >= (double)std::max(g_cfg.stats_interval_sec, 2)) {
+    // Give F11 a first complete observation promptly, then use the chosen interval.
+    const bool firstSample = g_stats.last_avg_fps.load(std::memory_order_relaxed) == 0 && boundary;
+    if (elapsed >= (firstSample ? 1.0 : double(std::max(g_cfg.stats_interval_sec, 2)))) {
         uint64_t dFrames   = frames - g_prevFrames;
         uint64_t curDraws  = g_stats.draw_calls.load(std::memory_order_relaxed);
         uint64_t curStTot  = g_stats.state_calls_total.load(std::memory_order_relaxed);
@@ -4335,33 +4099,18 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         double stPct = (dStTot > 0) ? (100.0 * (double)dStFilt / (double)dStTot) : 0.0;
         double cPct  = (dCTot  > 0) ? (100.0 * (double)dCFilt  / (double)dCTot)  : 0.0;
 
-        // Compute true 1% Low FPS from worst 1% frametimes
-        double low1Fps = g_samples.summarize(fps);
-        frame::report(g_samples, double(g_qpcFreq.QuadPart), g_mainThreadId, renderThreadId);
-
-        g_stats.last_avg_fps.store(fps, std::memory_order_relaxed);
-        g_stats.last_low1_fps.store(low1Fps, std::memory_order_relaxed);
-        g_stats.last_avg_draws.store(drawsPerFrame, std::memory_order_relaxed);
-
-        TurboLog("STATS | FPS: %.1f (1%% Low: %.1f, avg %.2fms, peak %.2fms) | Draws/f: %.0f | State: %.1f%% | Const: %.1f%% | Bones: %llu | HiZ: %llu(SENT:%llu) | SP: %llu | Small: %llu | Part: %llu | Interp: %llu | Anim: %llu | Think: %llu | FS: %llu | VGUI: %llu/%llu/%llu | Shadows: %llu | Slab: %llu | Pool: %u",
-                 fps, low1Fps, avgMs, g_worstFrameMs, drawsPerFrame, stPct, cPct,
-                 (unsigned long long)g_stats.bones_cached_hits.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.hiz_culled_models.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.sent_hiz_culled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.staticprops_culled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.small_models_culled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.particles_culled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.interp_throttled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.anim_throttled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.think_throttled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.fs_neg_cache_hits.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.surface_text_hits.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.surface_rgba_skipped.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.surface_draw_skipped.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.shadows_throttled.load(std::memory_order_relaxed),
-                 (unsigned long long)g_stats.slab_alloc_hits.load(std::memory_order_relaxed),
-                 g_stats.threadpool_threads.load(std::memory_order_relaxed));
-
+        g_window.fps=fps;
+        g_window.mean=avgMs;
+        g_window.peak=g_worstFrameMs;
+        g_window.draws=drawsPerFrame;
+        g_window.states=stPct;
+        g_window.constants=cPct;
+        g_window.present=renderThreadId;
+        g_window.log=g_cfg.log_stats;
+        g_window.sequence=frames;
+        g_stats.last_avg_fps.store(fps,std::memory_order_relaxed);
+        g_stats.last_avg_draws.store(drawsPerFrame,std::memory_order_relaxed);
+        g_reports.submit(g_window);
         g_prevFrames        = frames;
         g_prevDrawCalls     = curDraws;
         g_prevStateTotal    = curStTot;
@@ -4369,26 +4118,36 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_prevConstTotal    = curCTot;
         g_prevConstFiltered = curCFilt;
         g_worstFrameMs      = 0.0;
-        g_samples.ms.clear();
         if (frame::compare) frame::benchmark.advance(g_hud.in_world.load(std::memory_order_relaxed));
         g_lastReportQpc     = now;
     }
 }
 
 void EnginePatch_Shutdown() {
-    g_running.store(false, std::memory_order_release);
+    if (!g_running.exchange(false,std::memory_order_acq_rel)) return;
+    if (g_stopWatcher) SetEvent(g_stopWatcher);
+    if (g_watcherThread) {
+        if (WaitForSingleObject(g_watcherThread,2500)!=WAIT_OBJECT_0) {
+            TurboLog("Shutdown | watcher still active. Deferring shared teardown to the OS.");
+            return;
+        }
+        CloseHandle(g_watcherThread);
+        g_watcherThread = nullptr;
+    }
+    if (g_stopWatcher) { CloseHandle(g_stopWatcher); g_stopWatcher=nullptr; }
+    RenderTurbo_Shutdown();
     FileSystemTurbo_Shutdown();
     SurfaceTurbo_Shutdown();
     ServerBrowserTurbo_Shutdown();
     FastDLTurbo_Shutdown();
     WorkshopTurbo_Shutdown();
-    if (g_watcherThread) {
-        WaitForSingleObject(g_watcherThread, 500);
-        CloseHandle(g_watcherThread);
-        g_watcherThread = nullptr;
+    if (g_timerHigh) {
+        auto release=reinterpret_cast<FnNtSetTimerResolution>(
+            GetProcAddress(GetModuleHandleW(L"ntdll.dll"),"NtSetTimerResolution"));
+        ULONG cur=0;
+        if (release) release(5000,FALSE,&cur);
     }
-    if (g_cfg.timer_resolution_05ms) {
-        timeEndPeriod(1);
-    }
+    if (g_timerPeriod) timeEndPeriod(1);
     TurboLog("GMod Turbo 7.0.0 shutdown complete.");
+    TurboLogFlush();
 }

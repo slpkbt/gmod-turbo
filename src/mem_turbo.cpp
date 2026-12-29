@@ -5,11 +5,11 @@
 #include <algorithm>
 
 // ---------------------------------------------------------------------------
-// GModTurbo v6.0: MemTurbo v2 — Lock-Free Thread-Local Slab Allocator (<= 8192B)
+// GModTurbo v6.0: MemTurbo v2 — Thread-Local Slab Allocator (<= 8192B)
 // Hooks tier0.dll g_pMemAlloc (IMemAlloc) for allocations <= 8192 bytes:
 //   - Dedicated 512 MB virtual reserve (lazy 64KB commit -> 0 RAM until used!)
 //   - Covers CUtlMemory, KeyValues, Matrix3x4[128] bone arrays (6144B), VGUI & net bufs!
-//   - 2-cycle branchless SizeToClass (__builtin_clzll) + per-class TLS watermarks.
+//   - Bit-scan SizeToClass (__builtin_clzll) + per-class TLS watermarks.
 //   - Any pre-existing or >8192B pointer routes 100% safely to original tier0.
 // ---------------------------------------------------------------------------
 
@@ -31,7 +31,7 @@ struct SpinLock {
     std::atomic_flag flag = ATOMIC_FLAG_INIT;
     inline void Lock() {
         while (flag.test_and_set(std::memory_order_acquire)) {
-            YieldProcessor();
+            while (flag.test(std::memory_order_relaxed)) YieldProcessor();
         }
     }
     inline void Unlock() {
@@ -39,7 +39,7 @@ struct SpinLock {
     }
 };
 
-struct ClassPool {
+struct alignas(64) ClassPool {
     SpinLock  lock;
     SlabNode* head = nullptr;
     uint32_t  count = 0;
@@ -77,11 +77,10 @@ static inline bool IsArenaPtr(const void* p) {
 }
 
 static bool CommitNewSlab(int cls) {
-    uint32_t pageIdx = g_nextPage.fetch_add(1, std::memory_order_relaxed);
-    if (pageIdx >= kMaxPages) {
-        g_nextPage.store(kMaxPages, std::memory_order_relaxed);
-        return false;
-    }
+    uint32_t pageIdx = g_nextPage.load(std::memory_order_relaxed);
+    do {
+        if (pageIdx >= kMaxPages) return false;
+    } while (!g_nextPage.compare_exchange_weak(pageIdx, pageIdx + 1, std::memory_order_relaxed));
 
     uintptr_t pageAddr = g_arenaBase + size_t(pageIdx) * kSlabSize;
     void* committed = VirtualAlloc(reinterpret_cast<void*>(pageAddr), kSlabSize, MEM_COMMIT, PAGE_READWRITE);
@@ -120,7 +119,7 @@ struct TlsSlabCache {
             g_stats.slab_alloc_hits.fetch_add(statBatch, std::memory_order_relaxed);
             statBatch = 0;
         }
-        if (!g_memActive.load(std::memory_order_relaxed)) return;
+        if (!g_memActive.load(std::memory_order_acquire)) return;
         for (int cls = 0; cls < kNumClasses; ++cls) {
             if (!head[cls]) continue;
             SlabNode* tail = head[cls];
@@ -171,7 +170,7 @@ static void* SlabAllocFast(int cls) {
         }
         pool.lock.Unlock();
 
-        if (!CommitNewSlab(cls)) break;
+        if (attempt != 0 || !CommitNewSlab(cls)) break;
     }
     return nullptr;
 }
@@ -207,7 +206,7 @@ static void SlabFreeFast(void* p, int cls) {
 // IMemAlloc VTable Hooks
 // ---------------------------------------------------------------------------
 static void* Hook_MemAlloc(void* self, size_t nSize) {
-    if (g_memActive.load(std::memory_order_relaxed)) {
+    if (g_memActive.load(std::memory_order_acquire)) {
         int cls = SizeToClass(nSize ? nSize : 1);
         if (cls >= 0) {
             void* p = SlabAllocFast(cls);
@@ -285,10 +284,10 @@ void MemTurbo_Init() {
     void** vt = *reinterpret_cast<void***>(memAlloc);
     if (!vt) return;
 
-    // Reserve dedicated 256 MB address range (zero physical RAM used until pages commit lazily)
+    // Reserve dedicated 512 MB address range (zero physical RAM used until pages commit lazily)
     void* arena = VirtualAlloc(nullptr, kArenaBytes, MEM_RESERVE, PAGE_NOACCESS);
     if (!arena) {
-        TurboLog("MemTurbo: VirtualAlloc(MEM_RESERVE 256MB) failed (err=%lu).", GetLastError());
+        TurboLog("MemTurbo: VirtualAlloc(MEM_RESERVE 512MB) failed (err=%lu).", GetLastError());
         return;
     }
     g_arenaBase = reinterpret_cast<uintptr_t>(arena);
@@ -307,18 +306,19 @@ void MemTurbo_Init() {
     g_origFree    = reinterpret_cast<FnMemFree>(vt[4]);
     g_origGetSize = reinterpret_cast<FnMemGetSize>(vt[8]);
 
+    // The first slab block must never reach the previous Free or GetSize.
+    // Use atomic pointer publication even if tier0 allocates on another thread.
+    InterlockedExchangePointer(&vt[8], reinterpret_cast<void*>(&Hook_MemGetSize));
+    InterlockedExchangePointer(&vt[4], reinterpret_cast<void*>(&Hook_MemFree));
+    InterlockedExchangePointer(&vt[5], reinterpret_cast<void*>(&Hook_MemFree));
+    InterlockedExchangePointer(&vt[2], reinterpret_cast<void*>(&Hook_MemRealloc));
+    InterlockedExchangePointer(&vt[3], reinterpret_cast<void*>(&Hook_MemRealloc));
+    InterlockedExchangePointer(&vt[0], reinterpret_cast<void*>(&Hook_MemAlloc));
+    InterlockedExchangePointer(&vt[1], reinterpret_cast<void*>(&Hook_MemAlloc));
     g_memActive.store(true, std::memory_order_release);
 
-    vt[0] = reinterpret_cast<void*>(&Hook_MemAlloc);
-    vt[1] = reinterpret_cast<void*>(&Hook_MemAlloc);
-    vt[2] = reinterpret_cast<void*>(&Hook_MemRealloc);
-    vt[3] = reinterpret_cast<void*>(&Hook_MemRealloc);
-    vt[4] = reinterpret_cast<void*>(&Hook_MemFree);
-    vt[5] = reinterpret_cast<void*>(&Hook_MemFree);
-    vt[8] = reinterpret_cast<void*>(&Hook_MemGetSize);
-
     VirtualProtect(&vt[0], sizeof(void*) * 9, oldProt, &oldProt);
-    TurboLog("MemTurbo v2: Hooked tier0.dll g_pMemAlloc (%p) with lock-free 512MB TLS slab allocator (<=8192B, 10 branchless classes).", memAlloc);
+    TurboLog("MemTurbo v2: Hooked tier0.dll g_pMemAlloc (%p) with 512MB TLS slab allocator (<=8192B, 10 size classes).", memAlloc);
 }
 
 void MemTurbo_Shutdown() {
