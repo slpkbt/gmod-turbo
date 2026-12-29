@@ -105,6 +105,12 @@ int main(int argc,char** argv) {
     SetFocus(search);
     SetWindowPos(window,nullptr,0,0,px(minWidth),px(minHeight),SWP_NOACTIVATE|SWP_NOZORDER);
     capture("console-compact");
+    SetWindowTextW(search,L"");
+    SendMessageW(buttons[ShowAll],BM_CLICK,0,0);
+    RECT bounds{0,0,1620,1095};
+    SendMessageW(window,WM_DPICHANGED,MAKELONG(144,144),LPARAM(&bounds));
+    SetWindowTextW(input,L"/");
+    capture("console-dpi");
     DestroyWindow(host);
     CoUninitialize();
     puts("PASS hidden desktop client captures with synthetic diagnostics");

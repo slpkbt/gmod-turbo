@@ -61,7 +61,7 @@ struct RichPage {
             number(int(row.count));
         }
     }
-    void apply(HWND target,int points2) {
+    void apply(HWND target,int points2,bool append=false) {
         std::string page;
         body.swap(page);
         body="{\\rtf1\\ansi\\deff0\\uc0{\\fonttbl{\\f0\\fmodern Consolas;}}{\\colortbl;";
@@ -85,7 +85,8 @@ struct RichPage {
             s.remove_prefix(*n);
             return 0;
         };
-        SendMessageW(target,EM_STREAMIN,SF_RTF,LPARAM(&stream));
+        if (append) SendMessageW(target,EM_SETSEL,-1,-1);
+        SendMessageW(target,EM_STREAMIN,SF_RTF|(append?SFF_SELECTION:0),LPARAM(&stream));
     }
 };
 } // namespace console::detail

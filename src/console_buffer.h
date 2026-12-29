@@ -35,7 +35,11 @@ inline std::string utf8(Span t) {
     return s;
 }
 inline Text lower(Text t) {
-    if (!t.empty()) CharLowerBuffW(t.data(),DWORD(t.size()));
+    if (std::any_of(t.begin(),t.end(),[](wchar_t c){return c>127;})) {
+        CharLowerBuffW(t.data(),DWORD(t.size()));
+    } else {
+        for (wchar_t& c:t) if (c>=L'A' && c<=L'Z') c+=L'a'-L'A';
+    }
     return t;
 }
 inline uint64_t clockStamp() {
@@ -114,7 +118,10 @@ struct Buffer {
         warnings+=tail.kind==Warnings;
         lines.emplace_back(std::move(tail));
         tail={};
-        while (lines.size()>maxLines || units>limit) {
+        trim();
+    }
+    void trim() {
+        while (size()>maxLines || units+tail.text.size()>limit) {
             const auto& l=lines.front();
             units-=l.text.size()+1;
             errors-=l.kind==Errors;
@@ -140,6 +147,32 @@ struct Buffer {
             ++i;
         }
     }
+    void append(std::deque<Part>& pieces,size_t incomingUnits) {
+        auto first=pieces.begin();
+        // A single print can contain more records than our entire history.
+        // Skip only the prefix which would be evicted within this very batch.
+        if (incomingUnits>maxLines) {
+            size_t linesIn=0;
+            for (const auto& p:pieces) linesIn+=std::count(p.text.begin(),p.text.end(),L'\n');
+            if (linesIn>maxLines) {
+                expired+=linesIn-maxLines;
+                tail={};
+                first=pieces.end();
+                size_t remaining=maxLines;
+                while (first!=pieces.begin()) {
+                    auto& s=(--first)->text;
+                    size_t n=std::count(s.begin(),s.end(),L'\n');
+                    if (n<=remaining) {remaining-=n;continue;}
+                    size_t cut=s.size();
+                    for (size_t i=0;i<=remaining;++i) cut=s.rfind(L'\n',cut-1);
+                    s.erase(0,cut+1);
+                    break;
+                }
+            }
+        }
+        for (;first!=pieces.end();++first) ingest(*first);
+        if (!tail.text.empty()) {tail.classify();trim();}
+    }
     size_t size() const {return lines.size()+!tail.text.empty();}
     const Line& at(size_t i) const {return i<lines.size()?lines[i]:tail;}
     uint64_t errorCount() const {return errors+(tail.kind==Errors);}
@@ -158,7 +191,7 @@ struct Anchor {
     auto operator<=>(const Anchor&) const=default;
 };
 struct Projection {
-    static constexpr size_t slice=4096, pageRows=96, pageChars=16384;
+    static constexpr size_t slice=4096, pageRows=56, pageChars=8192;
     std::vector<Row> rows;
     size_t first=0,last=0;
     Anchor low{},high{};

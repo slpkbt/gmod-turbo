@@ -119,21 +119,64 @@ int main(int argc,char** argv) {
     click(Save);
     CHECK(noticeColor==error);
     clear();
+    click(Older);
+    CHECK(following);
+    auto tint=[](LONG from) {
+        SendMessageW(logBox,EM_SETSEL,from,from+1);
+        CHARFORMAT2W cf{};
+        cf.cbSize=sizeof(cf);
+        SendMessageW(logBox,EM_GETCHARFORMAT,SCF_SELECTION,LPARAM(&cf));
+        SendMessageW(logBox,EM_SETSEL,-1,-1);
+        return cf.crTextColor;
+    };
+    display.print("Error: test\n");
+    flush();
+    CHECK(tint(10)==error);
+    for (int scale:{144,192,96}) {
+        RECT bounds{0,0,1080*scale/96,740*scale/96};
+        SendMessageW(window,WM_DPICHANGED,MAKELONG(scale,scale),LPARAM(&bounds));
+        CHECK(tint(10)==error && SendMessageW(suggest,LB_GETITEMHEIGHT,0,0)==px(29));
+    }
+    display.print("Warning: demo\n");
+    flush();
+    display.print("Warning: demo\n");
+    flush();
+    CHECK(read(logBox).find(L"×2")!=Text::npos);
+    display.print("continu");
+    flush();
+    display.print("ation \n");
+    flush();
+    CHECK(read(logBox).find(L"continuation ")!=Text::npos);
+    for (int i=0;i<120;++i) {
+        display.print(("Update "+std::to_string(i)+"\n").c_str());
+        flush();
+        CHECK(projection.last-projection.first<=Projection::pageRows*2);
+        Text expected;
+        for (size_t j=projection.first;j<projection.last;++j) {
+            auto& row=projection.rows[j];
+            auto& line=buffer.at(row.line);
+            if (j!=projection.first) expected+=L"\r\n";
+            expected+=clockText(line.time)+L"  "+line.text;
+            if (row.count>1) expected+=L"   ×"+std::to_wstring(row.count);
+        }
+        CHECK(read(logBox)==expected);
+    }
+    clear();
     display.print("Lua error: first line\n");
     for (int i=1;i<500;++i) display.print(("item "+std::to_string(i)+"\n").c_str());
     flush();
-    CHECK(buffer.size()==500 && projection.rows.size()==500 && projection.first==404 && projection.last==500);
+    CHECK(buffer.size()==500 && projection.rows.size()==500 && projection.first==444 && projection.last==500);
     CHECK(read(logBox).find(L"item 499")!=Text::npos && read(logBox).find(L"first line")==Text::npos);
     CHECK(read(logBox).size()<4096);
     click(Older);
-    CHECK(!following && projection.first==308 && projection.last==404);
-    CHECK(read(logBox).find(L"item 403")!=Text::npos);
+    CHECK(!following && projection.first==388 && projection.last==444);
+    CHECK(read(logBox).find(L"item 443")!=Text::npos);
     auto prior=read(logBox);
     display.print("new arrival\n");
     flush();
     CHECK(read(logBox)==prior);
     click(Newer);
-    CHECK(read(logBox).find(L"item 404")!=Text::npos);
+    CHECK(read(logBox).find(L"item 444")!=Text::npos);
     click(Live);
     CHECK(following && read(logBox).find(L"new arrival")!=Text::npos);
     SetWindowTextW(search,L"пусто");
@@ -225,6 +268,9 @@ int main(int argc,char** argv) {
     CHECK(!visible);
     menu=false;
     g_cfg.modernConsole=false;
+    auto beforeDisabled=pending.size();
+    display.print("disabled observer\n");
+    CHECK(pending.size()==beforeDisabled);
     SendMessageW(host,WM_KEYDOWN,VK_OEM_3,0);
     CHECK(!visible);
     g_cfg.modernConsole=true;
@@ -239,6 +285,11 @@ int main(int argc,char** argv) {
     CHECK(SetKeyboardState(state));
     SendMessageW(host,WM_KEYDOWN,VK_OEM_3,0);
     CHECK(!visible && commands.back()=="showconsole\n");
+    DestroyWindow(host);
+    CHECK(!window && !game);
+    host=CreateWindowExW(0,L"STATIC",L"",WS_POPUP,0,0,1280,800,nullptr,nullptr,GetModuleHandleW(nullptr),nullptr);
+    CHECK(host && create(host));
+    CHECK(!filter && term.empty() && title && normal && mono);
     DestroyWindow(host);
     puts("PASS fallback, hotkeys, multiline selection, search, filters, completion, queue, history and clear");
 }
