@@ -1,0 +1,7 @@
+Log: 16:40:11  Первый текст
+
+16:40:11  Lua error: пример
+PASS Unicode RTF, grouping, raw UTF-8 export, no overwrite, pages, long lines, overflow, RU/EN and diagnostics
+PASS fallback, hotkeys, multiline selection, search, filters, completion, queue, history and clear
+PASS addon, map, exec and unknown arguments
+PASS hidden desktop client captures with synthetic diagnostics
