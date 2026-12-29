@@ -16,7 +16,7 @@ inline constexpr Place pages[]={
     {Icon::Network,{L"Network",L"Сеть"}},
     {Icon::Tune,{L"Preferences",L"Настройки"}},
     {Icon::Search,{L"Search",L"Поиск"}},
-    {Icon::Bolt,{L"Enabled",L"Включено"}}
+    {Icon::Bolt,{L"Enabled in profile",L"Включено в профиле"}}
 };
 
 struct Profile {

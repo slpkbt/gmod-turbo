@@ -90,6 +90,52 @@ void screens() {
     c.release();
 }
 
+unsigned measureCopy() {
+    unsigned overflow=0,shrunk=0,checks=0;
+    ui::Canvas c;
+    ui::Controls u;
+    ui::History history;
+    telemetry(history);
+    for(bool ru:{false,true}) {
+        locale(ru);
+        for(float scale:{.5f,.625f,.75f,.875f,1.f,1.125f,1.25f,1.375f,1.5f,1.625f,1.75f,1.875f,2.f}) {
+            CHECK(c.init(scale));
+            auto show=[&]() {
+                ui::View{c,u,history,g_cfg,true}.paint();
+                ++checks;
+            };
+            for(int page=0;page<=int(ui::Active);++page) {
+                u.go(ui::Page(page));
+                if(page>ui::Profiles && page<ui::PageCount) {
+                    for(int i=0;i<u.count;i++) {
+                        u.cursor=i;u.offset=i/ui::rows*ui::rows;
+                        u.focus=true;
+                        show();
+                    }
+                } else show();
+            }
+            u.go(ui::Search);
+            for(int i=0;i<29;i++) u.edit(L'W');
+            CHECK(!u.count && wcslen(u.query)==24);
+            show();
+            u.go(ui::Preferences);
+            for(int i=3;i<=5;i++) {
+                u.activate(i);show();u.key(VK_ESCAPE);
+            }
+            for(auto n:{ui::Notice::FailedSave,ui::Notice::FailedImport,ui::Notice::FailedExport,ui::Notice::Exported}) {
+                u.notice=n;u.deadline=1;show();
+            }
+            u.notice=ui::Notice::No;
+            u.go(ui::Graphics);
+            u.activate(6);show();u.key(VK_ESCAPE);
+            overflow+=c.overflow;shrunk+=c.shrunk;
+            c.release();
+        }
+    }
+    std::printf("Copy matrix: %u screens, %u overflow, %u compact font\n",checks,overflow,shrunk);
+    return overflow;
+}
+
 void d3d() {
     auto* api=Direct3DCreate9(D3D_SDK_VERSION);CHECK(api);
     HWND wnd=CreateWindowExW(0,L"STATIC",L"Turbo offscreen",WS_POPUP,0,0,800,600,nullptr,nullptr,
@@ -166,7 +212,7 @@ int main(int argc,char** argv) {
     CHECK(CreateDirectoryW(temp,nullptr));
     auto n=GetFullPathNameW(temp,MAX_PATH,g_moduleDir,nullptr);CHECK(n && n<MAX_PATH);
     CHECK(TurboReloadConfig());
-    screens();d3d();
+    screens();d3d();CHECK(!measureCopy());
     CoUninitialize();
     std::puts("UI tests passed");
 }

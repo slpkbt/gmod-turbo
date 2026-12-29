@@ -18,8 +18,8 @@ struct Rect {
 struct Layout {
     int x,y,w,h;
     float scale;
-    int localX(int px) const { return (px-x)*width/w; }
-    int localY(int py) const { return (py-y)*height/h; }
+    int localX(int px) const { return px<x?-1:(px-x)*width/w; }
+    int localY(int py) const { return py<y?-1:(py-y)*height/h; }
 };
 
 inline Layout fit(int w,int h,int dpi) {
@@ -164,8 +164,12 @@ struct Canvas {
         RECT measured=rc;
         DrawTextW(dc,str,-1,&measured,flags|DT_CALCRECT);
         if(measured.right>rc.right || measured.bottom>rc.bottom) {
-            if (overflow++<12) std::printf("overflow [%d,%d] %dx%d / %ldx%ld @%.3f\n",
-                r.x,r.y,r.w,r.h,measured.right-measured.left,measured.bottom-measured.top,double(s));
+            if (overflow++<12) {
+                char utf8[768]{};
+                WideCharToMultiByte(CP_UTF8,0,str,-1,utf8,sizeof(utf8),nullptr,nullptr);
+                std::printf("overflow [%d,%d] %dx%d / %ldx%ld @%.3f: %s\n",
+                    r.x,r.y,r.w,r.h,measured.right-measured.left,measured.bottom-measured.top,double(s),utf8);
+            }
         }
 #endif
         DrawTextW(dc,str,-1,&rc,flags);

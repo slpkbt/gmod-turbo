@@ -88,7 +88,7 @@ struct Overlay {
         }
         if(controls.page==ui::Overview && !leaving) {
             if(frames.sample(tick))controls.dirty=true;
-        } else frames.start=0;
+        } else if(frames.count || frames.start) frames={};
 
         if(controls.dirty && (tick-lastPaint>=16 || controls.drag==ui::None || !lastPaint)) {
             ui::View{canvas,controls,frames,g_cfg,TurboRestartPending()}.paint();
@@ -232,4 +232,3 @@ void TurboMenu_Shutdown() {
     requested.store(false,std::memory_order_release);
     overlay.finish();overlay.reset();overlay.canvas.release();
 }
-

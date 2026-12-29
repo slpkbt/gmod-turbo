@@ -73,7 +73,7 @@ struct View {
             icon(c,pages[i].glyph,r.x+15,r.y+12,ink);
             c.label({r.x+49,r.y,132,r.h},pages[i].name.get(),Medium,ink);
         }
-        for(int y:{204,445})c.box({27,y,159,1},line);
+        for(int y:{216,457})c.box({27,y,159,1},line);
         bool dxvk=g_stats.dxvk_active.load(std::memory_order_relaxed);
         c.dot(33,551,4,good);
         c.label({45,536,158,30},dxvk?L"7.0   /   DXVK":L"7.0   /   Direct3D 9",Tag,muted);
@@ -93,17 +93,28 @@ struct View {
         float top=16.67f;
         for(int i=0;i<history.count;i++)top=std::max(top,history.points[i]*1.1f);
         for(int i=0;i<3;i++) {
-            c.box({265,253+i*48,408,1},line);
+            c.box({317,254+i*42,356,1},line);
             swprintf(value,64,L"%.1f",top*(1-.5f*i));
-            c.label({266,254+i*48,100,18},value,Small,muted);
+            c.label({253,242+i*42,53,24},value,Small,muted,DT_RIGHT);
         }
+        c.label({317,350,170,25},tr(L"Last 25 s",L"Последние 25 с"),Small,muted);
+        c.label({500,350,174,25},tr(L"Now",L"Сейчас"),Small,muted,DT_RIGHT);
         if(history.count<2) {
             c.label({301,266,356,60},tr(L"Collecting frame data…",L"Собираем данные о кадрах…"),Body,muted,DT_CENTER);
         } else {
-            auto y=[&](int i){return 349-96*history.points[i]/top;};
+            auto y=[&](int i){return 338-84*history.points[i]/top;};
             float x=672;
             for(int i=history.count-1;i>0;--i) {
-                float next=x-4.1f;
+                float next=x-3.58f;
+                for(int a=c.p(next);a<c.p(x);++a) {
+                    float sample=(a/c.s-next)/(x-next);
+                    int start=c.p(y(i-1)+(y(i)-y(i-1))*sample);
+                    int end=c.p(338);
+                    for(int b=start;b<end;b++) {
+                        auto& pixel=c.data[b*c.w+a];
+                        pixel=mix(pixel,accent,0.17f*(end-b)/std::max(1,end-start));
+                    }
+                }
                 c.segment(x,y(i),next,y(i-1),accent,1.8f);
                 x=next;
             }
@@ -114,7 +125,7 @@ struct View {
         auto low=g_stats.last_low1_fps.load(std::memory_order_relaxed);
         c.label({716,211,194,26},tr(L"Average FPS",L"Средний FPS"),Body,muted);
         swprintf(value,64,L"%.0f",fps);
-        c.label({714,240,196,48},fps>0?value:L"—",Metric);
+        c.label({714,236,196,56},fps>0?value:L"—",Metric);
         c.label({716,300,194,26},L"1% Low",Body,muted);
         swprintf(value,64,L"%.0f FPS",low);
         c.label({716,328,194,35},low>0?value:L"—",Heading);
@@ -130,7 +141,7 @@ struct View {
         chart();
         c.panelBox({242,404,690,180},panel,line);
         wchar_t count[99]{},loading[99]{};
-        swprintf(count,99,tr(L"%d enabled",L"Включено %d"),ui.enabled);
+        swprintf(count,99,tr(L"%d in profile",L"В профиле %d"),ui.enabled);
         if(ui.conflicts)swprintf(count,99,tr(L"%d conflicts",L"Конфликтов %d"),ui.conflicts);
         double sec=g_stats.fastjoin_last_sec.load(std::memory_order_relaxed);
         if(sec>0)swprintf(loading,99,tr(L"Last join   %.1f s",L"Последний вход   %.1f с"),sec);
@@ -195,7 +206,7 @@ struct View {
     void options() {
         wchar_t info[128]{};
         if(ui.page==Search)swprintf(info,128,tr(L"%d results",L"Найдено %d"),ui.count);
-        else if(ui.page==Active)swprintf(info,128,tr(L"%d enabled   /   %d conflicts",L"Включено %d   /   Конфликтов %d"),ui.enabled,ui.conflicts);
+        else if(ui.page==Active)swprintf(info,128,tr(L"%d in profile   /   %d conflicts",L"В профиле %d   /   Конфликтов %d"),ui.enabled,ui.conflicts);
         else swprintf(info,128,tr(L"Profile   /   %ls",L"Профиль   /   %ls"),profile(cfg.preset).name.get());
         c.label({244,92,470,34},info,Body,muted);
         if(ui.count>rows) {

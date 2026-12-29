@@ -93,7 +93,7 @@ struct Controls {
     void go(Page p) {
         if(p==Search && page!=Search) beforeSearch=page;
         if(p!=Search) *query=0;
-        page=p; typing=p==Search;
+        page=p; typing=p==Search; feedback=None;
         cursor=offset=0; hover=held=drag=None;
         focus=false; dirty=true; prompt=Prompt::No;
         refresh(g_cfg);
