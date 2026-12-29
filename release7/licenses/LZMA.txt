@@ -1,0 +1,3 @@
+7-Zip LZMA decoder (LzmaDec.c and SDK headers)
+Igor Pavlov, public domain
+https://www.7-zip.org/sdk.html

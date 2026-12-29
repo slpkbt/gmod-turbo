@@ -1,105 +1,141 @@
+param(
+    [string]$OutRoot = "$PSScriptRoot\dist",
+    [string]$DxvkCache = "$PSScriptRoot\third_party\dxvk",
+    [switch]$Offline
+)
 $ErrorActionPreference = "Stop"
-
 $Root = $PSScriptRoot
+$OutRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutRoot)
+$DxvkCache = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DxvkCache)
 $ZigExe = (Get-Command zig -ErrorAction SilentlyContinue).Source
 if (-not $ZigExe) {
-    $ZigExe = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "zig.exe" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+    $ZigExe = (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter zig.exe -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
 }
-if (-not $ZigExe) {
-    throw "zig.exe not found! Install Zig (e.g. 'winget install zig.zig') and retry."
+if (-not $ZigExe) { throw "Install Zig 0.17.1 for Windows x64." }
+$ZigVersion = & $ZigExe version
+if ($ZigVersion -ne '0.17.1') { throw "Release builds require Zig 0.17.1 (found $ZigVersion)." }
+$ZigDir = Split-Path $ZigExe
+if (-not (Test-Path -LiteralPath "$ZigDir\lib\libcxx\LICENSE.TXT")) {
+    $ZigDir = Split-Path @((Get-Item -LiteralPath $ZigExe).Target)[0]
 }
 
-# Auto-download official DXVK 3.2 if not cached locally
-$DxvkVersion = "3.2"
-$DxvkDir = Join-Path $Root "third_party\dxvk"
-$DxvkSrc = Join-Path $DxvkDir "dxvk-$DxvkVersion\x64\d3d9.dll"
-if (-not (Test-Path $DxvkSrc)) {
-    Write-Host "[build] Downloading official DXVK $DxvkVersion..."
-    New-Item -ItemType Directory -Force $DxvkDir | Out-Null
-    $tarPath = Join-Path $Root "third_party\dxvk-$DxvkVersion.tar.gz"
-    curl.exe -sL "https://github.com/doitsujin/dxvk/releases/download/v$DxvkVersion/dxvk-$DxvkVersion.tar.gz" -o $tarPath
-    tar.exe -xzf $tarPath -C $DxvkDir
-    if (-not (Test-Path $DxvkSrc)) {
-        throw "Failed to extract DXVK $DxvkVersion to $DxvkSrc"
+function Assert-Hash($Path, $Expected) {
+    if ((Get-FileHash -LiteralPath $Path -Algorithm SHA256).Hash -ne $Expected) {
+        throw "SHA256 mismatch: $Path"
     }
 }
 
-Write-Host "[build] Using Zig: $ZigExe"
-$DistDir = Join-Path $Root "dist\GModTurbo-x64"
-$BinDir  = Join-Path $DistDir "bin\win64"
-New-Item -ItemType Directory -Force $BinDir | Out-Null
+$Dxvk = "$DxvkCache\dxvk-3.2\x64\d3d9.dll"
+$DxvkHash = 'D96BBB820D63B6A6EDA58631136F16165776B2D2D6271DA3F519825B27130B9D'
+if (-not [IO.File]::Exists($Dxvk)) {
+    if ($Offline -and -not [IO.File]::Exists("$DxvkCache\dxvk-3.2.tar.gz")) { throw "Offline build needs the DXVK 3.2 cache at $Dxvk" }
+    [IO.Directory]::CreateDirectory($DxvkCache) | Out-Null
+    $TarHash = '17449ED21602377971289EB2984750699825AC1BAC3BBFA2426B2BBA0F355692'
+    $Tar = "$DxvkCache\dxvk-3.2.tar.gz"
+    if (-not [IO.File]::Exists($Tar)) {
+        $Download = "$Tar.$([guid]::NewGuid().ToString('N')).part"
+        curl.exe -fsSL --retry 2 https://github.com/doitsujin/dxvk/releases/download/v3.2/dxvk-3.2.tar.gz -o $Download
+        if ($LASTEXITCODE) { throw "DXVK download failed ($LASTEXITCODE)." }
+        Assert-Hash $Download $TarHash
+        [IO.File]::Move($Download, $Tar)
+    }
+    Assert-Hash $Tar $TarHash
+    tar.exe -xzf $Tar -C $DxvkCache dxvk-3.2/x64/d3d9.dll
+    if ($LASTEXITCODE) { throw "DXVK extraction failed ($LASTEXITCODE)." }
+}
+Assert-Hash $Dxvk $DxvkHash
 
-$OutDll = Join-Path $BinDir "d3d9.dll"
-$Src1   = Join-Path $Root "src\d3d9_proxy.cpp"
-$Src2   = Join-Path $Root "src\engine_patch.cpp"
-$Src3   = Join-Path $Root "src\workshop_turbo.cpp"
-$Src4   = Join-Path $Root "src\loading_hud.cpp"
-$Src5   = Join-Path $Root "src\mem_turbo.cpp"
-$Src6   = Join-Path $Root "src\render_turbo.cpp"
-$Src7   = Join-Path $Root "src\turbo_menu.cpp"
-$Src8   = Join-Path $Root "src\server_browser_turbo.cpp"
-$Src9   = Join-Path $Root "src\surface_turbo.cpp"
-$Src10  = Join-Path $Root "src\filesystem_turbo.cpp"
-$Src11  = Join-Path $Root "src\fastdl_turbo.cpp"
-$Settings = Join-Path $Root "src\config.cpp"
-$Console = Join-Path $Root "src\console.cpp"
-$LzmaC  = Join-Path $Root "third_party\lzma\LzmaDec.c"
-$LzmaO  = Join-Path $Root "third_party\lzma\LzmaDec.o"
-$Def    = Join-Path $Root "src\d3d9.def"
-
-Write-Host "[build] Compiling 7-Zip LZMA decoder (C)..."
-& $ZigExe cc -target x86_64-windows-gnu -O3 -DNDEBUG -c $LzmaC -o $LzmaO
-if ($LASTEXITCODE -ne 0) {
-    throw "LZMA C compilation failed with exit code $LASTEXITCODE"
+function Invoke-ReleaseBuild($Stage) {
+    $flags = @('-target','x86_64-windows-gnu','-O3','-DNDEBUG','-g0')
+    $lzma = "$Stage\LzmaDec.o"
+    & $ZigExe cc @flags -c "$Root\third_party\lzma\LzmaDec.c" -o $lzma
+    if ($LASTEXITCODE) { throw "LZMA compilation failed ($LASTEXITCODE)." }
+    $sources = @(
+        'd3d9_proxy','engine_patch','workshop_turbo','loading_hud','mem_turbo',
+        'render_turbo','turbo_menu','server_browser_turbo','surface_turbo',
+        'filesystem_turbo','fastdl_turbo','console','config'
+    ) | ForEach-Object { "$Root\src\$_.cpp" }
+    $libs = @('-lcomctl32','-lshlwapi','-ldwmapi','-lwinmm','-lkernel32','-luser32','-ladvapi32','-lgdi32','-liphlpapi','-lws2_32')
+    & $ZigExe c++ @flags -std=c++20 -s -DTURBO_RUNTIME -shared @sources $lzma "$Root\src\d3d9.def" @libs -o "$Stage\d3d9.dll"
+    if ($LASTEXITCODE) { throw "Proxy compilation failed ($LASTEXITCODE)." }
+    & $ZigExe c++ @flags -std=c++20 -s '-Wl,--subsystem,windows' "$Root\src\probe_helper.cpp" -lws2_32 -lkernel32 -o "$Stage\gmodturbo_probe.exe"
+    if ($LASTEXITCODE) { throw "Probe compilation failed ($LASTEXITCODE)." }
 }
 
-Write-Host "[build] Compiling native x64 d3d9.dll..."
-& $ZigExe c++ `
-    -target x86_64-windows-gnu `
-    -O3 -std=c++20 -DNDEBUG -DTURBO_RUNTIME `
-    -shared `
-    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $Src8 $Src9 $Src10 $Src11 $Console $Settings $LzmaO $Def `
-    -lcomctl32 -lshlwapi -ldwmapi -lwinmm -lkernel32 -luser32 -ladvapi32 -lgdi32 -liphlpapi -lws2_32 `
-    -o $OutDll
+# Never glob dist. Include only the files copied from this build's inputs.
+function Write-Release($Stage) {
+    $items = [ordered]@{
+        'bin/win64/d3d9.dll'            = "$Stage\d3d9.dll"
+        'bin/win64/d3d9_dxvk.dll'       = $Dxvk
+        'bin/win64/gmodturbo_probe.exe' = "$Stage\gmodturbo_probe.exe"
+        'bin/win64/gmod_turbo.ini'      = "$Root\config\gmod_turbo.ini"
+        'bin/win64/dxvk.conf'           = "$Root\config\dxvk.conf"
+        'install.ps1'                   = "$Root\scripts\install.ps1"
+        'uninstall.ps1'                 = "$Root\scripts\uninstall.ps1"
+        'setup.ps1'                     = "$Root\scripts\setup.ps1"
+        'INSTALL.md'                    = "$Root\release7\INSTALL.md"
+        'LICENSE'                       = "$Root\LICENSE"
+        'licenses/DXVK.txt'             = "$Root\release7\licenses\DXVK.txt"
+        'licenses/LZMA.txt'             = "$Root\release7\licenses\LZMA.txt"
+        'licenses/Zig.txt'              = "$ZigDir\LICENSE"
+        'licenses/MinGW.txt'            = "$ZigDir\lib\libc\mingw\COPYING"
+        'licenses/libcxx.txt'           = "$ZigDir\lib\libcxx\LICENSE.TXT"
+        'licenses/libcxxabi.txt'        = "$ZigDir\lib\libcxxabi\LICENSE.TXT"
+        'licenses/libunwind.txt'        = "$ZigDir\lib\libunwind\LICENSE.TXT"
+    }
+    if ([IO.File]::Exists("$Root\release7\CHANGELOG.md")) { $items['CHANGELOG.md'] = "$Root\release7\CHANGELOG.md" }
+    # Normalize repository text after checkout (autocrlf true/false).
+    foreach ($key in @($items.Keys)) {
+        if ($key -match '\.(dll|exe)$' -or $items[$key].StartsWith("$ZigDir\")) { continue }
+        $text = [IO.File]::ReadAllText($items[$key]).Replace("`r`n","`n")
+        $items[$key] = Join-Path $Stage ([IO.Path]::GetFileName($key))
+        [IO.File]::WriteAllText($items[$key], $text.Replace("`n","`r`n"), [Text.UTF8Encoding]::new($false))
+    }
+    $checksums = foreach ($key in $items.Keys) {
+        if ($key.StartsWith('bin/')) {
+            $hash = (Get-FileHash -LiteralPath $items[$key] -Algorithm SHA256).Hash
+            "$hash  $key"
+        }
+    }
+    $items['payload.sha256'] = "$Stage\payload.sha256"
+    [IO.File]::WriteAllLines($items['payload.sha256'], [string[]]$checksums, [Text.Encoding]::ASCII)
 
-if ($LASTEXITCODE -ne 0) {
-    throw "Compilation failed with exit code $LASTEXITCODE"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::Open("$Stage\GModTurbo-x64.zip", 'Create')
+    try {
+        foreach ($key in $items.Keys) {
+            $entry = $zip.CreateEntry("GModTurbo-x64/$key")
+            $entry.LastWriteTime = [DateTimeOffset]::FromUnixTimeSeconds([long]$env:SOURCE_DATE_EPOCH)
+            $entry.ExternalAttributes = 0
+            $src = [IO.File]::OpenRead($items[$key])
+            try {
+                $dst = $entry.Open()
+                try { $src.CopyTo($dst) } finally { $dst.Dispose() }
+            } finally { $src.Dispose() }
+        }
+    } finally { $zip.Dispose() }
+    $hash = (Get-FileHash -LiteralPath "$Stage\GModTurbo-x64.zip").Hash.ToLowerInvariant()
+    [IO.File]::WriteAllText("$Stage\GModTurbo-x64.zip.sha256", "$hash  GModTurbo-x64.zip" + [Environment]::NewLine, [Text.Encoding]::ASCII)
+    foreach ($key in $items.Keys) {
+        $dest = "$OutRoot\GModTurbo-x64\$key"
+        [IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($dest)) | Out-Null
+        [IO.File]::Copy($items[$key], $dest, $true)
+    }
+    foreach ($name in 'GModTurbo-x64.zip','GModTurbo-x64.zip.sha256') {
+        [IO.File]::Copy("$Stage\$name", "$OutRoot\$name", $true)
+    }
+    Write-Host "[build] $hash  $OutRoot\GModTurbo-x64.zip"
 }
 
-$ProbeSrc = Join-Path $Root "src\probe_helper.cpp"
-$OutProbe = Join-Path $BinDir "gmodturbo_probe.exe"
-Write-Host "[build] Compiling VPN split-tunnel probe helper gmodturbo_probe.exe..."
-& $ZigExe c++ `
-    -target x86_64-windows-gnu `
-    -O3 -std=c++20 -DNDEBUG `
-    "-Wl,--subsystem,windows" `
-    $ProbeSrc `
-    -lws2_32 -lkernel32 `
-    -o $OutProbe
-
-if ($LASTEXITCODE -ne 0) {
-    throw "gmodturbo_probe.exe compilation failed with exit code $LASTEXITCODE"
+$PreviousEpoch = $env:SOURCE_DATE_EPOCH
+$Stage = Join-Path $OutRoot ([guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $Stage | Out-Null
+try {
+    $env:SOURCE_DATE_EPOCH = '1767225600'
+    Write-Host "[build] Zig $ZigVersion | Release x64 | DXVK 3.2"
+    Invoke-ReleaseBuild $Stage
+    Write-Release $Stage
+} finally {
+    $env:SOURCE_DATE_EPOCH = $PreviousEpoch
+    Remove-Item -LiteralPath $Stage -Recurse -Force
 }
-
-Copy-Item $DxvkSrc                                     (Join-Path $BinDir "d3d9_dxvk.dll") -Force
-Copy-Item (Join-Path $Root "config\dxvk.conf")         (Join-Path $BinDir "dxvk.conf") -Force
-Copy-Item (Join-Path $Root "config\gmod_turbo.ini")    (Join-Path $BinDir "gmod_turbo.ini") -Force
-Copy-Item (Join-Path $Root "scripts\install.ps1")      (Join-Path $DistDir "install.ps1") -Force
-Copy-Item (Join-Path $Root "scripts\uninstall.ps1")    (Join-Path $DistDir "uninstall.ps1") -Force
-Copy-Item (Join-Path $Root "README.md")                (Join-Path $DistDir "README.md") -Force
-Copy-Item (Join-Path $Root "LICENSE")                  (Join-Path $DistDir "LICENSE") -Force
-New-Item -ItemType Directory -Force (Join-Path $DistDir "assets") | Out-Null
-Copy-Item (Join-Path $Root "assets\benchmark.png")     (Join-Path $DistDir "assets\benchmark.png") -Force
-Copy-Item (Join-Path $Root "assets\architecture.png")  (Join-Path $DistDir "assets\architecture.png") -Force
-
-Remove-Item (Join-Path $BinDir "d3d9.pdb")            -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $BinDir "gmodturbo_probe.pdb") -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $BinDir "d3d9_proxy.lib")      -ErrorAction SilentlyContinue
-Remove-Item (Join-Path $BinDir "gmod_turbo.log") -ErrorAction SilentlyContinue
-
-Push-Location (Join-Path $Root "dist")
-tar.exe -a -cf "GModTurbo-x64.zip" "GModTurbo-x64"
-Pop-Location
-
-Write-Host "[build] Build OK! Release archive: dist\GModTurbo-x64.zip"
-Get-ChildItem $DistDir -Recurse -File | Select-Object FullName, Length | Format-Table -AutoSize
