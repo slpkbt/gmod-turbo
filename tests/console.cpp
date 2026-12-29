@@ -1,6 +1,7 @@
 #include "../src/console.cpp"
 #include <cstdio>
 TurboConfig g_cfg;
+bool TurboMenu_Input(HWND, UINT, WPARAM, LPARAM) { return false; }
 void TurboLog(const char* msg,...) { puts(msg); }
 #define CHECK(x) do { if (!(x)) { printf("FAIL line %d: %s error %lu\n",__LINE__,#x,GetLastError()); return 1; } } while(0)
 int main(int argc,char** argv) {

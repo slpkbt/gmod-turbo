@@ -11,12 +11,20 @@ enum class TurboPreset : int {
     Quality  = 0, // Zero visual quality loss (default)
     Balanced = 1, // Slight shadow/decal trim, keeps water & facials
     MaxFPS   = 2, // Competitive DarkRP maximum FPS
+    Custom   = 4,
     Extreme  = 3  // Absurd FPS: r_dynamic 0, aggressive LOD, 18px small-prop culler, 1/12 behind-cam bones
 };
 
 struct TurboConfig {
     // Profile preset
     TurboPreset preset = TurboPreset::Quality;
+
+    bool ui_russian = false;
+    bool ui_sounds = true;
+    int ui_volume = 25;
+    bool pipeline_static_props = true;
+    int parallel_projection = 1;
+    bool frame_profile = false;
 
     // Rendering backend
     bool use_dxvk = true;
@@ -79,39 +87,39 @@ struct TurboConfig {
 
     // v6.2 Multi-Threaded Server Browser Turbo (All Categories + Parallel UDP A2S_INFO + Menu JS Batcher)
     bool enable_server_browser_turbo = true;
-    bool server_browser_game_route_only = false;
+    bool server_browser_game_route_only = true;
     bool server_browser_populated_first = true;
-    bool server_browser_prewarm = true;
+    bool server_browser_prewarm = false;
     int  server_browser_threads = 0; // 0 = auto (8..16 parallel UDP sockets/workers)
 
     // FastBoot (EXE -> Main Menu acceleration)
     bool enable_fast_boot = true;
     bool enable_async_asset_load = true;
-    bool enable_skip_startup_workshop = true; // v4.2 FastBoot v3: skip mounting local subscribed Workshop GMAs at boot (server Workshop 100% intact!)
+    bool enable_skip_startup_workshop = false; // v4.2 FastBoot v3: skip mounting local subscribed Workshop GMAs at boot (server Workshop 100% intact!)
 
     // v3.4/v3.5-EXP FastJoin (Connect -> Spawn acceleration & deferred post-spawn streaming)
     bool remember_join_files = true;
     bool enable_fast_join = true;         // GC deferral during Starting Lua, cache/lua prewarm, loading.lua O(N^2) fix, async sound/level cache
     bool enable_fast_disconnect = true;   // v4.3 FastDisconnect: instant leave-server (un-throttle CEF/BASS, JIT/GC off before lua_close, skip UncacheUnusedMaterials snapshot recompute, force gmod_uncache_test/gmod_unload_test 0)
-    bool enable_fast_quit = true;         // v4.4 FastQuit: 0.6s clean exit watchdog after Host_WriteConfiguration (kills 5-10s quit hang)
+    bool enable_fast_quit = false;         // v4.4 FastQuit: 0.6s clean exit watchdog after Host_WriteConfiguration (kills 5-10s quit hang)
     bool enable_parallel_lua_unpack = true; // v4.4 Parallel Speculative LZMA unpack for GModDataPack Starting Lua (6-8 threads)
     bool enable_sqlite_wal = true;        // v4.4 SQLite WAL + 64MB mmap for cl.db/mn.db/sv.db (kills inventory/addon sql.Query microstutters)
     bool enable_fastdl_parallel = true;   // v4.4 8-thread WinHTTP keep-alive FastDL pre-downloader (sv_downloadurl)
     bool modernConsole = true;
-    bool enable_console_dedup = true;     // v4.4 GameUI CConsolePanel spam deduplicator (kills RichText console stutters)
+    bool enable_console_dedup = false;     // v4.4 GameUI CConsolePanel spam deduplicator (kills RichText console stutters)
     bool enable_postspawn_prewarm = true; // v4.4 Post-spawn E-core prewarmer for mounted GMAs, weapons audio & spawnicons
     bool enable_spawnicon_throttle = true;// v4.4 Frame-budget SpawnIcon:SetModel queue (kills 1-3s Q-menu/Inventory/F4 open freeze)
     bool enable_font_dedup = true;        // v4.4 C++ SetFontGlyphSet + Lua surface.CreateFont deduplicator
     bool enable_hud_rt_cache = false;     // v6.0 Optional 60Hz Offscreen RT 2D HUD Compositor (live F11 toggle!)
     bool fastboot_v4 = true;
     bool boot_profiler = false;
-    bool enable_spike_catcher = true;     // v6.1 Hitch-triggered main-thread stack sampler (logs native + Lua culprit of every frame >= SpikeThresholdMs)
+    bool enable_spike_catcher = false;     // v6.1 Hitch-triggered main-thread stack sampler (logs native + Lua culprit of every frame >= SpikeThresholdMs)
     int  spike_threshold_ms = 25;         // v6.1 Spike Catcher frame-time threshold
     bool skip_skybox_lua_pass = true;     // v6.1 Skip Pre/PostDraw{Opaque,Translucent}Renderables Lua hooks during the 3D skybox pass
     bool enable_model_prewarm = true;     // v6.1 Post-spawn idle util.PrecacheModel of DarkRP jobs/F4 entities/shipments (kills first F4/scoreboard open hitch)
     int  fps_max = -1;                    // v6.1 -1=auto (lift GMod x64 stock fps_max 150 -> 0), 0=unlimited, N=cap, <-1 = never touch
     int  fastjoin_mode = 1;               // 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT StartingLua + Uncapped loading, 0 ERRORs)
-    bool skip_remote_loadingurl = true;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
+    bool skip_remote_loadingurl = false;   // cl_enable_loadingurl 0 (skip heavy 10-40MB server YouTube/WebM loading screens)
     bool skip_fastdl_sounds = false;      // cl_downloadfilter nosounds (optional; default keeps cl_downloadfilter all so 0 ERRORs)
 
     // Telemetry & hotkeys
@@ -207,7 +215,22 @@ struct WorkshopHudState {
     std::atomic<bool>     pinned_visible{false};
 };
 
-extern TurboConfig      g_cfg;
+#if defined(TURBO_RUNTIME)
+// Refresh a whole snapshot only after a successful publication. The reader
+// owns its local copy. Writers never touch storage used by a render worker.
+extern std::atomic<uint64_t> g_configEpoch;
+void TurboRefreshSnapshot(TurboConfig& local, uint64_t& epoch);
+inline const TurboConfig& TurboSnapshot() {
+    static thread_local constinit TurboConfig local{};
+    static thread_local constinit uint64_t epoch = 0;
+    if (epoch != g_configEpoch.load(std::memory_order_acquire))
+        TurboRefreshSnapshot(local, epoch);
+    return local;
+}
+#define g_cfg (TurboSnapshot())
+#else
+extern TurboConfig g_cfg;
+#endif
 extern TurboStats       g_stats;
 extern WorkshopHudState g_hud;
 extern wchar_t          g_moduleDir[MAX_PATH];
@@ -221,7 +244,15 @@ void TurboLog(const char* fmt, ...);
 void TurboLogFlush();
 void TurboConsoleMsg(const char* fmt, ...);
 void TurboLoadConfig();
+bool TurboReloadConfig();
 void TurboSaveConfig();
+bool TurboApplyConfig(const TurboConfig& next);
+bool TurboImportConfig();
+bool TurboExportConfig();
+bool TurboResetConfig();
+bool TurboRestartPending();
+bool TurboSelectPreset(TurboPreset);
+bool TurboMenu_Input(HWND, UINT, WPARAM, LPARAM);
 void FastBoot_InjectCommandLine();
 void FastBoot_StartPrewarmAsync();
 void MenuBootTurbo_OnPreCycle(void* pMenuLuaState);

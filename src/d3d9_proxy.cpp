@@ -14,7 +14,6 @@
 // ---------------------------------------------------------------------------
 // Globals & Logging
 // ---------------------------------------------------------------------------
-TurboConfig g_cfg;
 TurboStats  g_stats;
 wchar_t     g_moduleDir[MAX_PATH] = {};
 uint64_t    g_bootAttachTickMs    = 0;
@@ -24,16 +23,6 @@ static CRITICAL_SECTION g_logCs;
 static bool             g_logReady = false;
 static FILE*            g_logFile  = nullptr;
 static uint64_t         g_lastLogFlushTick = 0;
-
-const char* TurboPresetName(TurboPreset p) {
-    switch (p) {
-        case TurboPreset::Quality:  return "Quality";
-        case TurboPreset::Balanced: return "Balanced";
-        case TurboPreset::MaxFPS:   return "MaxFPS";
-        case TurboPreset::Extreme:  return "Extreme";
-    }
-    return "Quality";
-}
 
 const char* FastJoinModeName(int mode) {
     if (mode >= 2) return "Absurd";
@@ -88,12 +77,6 @@ void TurboConsoleMsg(const char* fmt, ...) {
     va_end(ap);
 
     TurboLog("[CONSOLE] %s", buf);
-    if (g_logReady && g_logFile) {
-        EnterCriticalSection(&g_logCs);
-        fflush(g_logFile);
-        g_lastLogFlushTick = GetTickCount64();
-        LeaveCriticalSection(&g_logCs);
-    }
 
     HMODULE hTier0 = GetModuleHandleA("tier0.dll");
     if (hTier0) {
@@ -102,382 +85,6 @@ void TurboConsoleMsg(const char* fmt, ...) {
             fnMsg("%s\n", buf);
         }
     }
-}
-
-// Fast single-read in-memory INI parser (replaces 46x Win32 GetPrivateProfile* disk opens -> 49ms to 0.1ms!)
-struct FastIniMap {
-    std::unordered_map<std::string, std::string> kv;
-
-    static std::string NormKey(const std::string& sec, const std::string& key) {
-        std::string out;
-        out.reserve(sec.size() + 1 + key.size());
-        for (char c : sec) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        out.push_back('.');
-        for (char c : key) out.push_back(static_cast<char>(std::tolower(static_cast<unsigned char>(c))));
-        return out;
-    }
-
-    static std::string Trim(const char* s, size_t n) {
-        size_t a = 0;
-        while (a < n && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-        size_t b = n;
-        while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-        return std::string(s + a, b - a);
-    }
-
-    void Load(const wchar_t* path) {
-        HANDLE h = CreateFileW(path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
-                               nullptr, OPEN_EXISTING, FILE_FLAG_SEQUENTIAL_SCAN, nullptr);
-        if (h == INVALID_HANDLE_VALUE) return;
-        LARGE_INTEGER sz{};
-        if (GetFileSizeEx(h, &sz) && sz.QuadPart > 0 && sz.QuadPart < 262144) {
-            std::string buf(static_cast<size_t>(sz.QuadPart), '\0');
-            DWORD rd = 0;
-            if (ReadFile(h, buf.data(), static_cast<DWORD>(buf.size()), &rd, nullptr) && rd > 0) {
-                buf.resize(rd);
-                std::string curSec;
-                size_t pos = 0;
-                // Skip UTF-8 BOM if present
-                if (buf.size() >= 3 && (uint8_t)buf[0] == 0xEF && (uint8_t)buf[1] == 0xBB && (uint8_t)buf[2] == 0xBF) pos = 3;
-                while (pos < buf.size()) {
-                    size_t eol = buf.find('\n', pos);
-                    if (eol == std::string::npos) eol = buf.size();
-                    std::string line = Trim(buf.data() + pos, eol - pos);
-                    pos = (eol < buf.size()) ? (eol + 1) : buf.size();
-                    if (line.empty() || line[0] == ';' || line[0] == '#') continue;
-                    if (line.front() == '[' && line.back() == ']') {
-                        curSec = Trim(line.data() + 1, line.size() - 2);
-                    } else {
-                        size_t eq = line.find('=');
-                        if (eq != std::string::npos) {
-                            std::string k = Trim(line.data(), eq);
-                            std::string v = Trim(line.data() + eq + 1, line.size() - eq - 1);
-                            if (!k.empty()) kv[NormKey(curSec, k)] = std::move(v);
-                        }
-                    }
-                }
-            }
-        }
-        CloseHandle(h);
-    }
-
-    const std::string* Find(const char* sec, const char* key) const {
-        auto it = kv.find(NormKey(sec, key));
-        return (it != kv.end()) ? &it->second : nullptr;
-    }
-
-    bool GetBool(const char* sec, const char* key, bool def) const {
-        const auto* v = Find(sec, key);
-        if (!v || v->empty()) return def;
-        return std::atoi(v->c_str()) != 0;
-    }
-
-    int GetInt(const char* sec, const char* key, int def) const {
-        const auto* v = Find(sec, key);
-        if (!v || v->empty()) return def;
-        return std::atoi(v->c_str());
-    }
-};
-
-static void WriteDefaultConfigIfMissing(const wchar_t* iniPath) {
-    if (GetFileAttributesW(iniPath) != INVALID_FILE_ATTRIBUTES) return;
-    FILE* f = _wfopen(iniPath, L"w");
-    if (!f) return;
-    fputs(
-        "; ============================================================================\n"
-        "; GModTurbo x64 8.0-dev.10 Configuration (auto-generated)\n"
-        "; Hotkeys: F11 = Control Menu | Alt+F11 = 10s Combat Profiler | Shift+F11 = Hot-Reload INI | Ctrl+F11 = Pin HUD\n"
-        "; ============================================================================\n\n"
-        "[General]\n"
-        "; Presets: Quality (0% visual loss), Balanced (trim RTT shadows), MaxFPS (DarkRP competitive), Extreme (absurd max CPU FPS)\n"
-        "Preset=Quality\n\n"
-        "[FastBoot]\n"
-        "FastBootV4=1\n"
-        "BootProfiler=0\n"
-        "EnablePageCachePrewarm=1\n"
-        "EnableAsyncAssetLoad=1\n"
-        "SkipStartupWorkshop=1\n\n"
-        "[FastJoin]\n"
-        "EnableFastJoin=1\n"
-        "RememberJoinFiles=1\n"
-        "EnableFastDisconnect=1\n"
-        "EnableFastQuit=1\n"
-        "EnableParallelLuaUnpack=1\n"
-        "EnableFastDLParallel=1\n"
-        "EnablePostSpawnPrewarm=1\n"
-        "; FastJoinMode: 0=Normal (v3.4), 1=Hyper (Burst Workshop + Zero-JIT Lua + Uncapped loading, 0 ERRORs)\n"
-        "FastJoinMode=1\n"
-        "SkipRemoteLoadingURL=1\n"
-        "SkipFastDLSounds=0\n\n"
-        "[Render]\n"
-        "UseDXVK=1\n"
-        "BorderlessFullscreen=1\n"
-        "EnableStateCache=1\n"
-        "EnableShaderConstCache=1\n"
-        "TrimMaterialUploads=1\n"
-        "EnableResourceCache=1\n\n"
-        "[DeepTurbo]\n"
-        "EnableSlabAllocator=1\n"
-        "EnableBoneCache=1\n"
-        "EnableSmartShadows=1\n"
-        "EnableHiZOcclusion=1\n"
-        "ParallelScene=1\n"
-        "NativePropCommands=1\n"
-        "EnableStaticPropCull=1\n"
-        "EnableSurfaceTurbo=1\n"
-        "EnableFileSystemCache=1\n"
-        "EnableParticleCull=1\n"
-        "EnableInterpThrottle=1\n"
-        "EnableLuaEntCache=1\n"
-        "EnableSqliteWAL=1\n"
-        "EnableSpawnIconThrottle=1\n"
-        "EnableFontDedup=1\n"
-        "ModernConsole=1\n"
-        "EnableConsoleDedup=1\n"
-        "EnableHudRtCache=0\n"
-        "EnableSpikeCatcher=1\n"
-        "SpikeThresholdMs=25\n"
-        "SkipSkyboxLuaPass=1\n"
-        "EnableModelPrewarm=1\n\n"
-        "[CPU]\n"
-        "UnlockThreadPool=1\n"
-        "ThreadPoolMaxThreads=0\n"
-        "HybridPCoreAffinity=1\n"
-        "DemoteChromium=1\n"
-        "HighProcessPriority=1\n"
-        "TimerResolution05ms=1\n\n"
-        "[LuaJIT]\n"
-        "EnableTurbo=1\n"
-        "EnableFrameBudgetGC=1\n"
-        "MaxMCodeKB=16384\n"
-        "MaxTrace=8000\n"
-        "GCPause=165\n"
-        "GCStepMul=220\n"
-        "GCBudgetUs=450\n\n"
-        "[Engine]\n"
-        "EnableMulticoreCVars=1\n"
-        "QueuedMaterials=1\n"
-        "Disable3DSky=0\n"
-        "FpsMax=-1\n\n"
-        "[Workshop]\n"
-        "EnableParallelDownload=1\n"
-        "ExtractThreads=0\n"
-        "ShowLoadingHUD=1\n"
-        "NetSpeedMbps=0\n\n"
-        "[Network]\n"
-        "EnableFastLuaDownload=1\n"
-        "EnableAsyncLuaCache=1\n"
-        "NetRate=1048576\n"
-        "NetSplitPacketMaxRate=524288\n"
-        "NetSplitRate=3\n"
-        "NetMaxRoutable=1180\n\n"
-        "[ServerBrowser]\n"
-        "EnableServerBrowserTurbo=1\n"
-        "GameRouteOnly=0\n"
-        "PopulatedFirst=1\n"
-        "PrewarmOnBoot=1\n"
-        "QueryThreads=0\n\n"
-        "[Telemetry]\n"
-        "LogStats=1\n"
-        "PrintConsoleBanner=1\n"
-        "EnableHotkeys=1\n"
-        "StatsIntervalSec=10\n", f);
-    fclose(f);
-    TurboLog("Auto-generated default config at %ls", iniPath);
-}
-
-void TurboLoadConfig() {
-    wchar_t iniPath[MAX_PATH];
-    _snwprintf(iniPath, MAX_PATH, L"%s\\gmod_turbo.ini", g_moduleDir);
-    WriteDefaultConfigIfMissing(iniPath);
-
-    FastIniMap ini;
-    ini.Load(iniPath);
-
-    const std::string* presetVal = ini.Find("General", "Preset");
-    const char* pStr = presetVal ? presetVal->c_str() : "Quality";
-    if (_stricmp(pStr, "Extreme") == 0) {
-        g_cfg.preset = TurboPreset::Extreme;
-    } else if (_stricmp(pStr, "MaxFPS") == 0) {
-        g_cfg.preset = TurboPreset::MaxFPS;
-    } else if (_stricmp(pStr, "Balanced") == 0) {
-        g_cfg.preset = TurboPreset::Balanced;
-    } else {
-        g_cfg.preset = TurboPreset::Quality;
-    }
-
-    if (!presetVal && ini.GetInt("Engine", "AggressiveDarkRPVisuals", -1) == 1) {
-        g_cfg.preset = TurboPreset::MaxFPS;
-    }
-
-    g_cfg.use_dxvk                    = ini.GetBool("Render",    "UseDXVK", true);
-    g_cfg.enable_borderless_fullscreen= ini.GetBool("Render",    "BorderlessFullscreen", true);
-    g_cfg.enable_state_cache          = ini.GetBool("Render",    "EnableStateCache", true);
-    g_cfg.trim_material_uploads       = ini.GetBool("Render", "TrimMaterialUploads", true);
-    g_cfg.queued_materials            = ini.GetBool("Engine", "QueuedMaterials", true);
-    g_cfg.enable_shader_const_cache   = ini.GetBool("Render",    "EnableShaderConstCache", true);
-    g_cfg.enable_resource_cache       = ini.GetBool("Render",    "EnableResourceCache", true);
-
-    g_cfg.enable_slab_allocator       = ini.GetBool("DeepTurbo", "EnableSlabAllocator", true);
-    g_cfg.enable_bone_cache           = ini.GetBool("DeepTurbo", "EnableBoneCache", true);
-    g_cfg.enable_smart_shadows        = ini.GetBool("DeepTurbo", "EnableSmartShadows", true);
-    g_cfg.enable_hiz_occlusion        = ini.GetBool("DeepTurbo", "EnableHiZOcclusion", true);
-    g_cfg.enable_staticprop_cull      = ini.GetBool("DeepTurbo", "EnableStaticPropCull", true);
-    g_cfg.enable_surface_turbo        = ini.GetBool("DeepTurbo", "EnableSurfaceTurbo", true);
-    g_cfg.enable_filesystem_cache     = ini.GetBool("DeepTurbo", "EnableFileSystemCache", true);
-    g_cfg.enable_particle_cull        = ini.GetBool("DeepTurbo", "EnableParticleCull", true);
-    g_cfg.enable_interp_throttle      = ini.GetBool("DeepTurbo", "EnableInterpThrottle", true);
-    g_cfg.enable_lua_ent_cache        = ini.GetBool("DeepTurbo", "EnableLuaEntCache", true);
-    g_cfg.enable_sqlite_wal           = ini.GetBool("DeepTurbo", "EnableSqliteWAL", true);
-    g_cfg.enable_spawnicon_throttle   = ini.GetBool("DeepTurbo", "EnableSpawnIconThrottle", true);
-    g_cfg.enable_font_dedup           = ini.GetBool("DeepTurbo", "EnableFontDedup", true);
-    g_cfg.modernConsole = ini.GetBool("DeepTurbo", "ModernConsole", true);
-    g_cfg.enable_console_dedup        = ini.GetBool("DeepTurbo", "EnableConsoleDedup", true);
-    g_cfg.enable_hud_rt_cache         = ini.GetBool("DeepTurbo", "EnableHudRtCache", false);
-    g_cfg.enable_spike_catcher        = ini.GetBool("DeepTurbo", "EnableSpikeCatcher", true);
-    g_cfg.spike_threshold_ms          = std::clamp(ini.GetInt("DeepTurbo", "SpikeThresholdMs", 25), 12, 500);
-    g_cfg.skip_skybox_lua_pass        = ini.GetBool("DeepTurbo", "SkipSkyboxLuaPass", true);
-    g_cfg.enable_model_prewarm        = ini.GetBool("DeepTurbo", "EnableModelPrewarm", true);
-
-    g_cfg.native_prop_commands        = ini.GetBool("DeepTurbo", "NativePropCommands", true);
-    g_cfg.parallel_scene              = ini.GetBool("DeepTurbo", "ParallelScene", true);
-    g_cfg.pin_visibility_workers      = ini.GetBool("CPU", "PinVisibilityWorkers", false);
-    g_cfg.enable_threadpool_unlock    = ini.GetBool("CPU",       "UnlockThreadPool", true);
-    g_cfg.threadpool_max_threads      = ini.GetInt ("CPU",       "ThreadPoolMaxThreads", 0);
-    g_cfg.enable_hybrid_affinity      = ini.GetBool("CPU",       "HybridPCoreAffinity", true);
-    g_cfg.demote_chromium_subprocesses= ini.GetBool("CPU",       "DemoteChromium", true);
-    g_cfg.high_process_priority       = ini.GetBool("CPU",       "HighProcessPriority", true);
-    g_cfg.timer_resolution_05ms       = ini.GetBool("CPU",       "TimerResolution05ms", true);
-
-    g_cfg.enable_luajit_turbo         = ini.GetBool("LuaJIT",    "EnableTurbo", true);
-    g_cfg.enable_frame_budget_gc      = ini.GetBool("LuaJIT",    "EnableFrameBudgetGC", true);
-    g_cfg.luajit_maxmcode_kb          = ini.GetInt ("LuaJIT",    "MaxMCodeKB", 16384);
-    g_cfg.luajit_maxtrace             = ini.GetInt ("LuaJIT",    "MaxTrace", 8000);
-    g_cfg.luajit_gc_pause             = ini.GetInt ("LuaJIT",    "GCPause", 165);
-    g_cfg.luajit_gc_stepmul           = ini.GetInt ("LuaJIT",    "GCStepMul", 220);
-    g_cfg.luajit_gc_budget_us         = ini.GetInt ("LuaJIT",    "GCBudgetUs", 450);
-
-    g_cfg.enable_cvar_enforcer        = ini.GetBool("Engine",    "EnableMulticoreCVars", true);
-    g_cfg.disable_3dsky               = ini.GetBool("Engine",    "Disable3DSky", false);
-    g_cfg.fps_max                     = std::clamp(ini.GetInt("Engine", "FpsMax", -1), -2, 1000);
-
-    g_cfg.enable_workshop_turbo       = ini.GetBool("Workshop",  "EnableParallelDownload", true);
-    g_cfg.workshop_extract_threads    = ini.GetInt ("Workshop",  "ExtractThreads", 0);
-    g_cfg.show_loading_hud            = ini.GetBool("Workshop",  "ShowLoadingHUD", true);
-    g_cfg.net_speed_mbps              = ini.GetInt ("Workshop",  "NetSpeedMbps", 0);
-
-    g_cfg.enable_network_turbo        = ini.GetBool("Network",   "EnableFastLuaDownload", true);
-    g_cfg.enable_async_lua_cache      = ini.GetBool("Network",   "EnableAsyncLuaCache", true);
-    g_cfg.net_rate                    = std::clamp(ini.GetInt("Network", "NetRate", 1048576), 65536, 4194304);
-    g_cfg.net_splitpacket_maxrate     = std::clamp(ini.GetInt("Network", "NetSplitPacketMaxRate", 524288), 65536, 2097152);
-    g_cfg.net_splitrate               = std::clamp(ini.GetInt("Network", "NetSplitRate", 3), 1, 8);
-    g_cfg.net_maxroutable             = std::clamp(ini.GetInt("Network", "NetMaxRoutable", 1180), 576, 1260);
-
-    g_cfg.enable_server_browser_turbo = ini.GetBool("ServerBrowser", "EnableServerBrowserTurbo", true);
-    g_cfg.server_browser_game_route_only = ini.GetBool("ServerBrowser", "GameRouteOnly", false);
-    g_cfg.server_browser_populated_first = ini.GetBool("ServerBrowser", "PopulatedFirst", true);
-    g_cfg.server_browser_prewarm      = ini.GetBool("ServerBrowser", "PrewarmOnBoot", true);
-    g_cfg.server_browser_threads      = std::clamp(ini.GetInt("ServerBrowser", "QueryThreads", 0), 0, 16);
-
-    g_cfg.fastboot_v4 = ini.GetBool("FastBoot", "FastBootV4", true);
-    g_cfg.boot_profiler = ini.GetBool("FastBoot", "BootProfiler", false);
-    g_cfg.enable_fast_boot            = ini.GetBool("FastBoot",  "EnablePageCachePrewarm", true);
-    g_cfg.enable_async_asset_load     = ini.GetBool("FastBoot",  "EnableAsyncAssetLoad", true);
-    g_cfg.enable_skip_startup_workshop= ini.GetBool("FastBoot",  "SkipStartupWorkshop", true);
-
-    g_cfg.remember_join_files         = ini.GetBool("FastJoin",  "RememberJoinFiles", true);
-    g_cfg.enable_fast_join            = ini.GetBool("FastJoin",  "EnableFastJoin", true);
-    g_cfg.enable_fast_disconnect      = ini.GetBool("FastJoin",  "EnableFastDisconnect", true);
-    g_cfg.enable_fast_quit            = ini.GetBool("FastJoin",  "EnableFastQuit", true);
-    g_cfg.enable_parallel_lua_unpack  = ini.GetBool("FastJoin",  "EnableParallelLuaUnpack", true);
-    g_cfg.enable_fastdl_parallel      = ini.GetBool("FastJoin",  "EnableFastDLParallel", true);
-    g_cfg.enable_postspawn_prewarm    = ini.GetBool("FastJoin",  "EnablePostSpawnPrewarm", true);
-    g_cfg.fastjoin_mode               = std::clamp(ini.GetInt("FastJoin", "FastJoinMode", 1), 0, 1);
-    g_cfg.skip_remote_loadingurl      = ini.GetBool("FastJoin",  "SkipRemoteLoadingURL", true);
-    g_cfg.skip_fastdl_sounds          = ini.GetBool("FastJoin",  "SkipFastDLSounds", false);
-
-    frame::pipeline.store(ini.GetBool("DeepTurbo", "PipelineStaticProps", true));
-    frame::parallel.store(std::clamp(ini.GetInt("DeepTurbo", "ParallelProjection", 1), 0, 2));
-    frame::enabled.store(ini.GetBool("Telemetry", "FrameProfile", true));
-    g_cfg.log_stats                   = ini.GetBool("Telemetry", "LogStats", true);
-    g_cfg.print_console_banner        = ini.GetBool("Telemetry", "PrintConsoleBanner", true);
-    g_cfg.enable_hotkeys              = ini.GetBool("Telemetry", "EnableHotkeys", true);
-    g_cfg.stats_interval_sec          = ini.GetInt ("Telemetry", "StatsIntervalSec", 10);
-
-    TurboLog("Loaded config [Preset=%s] (DXVK=%d Borderless=%d SkipBootWS=%d FastDisc=%d FastQuit=%d WAL=%d SpecLua=%d FastDL=%d ConDedup=%d FontDedup=%d SI=%d)",
-             TurboPresetName(g_cfg.preset), g_cfg.use_dxvk, g_cfg.enable_borderless_fullscreen,
-             g_cfg.enable_skip_startup_workshop, g_cfg.enable_fast_disconnect, g_cfg.enable_fast_quit,
-             g_cfg.enable_sqlite_wal, g_cfg.enable_parallel_lua_unpack, g_cfg.enable_fastdl_parallel,
-             g_cfg.enable_console_dedup, g_cfg.enable_font_dedup, g_cfg.enable_spawnicon_throttle);
-}
-
-void TurboSaveConfig() {
-    wchar_t iniPath[MAX_PATH];
-    _snwprintf(iniPath, MAX_PATH, L"%s\\gmod_turbo.ini", g_moduleDir);
-    WriteDefaultConfigIfMissing(iniPath);
-
-    auto wBool = [&](const wchar_t* sec, const wchar_t* key, bool val) {
-        WritePrivateProfileStringW(sec, key, val ? L"1" : L"0", iniPath);
-    };
-
-    const wchar_t* presetW = L"Quality";
-    if (g_cfg.preset == TurboPreset::Balanced) presetW = L"Balanced";
-    else if (g_cfg.preset == TurboPreset::MaxFPS) presetW = L"MaxFPS";
-    else if (g_cfg.preset == TurboPreset::Extreme) presetW = L"Extreme";
-    WritePrivateProfileStringW(L"General", L"Preset", presetW, iniPath);
-
-    wBool(L"FastBoot",  L"EnablePageCachePrewarm", g_cfg.enable_fast_boot);
-    wBool(L"FastBoot",  L"EnableAsyncAssetLoad",   g_cfg.enable_async_asset_load);
-    wBool(L"FastBoot",  L"SkipStartupWorkshop",    g_cfg.enable_skip_startup_workshop);
-    wBool(L"FastJoin",  L"RememberJoinFiles", g_cfg.remember_join_files);
-    wBool(L"FastJoin",  L"EnableFastJoin",         g_cfg.enable_fast_join);
-    wBool(L"FastJoin",  L"EnableFastDisconnect",   g_cfg.enable_fast_disconnect);
-    wBool(L"FastJoin",  L"EnableFastQuit",         g_cfg.enable_fast_quit);
-    wBool(L"FastJoin",  L"EnableParallelLuaUnpack",g_cfg.enable_parallel_lua_unpack);
-    wBool(L"FastJoin",  L"EnableFastDLParallel",   g_cfg.enable_fastdl_parallel);
-    wBool(L"FastJoin",  L"EnablePostSpawnPrewarm", g_cfg.enable_postspawn_prewarm);
-    {
-        wchar_t mBuf[8];
-        _snwprintf(mBuf, 8, L"%d", std::clamp(g_cfg.fastjoin_mode, 0, 1));
-        WritePrivateProfileStringW(L"FastJoin", L"FastJoinMode", mBuf, iniPath);
-    }
-    wBool(L"FastJoin",  L"SkipRemoteLoadingURL",   g_cfg.skip_remote_loadingurl);
-    wBool(L"FastJoin",  L"SkipFastDLSounds",       g_cfg.skip_fastdl_sounds);
-
-    wBool(L"Render",    L"UseDXVK",                g_cfg.use_dxvk);
-    wBool(L"Render",    L"BorderlessFullscreen",   g_cfg.enable_borderless_fullscreen);
-    wBool(L"Render",    L"EnableStateCache",       g_cfg.enable_state_cache);
-    wBool(L"Render",    L"EnableShaderConstCache", g_cfg.enable_shader_const_cache);
-    wBool(L"Render",    L"EnableResourceCache",    g_cfg.enable_resource_cache);
-
-    wBool(L"DeepTurbo", L"EnableSlabAllocator",    g_cfg.enable_slab_allocator);
-    wBool(L"DeepTurbo", L"EnableBoneCache",        g_cfg.enable_bone_cache);
-    wBool(L"DeepTurbo", L"EnableSmartShadows",     g_cfg.enable_smart_shadows);
-    wBool(L"DeepTurbo", L"EnableHiZOcclusion",     g_cfg.enable_hiz_occlusion);
-    wBool(L"DeepTurbo", L"EnableStaticPropCull",   g_cfg.enable_staticprop_cull);
-    wBool(L"DeepTurbo", L"EnableSurfaceTurbo",     g_cfg.enable_surface_turbo);
-    wBool(L"DeepTurbo", L"EnableFileSystemCache",  g_cfg.enable_filesystem_cache);
-    wBool(L"DeepTurbo", L"EnableParticleCull",     g_cfg.enable_particle_cull);
-    wBool(L"DeepTurbo", L"EnableInterpThrottle",   g_cfg.enable_interp_throttle);
-    wBool(L"DeepTurbo", L"EnableLuaEntCache",      g_cfg.enable_lua_ent_cache);
-    wBool(L"DeepTurbo", L"EnableSqliteWAL",        g_cfg.enable_sqlite_wal);
-    wBool(L"DeepTurbo", L"EnableSpawnIconThrottle",g_cfg.enable_spawnicon_throttle);
-    wBool(L"DeepTurbo", L"EnableFontDedup",        g_cfg.enable_font_dedup);
-    wBool(L"DeepTurbo", L"ModernConsole", g_cfg.modernConsole);
-    wBool(L"DeepTurbo", L"EnableConsoleDedup",     g_cfg.enable_console_dedup);
-    wBool(L"DeepTurbo", L"EnableHudRtCache",       g_cfg.enable_hud_rt_cache);
-
-    wBool(L"CPU",       L"UnlockThreadPool",       g_cfg.enable_threadpool_unlock);
-    wBool(L"LuaJIT",    L"EnableFrameBudgetGC",    g_cfg.enable_frame_budget_gc);
-    wBool(L"Workshop",  L"EnableParallelDownload", g_cfg.enable_workshop_turbo);
-    wBool(L"Workshop",  L"ShowLoadingHUD",         g_cfg.show_loading_hud);
-    wBool(L"Network",   L"EnableAsyncLuaCache",    g_cfg.enable_async_lua_cache);
-    wBool(L"ServerBrowser", L"EnableServerBrowserTurbo", g_cfg.enable_server_browser_turbo);
-    wBool(L"ServerBrowser", L"GameRouteOnly", g_cfg.server_browser_game_route_only);
-    wBool(L"ServerBrowser", L"PopulatedFirst",           g_cfg.server_browser_populated_first);
-    wBool(L"ServerBrowser", L"PrewarmOnBoot",            g_cfg.server_browser_prewarm);
-
-    TurboLog("Saved config changes to %ls [Preset=%s]", iniPath, TurboPresetName(g_cfg.preset));
 }
 
 // ---------------------------------------------------------------------------
@@ -540,7 +147,7 @@ static bool LoadD3D9Exports(HMODULE h) {
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
     TurboLogInit();
     TurboLog("============================================================");
-    TurboLog("GModTurbo x64 8.0-dev.10 | FastBoot, repeat joins and live Workshop streaming");
+    TurboLog("GMod Turbo x64 7.0.0 RC | FastBoot, repeat joins and live Workshop streaming");
     TurboLog("Module directory: %ls", g_moduleDir);
     TurboLoadConfig();
 
@@ -730,7 +337,12 @@ static thread_local D3D9StateCache g_cache{};
 struct MaterialCommand {
     material::CommandEpoch::Use use{g_materialEpoch,g_cache.epoch};
     explicit MaterialCommand(IDirect3DDevice9* dev) {
-        if (use.changed || g_cache.device!=dev) g_cache.Invalidate(dev);
+        static thread_local uint64_t lastConfig=0;
+        const auto revision=g_configEpoch.load(std::memory_order_acquire);
+        if (use.changed || g_cache.device!=dev || lastConfig!=revision) {
+            lastConfig=revision;
+            g_cache.Invalidate(dev);
+        }
     }
 };
 static thread_local material::Counters g_calls;

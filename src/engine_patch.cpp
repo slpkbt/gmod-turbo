@@ -1,4 +1,6 @@
 #include "config.h"
+#include "visual_policy.h"
+#include "ui_text.h"
 #include "console.h"
 #include "frame_profile.h"
 #include "gc_pacing.h"
@@ -11,6 +13,7 @@
 #include "material_files.h"
 #include "spawn_clock.h"
 #include <tlhelp32.h>
+#include <shlwapi.h>
 #include <mmsystem.h>
 #include <vector>
 #include <string>
@@ -61,13 +64,9 @@ void FastBoot_InjectCommandLine() {
 
     static const char* kFastFlags[] = {
         "-novid",
-        "-nohltv",
         "-nopreload",
         "-nopreloadmodels",
         "-nopreloadsounds",
-        "-nojoy",
-        "-nosteamcontroller",
-        "-nocrashdialog",
         "-noipx",
     };
 
@@ -222,7 +221,7 @@ void FastBoot_StartPrewarmAsync() {
                  (unsigned long long)mb, ms, kWorkers, g_cfg.enable_skip_startup_workshop ? 1 : 0);
 
         // Wave 2 (IDLE priority, only if user actually mounts local Workshop GMAs at boot):
-        if (!g_cfg.enable_skip_startup_workshop) {
+        if (!g_cfg.enable_skip_startup_workshop && !FastJoin_IsInProgress()) {
             SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_IDLE);
             if (eMask != 0) SetThreadAffinityMask(GetCurrentThread(), eMask);
             ahead::Reader headerReader;
@@ -232,7 +231,7 @@ void FastBoot_StartPrewarmAsync() {
             HANDLE hFind = FindFirstFileW((wsDir + L"\\*").c_str(), &fd);
             if (hFind != INVALID_HANDLE_VALUE) {
                 do {
-                    if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
+                    if ((fd.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) || !(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) || fd.cFileName[0] == L'.') continue;
                     std::wstring sub = wsDir + L"\\" + fd.cFileName;
                     WIN32_FIND_DATAW fd2{};
                     HANDLE h2 = FindFirstFileW((sub + L"\\*").c_str(), &fd2);
@@ -245,10 +244,10 @@ void FastBoot_StartPrewarmAsync() {
                                 ++gmaCount;
                                 break;
                             }
-                        } while (FindNextFileW(h2, &fd2));
+                        } while (!FastJoin_IsInProgress() && FindNextFileW(h2, &fd2));
                         FindClose(h2);
                     }
-                } while (FindNextFileW(hFind, &fd));
+                } while (!FastJoin_IsInProgress() && FindNextFileW(hFind, &fd));
                 FindClose(hFind);
             }
             TurboLog("FastBoot v3: Wave-2 IDLE pre-warmed %u local Workshop GMA headers.", gmaCount);
@@ -773,8 +772,7 @@ static void SetConVarString(void* icvar, FnICvar_FindVar fnFindVar, bool isCvar0
 }
 
 static void ApplyEngineCVarsMainThread(const char* phase) {
-    if (!g_cfg.enable_cvar_enforcer) return;
-
+    static visuals::Overrides visual;
     HMODULE hVstd = GetModuleHandleA("vstdlib.dll");
     if (!hVstd) return;
     auto fnCreateIface = reinterpret_cast<FnCreateInterface>(GetProcAddress(hVstd, "CreateInterface"));
@@ -794,6 +792,12 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
     int applied = 0;
 
+    const TurboConfig cfg=g_cfg;
+    visual.update(cfg.enable_cvar_enforcer ? cfg.preset : TurboPreset::Quality, cfg.disable_3dsky,
+        [&](const char* name,int& current){ return GetConVarIntValue(icvar,fnFindVar,isCvar007,name,current); },
+        [&](const char* name,int value){ SetConVarInt(icvar,fnFindVar,isCvar007,name,value,applied); });
+    if (!cfg.enable_cvar_enforcer) return;
+
     // 1. Pure zero-visual-loss multicore & rendering pipeline unlocks (ALL presets including Quality):
     // Use Source's own material call queue to keep shader binding, studio
     // draws and resource lifetimes ordered on the engine's render thread.
@@ -802,7 +806,7 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     //    with Main Thread decal pool eviction -> NULL decal->material deref at engine.dll+0x1361A0!
     //    Explicitly force r_queued_decals=0 to heal configs previously touched by v6.0.0.
     SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_mcore_test",               1, applied);
-    const int queue = material::queueMode(g_cfg.queued_materials,
+    const int queue = material::queueMode(cfg.queued_materials,
         g_stats.dxvk_active.load(std::memory_order_relaxed), g_topo.pCorePhysicalCount);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_queue_mode", queue, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "cl_threaded_bone_setup",        1, applied);
@@ -813,7 +817,6 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     SetConVarInt(icvar, fnFindVar, isCvar007, "snd_async_fullyasync",          1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_fastzreject",                 1, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "r_occlusion",                   1, applied);
-    SetConVarInt(icvar, fnFindVar, isCvar007, "mat_software_aa_strength_vgui", 0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_powersavingsmode",          0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "mat_forcehardwaresync",         0, applied);
     SetConVarInt(icvar, fnFindVar, isCvar007, "snd_defer_trace",               1, applied);
@@ -826,7 +829,7 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     //     datacache.dll async MDL loading returns NULL studiohwdata_t (engine.dll+0x106958) or invalid
     //     mstudioanim_t offsets in CalcAnimation (client.dll+0x18fd21). Keep stock sync MDL safety while
     //     enabling 100% crash-free overlapped filesystem I/O, 512MB datacache, and cl_forcepreload=0!
-    if (g_cfg.enable_async_asset_load) {
+    if (cfg.enable_async_asset_load) {
         SetConVarInt(icvar, fnFindVar, isCvar007, "cl_forcepreload",             0,   applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "sv_forcepreload",             0,   applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "mod_load_anims_async",        0,   applied);
@@ -840,7 +843,7 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
     }
 
     // 1c. v3.4/v3.5/v3.6-EXP FastJoin Connect-to-Spawn & Local World Accelerators
-    if (g_cfg.enable_fast_join) {
+    if (cfg.enable_fast_join) {
         // CRITICAL v3.6-EXP breakthrough: mat_forcemanagedtextureintohardware=0 skips ONLY
         // CTextureManager::ForceAllTexturesIntoHardware() (engine/preloadtexture, 3-5s stall!)
         // while keeping 100% of CMaterial::Precache() (m_VertexFormat + shaders -> 0 crashes, 0 ERRORs!).
@@ -850,16 +853,15 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
         SetConVarInt  (icvar, fnFindVar, isCvar007, "r_unloadlightmaps",       0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "r_hunkalloclightmaps",    0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "engine_no_focus_sleep",   0,    applied);
-        SetConVarInt  (icvar, fnFindVar, isCvar007, "cl_allowupload",          0,    applied);
         SetConVarInt  (icvar, fnFindVar, isCvar007, "net_maxfilesize",         64,   applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "cl_resend",               2.0f, applied);
         SetConVarFloat(icvar, fnFindVar, isCvar007, "net_maxcleartime",        0.0f, applied);
-        if (g_cfg.enable_fast_disconnect) {
+        if (cfg.enable_fast_disconnect) {
             // Prevent heavy synchronous MDLCache->Flush() + double UncacheAllMaterials + GMA unmount stalls on disconnect
             SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_uncache_test",     0,    applied);
             SetConVarInt(icvar, fnFindVar, isCvar007, "gmod_unload_test",      0,    applied);
         }
-        if (g_cfg.fastjoin_mode >= 1) {
+        if (cfg.fastjoin_mode >= 1) {
             // Hyper & Absurd: eliminate 60/30 FPS loading-screen sleeps & synchronous model data touches
             SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max_menu",          0,    applied);
             SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max_nofocus",       0,    applied);
@@ -867,101 +869,18 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
             SetConVarInt(icvar, fnFindVar, isCvar007, "mod_touchalldata",      0,    applied);
         }
     }
-    SetConVarInt(icvar, fnFindVar, isCvar007, "cl_enable_loadingurl", g_cfg.skip_remote_loadingurl ? 0 : 1, applied);
+    SetConVarInt(icvar, fnFindVar, isCvar007, "cl_enable_loadingurl", cfg.skip_remote_loadingurl ? 0 : 1, applied);
     // Always keep cl_downloadfilter=all (or nosounds if opted in) so client.dll NEVER skips server Workshop addons!
     // (cl_downloadfilter=mapsonly causes client.dll WorkshopDL to skip every non-map addon -> red ERRORs!)
-    const char* dlFilter = g_cfg.skip_fastdl_sounds ? "nosounds" : "all";
+    const char* dlFilter = cfg.skip_fastdl_sounds ? "nosounds" : "all";
     SetConVarString(icvar, fnFindVar, isCvar007, "cl_downloadfilter", dlFilter, applied);
-
-    // 2. Preset-specific visual tuning (v4.0.1: NEVER toggle mat_specular/mat_bumpmap/r_rootlod live
-    //    inside CLuaInterface::Cycle — they trigger full mid-frame material & MDLCache flushes/stalls!):
-    if (g_cfg.preset == TurboPreset::Quality) {
-        // Restore stock visuals if user hot-switched from MaxFPS/Extreme -> Quality via F11!
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     32, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_teeth",                 1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_eyes",                  1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            32, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      1,  applied);
-        if (!g_cfg.disable_3dsky) {
-            SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",             1,  applied);
-        }
-    } else if (g_cfg.preset == TurboPreset::Balanced) {
-        // Trim only the heaviest DarkRP CPU killers (RTT player shadows & model decals), keep water & facials
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     12, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_teeth",                 1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_eyes",                  1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            16, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           4,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                  -1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       1,  applied);
-        if (!g_cfg.disable_3dsky) {
-            SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",             1,  applied);
-        }
-    } else if (g_cfg.preset == TurboPreset::MaxFPS) {
-        // Competitive DarkRP maximum FPS (zero material reload hitch on hot-switch)
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     8, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxmodeldecal",         0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_teeth",                 0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_eyes",                  0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ejectbrass",           0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "muzzleflash_light",       0, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               1, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            4, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           2, applied);
-    } else if (g_cfg.preset == TurboPreset::Extreme) {
-        // v4.0.1 EXTREME FPS: kills dynamic lightmap uploads, 3D sky, detail props, LODs, shadows -> 0ms hot-switch, max CPU FPS!
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowrendertotexture", 0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_shadowmaxrendered",     0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawmodeldecals",       0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxmodeldecal",         0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_teeth",                 0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_eyes",                  0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_flex",                  0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawReflection",   0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_WaterDrawRefraction",   0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ejectbrass",           0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "muzzleflash_light",       0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_dynamic",               0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_maxdlights",            0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_worldlights",           1,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_lod",                   2,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "cl_ragdoll_collide",      0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_decals",                32, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "mp_decals",               32, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_drawdetailprops",       0,  applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky",                 0,  applied);
-    }
-
-    if (g_cfg.disable_3dsky) {
-        SetConVarInt(icvar, fnFindVar, isCvar007, "r_3dsky", 0, applied);
-    }
 
     // 2b. v6.1 Frame rate limiter: GMod x64 engine.dll registers fps_max with a default of "150" and does not
     //     archive it to config.cfg, so every launch silently caps the game at 150 FPS (CEngine::Frame burns
     //     ~10% of the main thread in ThreadSleep + Plat_FloatTime spin). Auto mode only lifts that stock cap.
-    if (g_cfg.fps_max >= 0) {
-        SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max", g_cfg.fps_max, applied);
-    } else if (g_cfg.fps_max == -1) {
+    if (cfg.fps_max >= 0) {
+        SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max", cfg.fps_max, applied);
+    } else if (cfg.fps_max == -1) {
         int curFpsMax = 0;
         if (GetConVarIntValue(icvar, fnFindVar, isCvar007, "fps_max", curFpsMax) && curFpsMax == 150) {
             SetConVarInt(icvar, fnFindVar, isCvar007, "fps_max", 0, applied);
@@ -970,12 +889,12 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
     // 3. Optimize Source CNetChan bandwidth for fast, stall-free Lua file downloads
     //    (anti-fragmentation MTU=1180 + paced splitrate avoids VPN/anti-DDoS retransmit stalls)
-    if (g_cfg.enable_network_turbo) {
-        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       g_cfg.net_rate,                applied);
+    if (cfg.enable_network_turbo) {
+        SetConVarInt(icvar, fnFindVar, isCvar007, "rate",                       cfg.net_rate,                applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxfragments",           24576,                         applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",    g_cfg.net_splitpacket_maxrate, applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",              g_cfg.net_splitrate,           applied);
-        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            g_cfg.net_maxroutable,         applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitpacket_maxrate",    cfg.net_splitpacket_maxrate, applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_splitrate",              cfg.net_splitrate,           applied);
+        SetConVarInt(icvar, fnFindVar, isCvar007, "net_maxroutable",            cfg.net_maxroutable,         applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_queued_packet_thread",   1,                             applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets",        1,                             applied);
         SetConVarInt(icvar, fnFindVar, isCvar007, "net_compresspackets_minsize",1024,                          applied);
@@ -989,7 +908,7 @@ static void ApplyEngineCVarsMainThread(const char* phase) {
 
     if (applied > 0) {
         TurboLog("CVar Enforcer [%s/%s/Preset=%s]: applied %d engine optimizations.",
-                 phase, isCvar007 ? "VEngineCvar007" : "VEngineCvar004", TurboPresetName(g_cfg.preset), applied);
+                 phase, isCvar007 ? "VEngineCvar007" : "VEngineCvar004", TurboPresetName(cfg.preset), applied);
     }
 }
 
@@ -1002,9 +921,13 @@ void EnginePatch_RequestApplyCVars() {
 }
 
 void EnginePatch_OnHotReloadMainThread() {
-    TurboLoadConfig();
+    if (!TurboReloadConfig()) {
+        TurboConsoleMsg("%s",ui::tr("[GMod Turbo] Cannot load settings. Current values kept.",
+                                    "[GMod Turbo] Не удалось загрузить настройки. Сохранены текущие значения."));
+        return;
+    }
     ApplyEngineCVarsMainThread("HotReload-Shift+F11");
-    TurboConsoleMsg("[GModTurbo v6.1] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
+    TurboConsoleMsg("[GMod Turbo 7.0.0] Hot-reloaded gmod_turbo.ini | Preset=%s | State=%s | Res=%s | Bone=%s | HiZ=%s | SP=%s | Part=%s | Interp=%s | VGUI=%s | FS=%s",
                     TurboPresetName(g_cfg.preset),
                     g_cfg.enable_state_cache ? "ON" : "OFF",
                     g_cfg.enable_resource_cache ? "ON" : "OFF",
@@ -1042,7 +965,7 @@ static bool IsSystemWaitModuleName(const char* name) {
 
 void EnginePatch_StartCombatProfiler() {
     if (g_combatProfActive.exchange(true, std::memory_order_acq_rel)) {
-        TurboConsoleMsg("[GModTurbo v6.1] Combat Profiler already running (wait for 10s capture to finish)...");
+        TurboConsoleMsg("[GMod Turbo 7.0.0] Combat Profiler already running (wait for 10s capture to finish)...");
         return;
     }
 
@@ -1052,7 +975,7 @@ void EnginePatch_StartCombatProfiler() {
     DWORD mainTid   = g_mainThreadId;
     DWORD renderTid = g_renderThreadId.load(std::memory_order_relaxed);
 
-    TurboConsoleMsg("[GModTurbo v6.1] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
+    TurboConsoleMsg("[GMod Turbo 7.0.0] Combat + Wait-Stack + Lua Hook Profiler STARTED (10s @ 100Hz on Main TID=%lu + Render TID=%lu)...",
                     mainTid, renderTid);
 
     std::thread([mainTid, renderTid]() {
@@ -1263,7 +1186,7 @@ void EnginePatch_PrintLiveStatus() {
     double rPct  = rTot  > 0 ? (100.0 * (double)rFilt  / (double)rTot)  : 0.0;
 
     TurboConsoleMsg(
-        "[GModTurbo v6.1] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
+        "[GMod Turbo 7.0.0] Preset=%s | Backend=%s | FPS=%.1f (1%% Low: %.1f) | DrawCalls/f=%.0f\n"
         "  CPU: %uP/%uE | Pool=%u | FastBoot=%lluMB(%.0fms) | State=%.1f%% Const=%.1f%% Res=%.1f%%\n"
         "  DeepTurbo: Bones=%llu | HiZ=%llu (%llu tris) | SP=%llu | Small=%llu | Part=%llu | Interp=%llu | FS=%llu | VGUI=%llu/%llu/%llu | Shadows=%llu | Slab=%llu\n"
         "  LuaJIT: %llu states (%dMB, %llu GC) | Workshop: %llu q / %llu ext | LuaCache: %llu async",
@@ -1785,7 +1708,7 @@ static void FinishJoin(bool firstFrame) {
         double luaWorldSec = (tLua >= tConn && now >= tLua) ? double(now - tLua) / 1000.0 : 0.0;
         g_stats.fastjoin_last_sec.store(totalSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.1] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop ready: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
+            "[GMod Turbo 7.0.0] FastJoin [%s]: %.1fs to 1st 3D frame | Workshop ready: %.1fs (burst=%llu) | PreLua: %.1fs | StartingLua+World: %.1fs | MatCache: %ums | SpecLua: %llu",
             FastJoinModeName(g_cfg.fastjoin_mode), totalSec, wsSec, (unsigned long long)bursts,
             preLuaSec, luaWorldSec, matSk,
             (unsigned long long)g_stats.lua_spec_unpacked.load(std::memory_order_relaxed));
@@ -3014,15 +2937,15 @@ static const char* kSpawnExtrasScript =
     "      skipped = skipped + 1 "
     "      return "
     "    end "
-    "    if not (pass or timed[ev]) then return orig(ev, gm, ...) end "
+    "    if _G.__gt_timing == false or not (pass or timed[ev]) then return orig(ev, gm, ...) end "
     "    return finish(ev, SysTime(), orig(ev, gm, ...)) "
     "  end "
     "  mine[w] = true "
     "  return w "
     "end "
-    "hook.Call = wrap(hook.Call) "
+    "if _G.__gt_hooks ~= false then hook.Call = wrap(hook.Call) end "
     "_G.__gt_px_check = function() "
-    "  if hook and hook.Call and not mine[hook.Call] then hook.Call = wrap(hook.Call) rewraps = rewraps + 1 end "
+    "  if _G.__gt_hooks ~= false and hook and hook.Call and not mine[hook.Call] then hook.Call = wrap(hook.Call) rewraps = rewraps + 1 end "
     "end "
     "_G.__gt_spk_take = function() "
     "  local f = FrameNumber() "
@@ -3097,8 +3020,10 @@ static void TryRunPostSpawnExtras(void* L) {
     // 1. One-time install per client lua_State
     if (g_clientPostSpawnExtrasL.load(std::memory_order_relaxed) != L) {
         int savedTop = g_lua_gettop(L);
-        char pre[128];
-        snprintf(pre, sizeof(pre), "_G.__gt_skysk = %s _G.__gt_mdlpw = %s",
+        char pre[192];
+        bool timing = g_cfg.enable_spike_catcher || frame::enabled.load();
+        snprintf(pre, sizeof(pre), "_G.__gt_hooks = %s _G.__gt_timing = %s _G.__gt_skysk = %s _G.__gt_mdlpw = %s",
+                 (timing || g_cfg.skip_skybox_lua_pass) ? "true" : "false", timing ? "true" : "false",
                  g_cfg.skip_skybox_lua_pass ? "true" : "false", g_cfg.enable_model_prewarm ? "true" : "false");
         if (g_luaL_loadstring(L, pre) == 0) g_lua_pcall(L, 0, 0, 0);
         g_lua_settop(L, savedTop);
@@ -3123,11 +3048,17 @@ static void TryRunPostSpawnExtras(void* L) {
 
     // 2. Live flag sync (Shift+F11 hot-reload)
     int wantSky = g_cfg.skip_skybox_lua_pass ? 1 : 0;
-    if (wantSky != g_lastPushedSkySkipFlag) {
+    static int lastTiming=-1;
+    const int timing=(g_cfg.enable_spike_catcher || frame::enabled.load()) ? 1 : 0;
+    if (wantSky != g_lastPushedSkySkipFlag || lastTiming!=timing) {
         int savedTop = g_lua_gettop(L);
-        if (g_luaL_loadstring(L, wantSky ? "_G.__gt_skysk = true" : "_G.__gt_skysk = false") == 0 &&
+        char update[192];
+        snprintf(update,sizeof(update),"_G.__gt_skysk=%s _G.__gt_timing=%s _G.__gt_hooks=%s if __gt_px_check then __gt_px_check() end",
+                 wantSky ? "true":"false",timing ? "true":"false",(wantSky || timing) ? "true":"false");
+        if (g_luaL_loadstring(L,update) == 0 &&
             g_lua_pcall(L, 0, 0, 0) == 0) {
             g_lastPushedSkySkipFlag = wantSky;
+            lastTiming=timing;
         }
         g_lua_settop(L, savedTop);
     }
@@ -3170,7 +3101,7 @@ static void TryRunPostSpawnExtras(void* L) {
     }
 
     // 4. Every 2s: re-wrap hook.Call if a late addon replaced it
-    if (nowTick - g_postSpawnExtrasCheckTick >= 2000ULL) {
+    if ((wantSky || timing) && nowTick - g_postSpawnExtrasCheckTick >= 2000ULL) {
         g_postSpawnExtrasCheckTick = nowTick;
         int savedTop = g_lua_gettop(L);
         if (g_luaL_loadstring(L, "if _G.__gt_px_check then _G.__gt_px_check() end") == 0) g_lua_pcall(L, 0, 0, 0);
@@ -3437,7 +3368,7 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
                         } else if (ctrl) {
                             bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                             g_hud.pinned_visible.store(next, std::memory_order_relaxed);
-                            TurboConsoleMsg("[GModTurbo v6.1] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
+                            TurboConsoleMsg("[GMod Turbo 7.0.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                                             next ? "ON" : "OFF");
                         } else if (shift) {
                             EnginePatch_OnHotReloadMainThread();
@@ -3772,6 +3703,11 @@ static void Hook_ConsoleColorPrint(void* self, const void* clr, const char* msg)
         return;
     }
 
+    // Preserve diagnostics, including repeats and distinct lines with a common prefix.
+    if (StrStrIA(msg,"error") || StrStrIA(msg,"failed") || StrStrIA(msg,"warning") || std::strlen(msg)>=256) {
+        g_origConsoleColorPrint(self,clr,msg);
+        return;
+    }
     // Never touch GModTurbo / CombatProf telemetry or short lines (< 12 chars)
     if (std::strncmp(msg, "[GModTurbo", 10) == 0 || std::strncmp(msg, "[CombatProf", 11) == 0) {
         g_origConsoleColorPrint(self, clr, msg);
@@ -4366,7 +4302,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
                          ? double(g_bootCreateDevTickMs - g_bootAttachTickMs) / 1000.0 : 0.0;
         g_stats.fastboot_total_sec.store(bootSec, std::memory_order_relaxed);
         TurboConsoleMsg(
-            "[GModTurbo v6.1] Active | FastBoot v%d: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
+            "[GMod Turbo 7.0.0] Active | FastBoot v%d: %.2fs (DXVK %.2fs | Skipped %u local addons | Prewarm %lluMB/%.0fms) | Preset=%s | %s | CPU=%uP/%uE Pool=%u | F11=Menu | Alt+F11=Profiler",
             g_cfg.fastboot_v4 && g_cfg.enable_fast_boot ? 4 : 3, bootSec, dxvkSec,
             g_stats.fastboot_addons_skipped.load(std::memory_order_relaxed),
             (unsigned long long)g_stats.prewarmed_mb.load(std::memory_order_relaxed),
@@ -4454,5 +4390,5 @@ void EnginePatch_Shutdown() {
     if (g_cfg.timer_resolution_05ms) {
         timeEndPeriod(1);
     }
-    TurboLog("GModTurbo v6.1 shutdown complete.");
+    TurboLog("GMod Turbo 7.0.0 shutdown complete.");
 }

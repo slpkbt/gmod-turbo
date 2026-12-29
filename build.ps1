@@ -41,6 +41,7 @@ $Src8   = Join-Path $Root "src\server_browser_turbo.cpp"
 $Src9   = Join-Path $Root "src\surface_turbo.cpp"
 $Src10  = Join-Path $Root "src\filesystem_turbo.cpp"
 $Src11  = Join-Path $Root "src\fastdl_turbo.cpp"
+$Settings = Join-Path $Root "src\config.cpp"
 $Console = Join-Path $Root "src\console.cpp"
 $LzmaC  = Join-Path $Root "third_party\lzma\LzmaDec.c"
 $LzmaO  = Join-Path $Root "third_party\lzma\LzmaDec.o"
@@ -55,10 +56,10 @@ if ($LASTEXITCODE -ne 0) {
 Write-Host "[build] Compiling native x64 d3d9.dll..."
 & $ZigExe c++ `
     -target x86_64-windows-gnu `
-    -O3 -std=c++20 -DNDEBUG `
+    -O3 -std=c++20 -DNDEBUG -DTURBO_RUNTIME `
     -shared `
-    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $Src8 $Src9 $Src10 $Src11 $Console $LzmaO $Def `
-    -lcomctl32 -ldwmapi -lwinmm -lkernel32 -luser32 -ladvapi32 -lgdi32 -liphlpapi -lws2_32 `
+    $Src1 $Src2 $Src3 $Src4 $Src5 $Src6 $Src7 $Src8 $Src9 $Src10 $Src11 $Console $Settings $LzmaO $Def `
+    -lcomctl32 -lshlwapi -ldwmapi -lwinmm -lkernel32 -luser32 -ladvapi32 -lgdi32 -liphlpapi -lws2_32 `
     -o $OutDll
 
 if ($LASTEXITCODE -ne 0) {

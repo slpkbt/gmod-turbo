@@ -586,6 +586,7 @@ bool create(HWND owner) {
     return true;
 }
 LRESULT CALLBACK gameProc(HWND h,UINT m,WPARAM k,LPARAM l) {
+    if (TurboMenu_Input(h,m,k,l)) return 0;
     if (visible && m==WM_ACTIVATE && LOWORD(k)!=WA_INACTIVE && HWND(l)==window) {
         visible=false;
         KillTimer(window,1);
