@@ -1,0 +1,239 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1100" height="902" viewBox="0 0 1100 902" role="img" aria-labelledby="title desc">
+<title id="title">GMod Turbo at 1920 × 1080 · Archived results · N = runs per version</title>
+<desc id="desc">Average FPS and 1% low FPS. Each scene shows Vanilla, 6.3.0 and 7.0 RC Quality from top to bottom. Dots show medians and whiskers show the full range.</desc>
+<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>
+<rect width="1100" height="902" fill="#10141D"/>
+<text x="32" y="48" font-size="32" font-weight="700" text-anchor="start" fill="#F0F5FC">GMod Turbo</text>
+<text x="257" y="47" font-size="24" font-weight="400" text-anchor="start" fill="#AABBD1">1920 × 1080</text>
+<text x="1068" y="45" font-size="20" font-weight="400" text-anchor="end" fill="#AABBD1">Archived results · N = runs per version</text>
+<rect x="32" y="77" width="16" height="16" rx="3" fill="#AABBD1"/>
+<text x="58" y="92" font-size="20" font-weight="600" text-anchor="start" fill="#AABBD1">Vanilla</text>
+<rect x="182" y="77" width="16" height="16" rx="3" fill="#6FD8FF"/>
+<text x="208" y="92" font-size="20" font-weight="600" text-anchor="start" fill="#6FD8FF">6.3.0</text>
+<rect x="314" y="77" width="16" height="16" rx="3" fill="#6CE4BD"/>
+<text x="340" y="92" font-size="20" font-weight="600" text-anchor="start" fill="#6CE4BD">7.0 RC Quality</text>
+<circle cx="787.00" cy="85" r="6" fill="#F0F5FC" stroke="#10141D" stroke-width="2"/>
+<text x="805" y="92" font-size="19" font-weight="400" text-anchor="start" fill="#F0F5FC">Median</text>
+<path d="M909.00 85H947.00 M909.00 77v16 M947.00 77v16" stroke="#F0F5FC" stroke-width="2.5"/>
+<text x="961" y="92" font-size="19" font-weight="400" text-anchor="start" fill="#F0F5FC">Min–max</text>
+<path d="M32 114H1068" stroke="#2B3647" stroke-width="2"/>
+<rect x="16" y="190" width="1068" height="116" rx="8" fill="#141A25"/>
+<text x="32" y="242" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">Empty</text>
+<text x="32" y="269" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 6</text>
+<text x="32" y="358" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">Props</text>
+<text x="32" y="385" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 6</text>
+<rect x="16" y="422" width="1068" height="116" rx="8" fill="#141A25"/>
+<text x="32" y="474" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">Physics</text>
+<text x="32" y="501" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 6</text>
+<text x="32" y="590" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">NPCs</text>
+<text x="32" y="617" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 2</text>
+<rect x="16" y="654" width="1068" height="116" rx="8" fill="#141A25"/>
+<text x="32" y="706" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">Lua</text>
+<text x="32" y="733" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 2</text>
+<text x="32" y="822" font-size="23" font-weight="600" text-anchor="start" fill="#F0F5FC">DarkRP</text>
+<text x="32" y="849" font-size="18" font-weight="400" text-anchor="start" fill="#AABBD1">N = 3</text>
+<text x="162" y="149" font-size="24" font-weight="700" text-anchor="start" fill="#F0F5FC">Average FPS</text>
+<text x="162" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">0</text>
+<path d="M162.00 190V886" stroke="#2B3647" stroke-width="2"/>
+<text x="230" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">200</text>
+<path d="M230.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="298" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">400</text>
+<path d="M298.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="366" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">600</text>
+<path d="M366.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="434" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">800</text>
+<path d="M434.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="502" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">1000</text>
+<path d="M502.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<g><title>Empty · Average FPS · Vanilla · 378.1 (330.3–471.2)</title>
+<path d="M274.31 217H322.22 M274.31 209v16 M322.22 209v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="290.54" cy="217" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="224" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">378.1</text>
+</g>
+<g><title>Empty · Average FPS · 6.3.0 · 599.3 (372.2–630.9)</title>
+<path d="M288.55 248H376.52 M288.55 240v16 M376.52 240v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="365.75" cy="248" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="255" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">599.3</text>
+</g>
+<g><title>Empty · Average FPS · 7.0 RC Quality · 782.5 (592.2–885.5)</title>
+<path d="M363.35 279H463.07 M363.35 271v16 M463.07 271v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="428.04" cy="279" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="286" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">782.5</text>
+</g>
+<g><title>Props · Average FPS · Vanilla · 137.2 (125.9–151.3)</title>
+<path d="M204.82 333H213.44 M204.82 325v16 M213.44 325v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="208.66" cy="333" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="340" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">137.2</text>
+</g>
+<g><title>Props · Average FPS · 6.3.0 · 187.2 (178.9–222.7)</title>
+<path d="M222.81 364H237.73 M222.81 356v16 M237.73 356v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="225.65" cy="364" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="371" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">187.2</text>
+</g>
+<g><title>Props · Average FPS · 7.0 RC Quality · 230.0 (204.7–239.3)</title>
+<path d="M231.60 395H243.36 M231.60 387v16 M243.36 387v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="240.19" cy="395" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="402" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">230.0</text>
+</g>
+<g><title>Physics · Average FPS · Vanilla · 190.6 (179.1–197.2)</title>
+<path d="M222.88 449H229.06 M222.88 441v16 M229.06 441v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="226.82" cy="449" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="456" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">190.6</text>
+</g>
+<g><title>Physics · Average FPS · 6.3.0 · 285.9 (240.8–307.9)</title>
+<path d="M243.86 480H266.67 M243.86 472v16 M266.67 472v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="259.20" cy="480" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="487" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">285.9</text>
+</g>
+<g><title>Physics · Average FPS · 7.0 RC Quality · 313.2 (294.8–364.4)</title>
+<path d="M262.22 511H285.88 M262.22 503v16 M285.88 503v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="268.50" cy="511" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="518" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">313.2</text>
+</g>
+<g><title>NPCs · Average FPS · Vanilla · 112.0 (111.8–112.1)</title>
+<path d="M200.02 565H200.12 M200.02 557v16 M200.12 557v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="200.07" cy="565" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="572" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">112.0</text>
+</g>
+<g><title>NPCs · Average FPS · 6.3.0 · 156.1 (156.1–156.1)</title>
+<path d="M215.08 596H215.08 M215.08 588v16 M215.08 588v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="215.08" cy="596" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="603" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">156.1</text>
+</g>
+<g><title>NPCs · Average FPS · 7.0 RC Quality · 162.9 (158.5–167.3)</title>
+<path d="M215.89 627H218.87 M215.89 619v16 M218.87 619v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="217.38" cy="627" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="634" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">162.9</text>
+</g>
+<g><title>Lua · Average FPS · Vanilla · 157.9 (156.4–159.5)</title>
+<path d="M215.19 681H216.22 M215.19 673v16 M216.22 673v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="215.70" cy="681" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="688" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">157.9</text>
+</g>
+<g><title>Lua · Average FPS · 6.3.0 · 200.4 (196.5–204.3)</title>
+<path d="M228.81 712H231.48 M228.81 704v16 M231.48 704v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="230.15" cy="712" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="719" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">200.4</text>
+</g>
+<g><title>Lua · Average FPS · 7.0 RC Quality · 260.4 (233.1–287.8)</title>
+<path d="M241.25 743H259.85 M241.25 735v16 M259.85 735v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="250.55" cy="743" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="750" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">260.4</text>
+</g>
+<g><title>DarkRP · Average FPS · Vanilla · 414.1 (394.3–455.1)</title>
+<path d="M296.07 797H316.73 M296.07 789v16 M316.73 789v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="302.79" cy="797" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="804" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">414.1</text>
+</g>
+<g><title>DarkRP · Average FPS · 6.3.0 · 616.7 (583.9–617.7)</title>
+<path d="M360.51 828H372.03 M360.51 820v16 M372.03 820v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="371.67" cy="828" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="835" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">616.7</text>
+</g>
+<g><title>DarkRP · Average FPS · 7.0 RC Quality · 816.7 (730.8–849.5)</title>
+<path d="M410.46 859H450.82 M410.46 851v16 M450.82 851v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="439.68" cy="859" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="576" y="866" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">816.7</text>
+</g>
+<text x="638" y="149" font-size="24" font-weight="700" text-anchor="start" fill="#F0F5FC">1% low FPS</text>
+<text x="638" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">0</text>
+<path d="M638.00 190V886" stroke="#2B3647" stroke-width="2"/>
+<text x="723" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">100</text>
+<path d="M723.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="808" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">200</text>
+<path d="M808.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="893" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">300</text>
+<path d="M893.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<text x="978" y="180" font-size="17" font-weight="400" text-anchor="middle" fill="#AABBD1">400</text>
+<path d="M978.00 190V886" stroke="#2B3647" stroke-width="1"/>
+<g><title>Empty · 1% low FPS · Vanilla · 141.0 (108.8–217.8)</title>
+<path d="M730.49 217H823.15 M730.49 209v16 M823.15 209v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="757.88" cy="217" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="224" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">141.0</text>
+</g>
+<g><title>Empty · 1% low FPS · 6.3.0 · 262.6 (137.7–286.6)</title>
+<path d="M755.02 248H881.58 M755.02 240v16 M881.58 240v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="861.22" cy="248" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="255" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">262.6</text>
+</g>
+<g><title>Empty · 1% low FPS · 7.0 RC Quality · 297.3 (205.0–382.4)</title>
+<path d="M812.28 279H963.00 M812.28 271v16 M963.00 271v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="890.67" cy="279" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="286" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">297.3</text>
+</g>
+<g><title>Props · 1% low FPS · Vanilla · 64.3 (31.6–86.0)</title>
+<path d="M664.84 333H711.12 M664.84 325v16 M711.12 325v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="692.69" cy="333" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="340" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">64.3</text>
+</g>
+<g><title>Props · 1% low FPS · 6.3.0 · 82.9 (74.5–101.8)</title>
+<path d="M701.32 364H724.54 M701.32 356v16 M724.54 356v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="708.49" cy="364" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="371" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">82.9</text>
+</g>
+<g><title>Props · 1% low FPS · 7.0 RC Quality · 95.4 (75.6–107.9)</title>
+<path d="M702.26 395H729.76 M702.26 387v16 M729.76 387v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="719.05" cy="395" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="402" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">95.4</text>
+</g>
+<g><title>Physics · 1% low FPS · Vanilla · 89.1 (68.3–110.6)</title>
+<path d="M696.05 449H732.00 M696.05 441v16 M732.00 441v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="713.71" cy="449" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="456" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">89.1</text>
+</g>
+<g><title>Physics · 1% low FPS · 6.3.0 · 117.5 (92.0–131.1)</title>
+<path d="M716.20 480H749.44 M716.20 472v16 M749.44 472v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="737.87" cy="480" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="487" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">117.5</text>
+</g>
+<g><title>Physics · 1% low FPS · 7.0 RC Quality · 126.8 (98.3–161.6)</title>
+<path d="M721.60 511H775.37 M721.60 503v16 M775.37 503v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="745.77" cy="511" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="518" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">126.8</text>
+</g>
+<g><title>NPCs · 1% low FPS · Vanilla · 57.2 (51.2–63.2)</title>
+<path d="M681.56 565H691.71 M681.56 557v16 M691.71 557v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="686.63" cy="565" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="572" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">57.2</text>
+</g>
+<g><title>NPCs · 1% low FPS · 6.3.0 · 80.4 (75.8–85.1)</title>
+<path d="M702.41 596H710.34 M702.41 588v16 M710.34 588v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="706.38" cy="596" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="603" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">80.4</text>
+</g>
+<g><title>NPCs · 1% low FPS · 7.0 RC Quality · 84.2 (79.4–89.1)</title>
+<path d="M705.47 627H713.70 M705.47 619v16 M713.70 619v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="709.58" cy="627" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="634" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">84.2</text>
+</g>
+<g><title>Lua · 1% low FPS · Vanilla · 66.7 (63.7–69.8)</title>
+<path d="M692.14 681H697.31 M692.14 673v16 M697.31 673v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="694.72" cy="681" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="688" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">66.7</text>
+</g>
+<g><title>Lua · 1% low FPS · 6.3.0 · 95.9 (94.4–97.4)</title>
+<path d="M718.24 712H720.83 M718.24 704v16 M720.83 704v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="719.54" cy="712" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="719" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">95.9</text>
+</g>
+<g><title>Lua · 1% low FPS · 7.0 RC Quality · 118.0 (112.7–123.2)</title>
+<path d="M733.84 743H742.70 M733.84 735v16 M742.70 735v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="738.27" cy="743" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="750" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">118.0</text>
+</g>
+<g><title>DarkRP · 1% low FPS · Vanilla · 244.0 (203.4–285.0)</title>
+<path d="M810.89 797H880.27 M810.89 789v16 M880.27 789v16" stroke="#AABBD1" stroke-width="2.5"/>
+<circle cx="845.44" cy="797" r="6" fill="#AABBD1" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="804" font-size="21" font-weight="600" text-anchor="end" fill="#AABBD1">244.0</text>
+</g>
+<g><title>DarkRP · 1% low FPS · 6.3.0 · 301.4 (279.8–307.6)</title>
+<path d="M875.80 828H899.50 M875.80 820v16 M899.50 820v16" stroke="#6FD8FF" stroke-width="2.5"/>
+<circle cx="894.21" cy="828" r="6" fill="#6FD8FF" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="835" font-size="21" font-weight="600" text-anchor="end" fill="#6FD8FF">301.4</text>
+</g>
+<g><title>DarkRP · 1% low FPS · 7.0 RC Quality · 353.6 (297.4–360.3)</title>
+<path d="M890.82 859H944.22 M890.82 851v16 M944.22 851v16" stroke="#6CE4BD" stroke-width="2.5"/>
+<circle cx="938.59" cy="859" r="6" fill="#6CE4BD" stroke="#10141D" stroke-width="2"/>
+<text x="1052" y="866" font-size="21" font-weight="600" text-anchor="end" fill="#6CE4BD">353.6</text>
+</g>
+</svg>

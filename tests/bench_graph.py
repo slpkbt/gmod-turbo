@@ -20,9 +20,10 @@ def interval(row, prefix):
     return lo, mid, hi
 
 
-def read_results(path):
+def read_results(path, *, historical_rc=False):
     data = {}
     rounds = None
+    counts = {}
     with path.open(encoding="utf-8-sig", newline="") as stream:
         rows = csv.DictReader(stream)
         for row in rows:
@@ -34,7 +35,8 @@ def read_results(path):
             if base not in ("stock", "v630") or row["unit"] != "FPS":
                 raise ValueError(f"{context}: unexpected comparison")
             n = int(row["rounds"])
-            if n <= 0 or n != int(row["valid"]) or rounds not in (None, n):
+            if (n <= 0 or n != int(row["valid"]) or counts.setdefault(scene, n) != n
+                    or (not historical_rc and rounds not in (None, n))):
                 raise ValueError(f"{context}: incomplete or unequal round counts")
             rounds = n
             series = data.setdefault((scene, metric), {})
@@ -53,7 +55,7 @@ def read_results(path):
         for metric in METRICS:
             if data.get((scene, metric), {}).keys() != VERSIONS.keys():
                 raise ValueError(f"{scene}/{metric}: missing comparison")
-    return data, scenes, rounds
+    return data, scenes, counts if historical_rc else rounds
 
 
 def axis(peak):
@@ -66,13 +68,19 @@ def axis(peak):
 def render(data, scenes, rounds):
     width, top, band = 1100, 190, 116
     height = top + band * len(scenes) + 16
-    sample = f"N = {rounds} {'run' if rounds == 1 else 'runs'} per version per scene"
+    historical = isinstance(rounds, dict)
+    versions = VERSIONS.copy()
+    if historical:
+        versions["v700"] = ("7.0 RC Quality", VERSIONS["v700"][1])
+        sample = "Archived results · N = runs per version"
+    else:
+        sample = f"N = {rounds} {'run' if rounds == 1 else 'runs'} per version per scene"
     svg = [
         f'<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" '
         f'viewBox="0 0 {width} {height}" role="img" aria-labelledby="title desc">',
         f'<title id="title">GMod Turbo at 1920 × 1080 · {sample}</title>',
         '<desc id="desc">Average FPS and 1% low FPS. Each scene shows Vanilla, 6.3.0 and '
-        '7.0.0 Quality from top to bottom. Dots show medians and whiskers show the full range.</desc>',
+        f'{versions["v700"][0]} from top to bottom. Dots show medians and whiskers show the full range.</desc>',
         '<style>text{font-family:"Segoe UI",Arial,sans-serif;font-variant-numeric:tabular-nums}</style>',
         f'<rect width="{width}" height="{height}" fill="{BG}"/>',
     ]
@@ -91,7 +99,7 @@ def render(data, scenes, rounds):
     label(32, 48, "GMod Turbo", 32, weight=700)
     label(257, 47, "1920 × 1080", 24, MUTED)
     label(1068, 45, sample, 20, MUTED, anchor="end")
-    for x, (name, color) in zip((32, 182, 314), VERSIONS.values()):
+    for x, (name, color) in zip((32, 182, 314), versions.values()):
         svg.append(f'<rect x="{x}" y="77" width="16" height="16" rx="3" fill="{color}"/>')
         label(x + 26, 92, name, 20, color, 600)
     dot(787, 85, TEXT)
@@ -104,7 +112,9 @@ def render(data, scenes, rounds):
         y = top + i * band
         if i % 2 == 0:
             svg.append(f'<rect x="16" y="{y}" width="1068" height="{band}" rx="8" fill="{RAIL}"/>')
-        label(32, y + 66, SCENES[scene], 23, weight=600)
+        label(32, y + (52 if historical else 66), SCENES[scene], 23, weight=600)
+        if historical:
+            label(32, y + 79, f"N = {rounds[scene]}", 18, MUTED)
 
     for x, (metric, name) in zip((162, 638), METRICS.items()):
         plot = 340
@@ -119,7 +129,7 @@ def render(data, scenes, rounds):
             svg.append(f'<path d="M{pos:.2f} {top}V{height-16}" stroke="{LINE}" '
                        f'stroke-width="{2 if tick == 0 else 1}"/>')
         for i, scene in enumerate(scenes):
-            for j, (key, (version, color)) in enumerate(VERSIONS.items()):
+            for j, (key, (version, color)) in enumerate(versions.items()):
                 lo, mid, hi = data[scene, metric][key]
                 y = top + i * band + 27 + j * 31
                 svg.append(f'<g><title>{SCENES[scene]} · {name} · {version} · '
@@ -135,9 +145,11 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenes", type=Path)
     parser.add_argument("output", type=Path)
+    parser.add_argument("--historical-rc", action="store_true",
+                        help="Label 7.0 RC Quality and display separate sample sizes per scene")
     args = parser.parse_args()
     try:
-        result = render(*read_results(args.scenes))
+        result = render(*read_results(args.scenes, historical_rc=args.historical_rc))
         args.output.parent.mkdir(parents=True, exist_ok=True)
         args.output.write_text(result, encoding="utf-8")
     except (KeyError, TypeError, ValueError, OSError, csv.Error) as error:
