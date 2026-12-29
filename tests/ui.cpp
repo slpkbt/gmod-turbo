@@ -47,6 +47,8 @@ void locale(bool ru) {
     auto cfg=g_cfg;cfg.ui_russian=ru;CHECK(TurboApplyConfig(cfg));
 }
 void telemetry(ui::History& stream) {
+    g_stats.state_calls_filtered=129324;
+    g_stats.res_calls_filtered=1320245;
     g_stats.last_avg_fps=142;
     g_stats.last_low1_fps=98;
     g_stats.fastjoin_last_sec=9.41;
@@ -63,6 +65,120 @@ void capture(ui::Canvas& canvas,ui::Controls& u,ui::History& history,const char*
     CHECK(!(dst.front()>>24) && !(dst.back()>>24));
     CHECK((dst[canvas.w*20+20]>>24)==255);
     png(name,canvas.w,canvas.h,dst.data(),canvas.w*4,true);
+}
+
+void actions() {
+    using namespace ui;
+    locale(false);
+    auto epoch=[](){return g_configEpoch.load();};
+    CHECK(!TurboMenu_IsOpen());
+    CHECK(!TurboMenu_Input(nullptr,WM_KEYDOWN,VK_RETURN,0));
+    CHECK(!std::wcscmp(tr(L"fallback",L"",true),L"fallback"));
+    CHECK(!std::strcmp(tr("fallback","",true),"fallback"));
+    CHECK(!std::strcmp(tr("en","ru",true),"ru"));
+    Controls u;
+    u.go(Overview);
+    u.key(VK_TAB);CHECK(u.page==Profiles);
+    u.key(VK_DOWN);u.key(VK_RETURN);
+    CHECK(g_cfg.preset==TurboPreset::Balanced && TurboRestartPending());
+    u.key(VK_DOWN);u.key(VK_RETURN);CHECK(g_cfg.preset==TurboPreset::MaxFPS);
+    u.key(VK_DOWN);u.key(VK_RETURN);CHECK(g_cfg.preset==TurboPreset::Custom);
+    u.key(VK_DOWN);u.key(VK_RETURN);CHECK(g_cfg.preset==TurboPreset::Quality && !TurboRestartPending());
+    u.key(VK_TAB);CHECK(u.page==Graphics);
+    u.key(VK_NEXT);CHECK(u.offset==6);
+    u.key(VK_RETURN);CHECK(u.prompt==Prompt::Custom);
+    u.key(VK_RETURN);CHECK(g_cfg.preset==TurboPreset::Quality && !g_cfg.enable_bone_cache);
+    u.key(VK_RETURN);u.key(VK_RIGHT);u.key(VK_RETURN);
+    CHECK(g_cfg.preset==TurboPreset::Custom && g_cfg.enable_bone_cache && TurboRestartPending());
+    u.key(VK_TAB,false,true);CHECK(u.page==Profiles);
+    u.key(VK_RETURN);CHECK(!g_cfg.enable_bone_cache && g_cfg.preset==TurboPreset::Quality);
+    u.key('F',true);
+    for(auto ch:std::wstring(L"КэШ"))u.edit(ch);
+    CHECK(u.count>1 && u.page==Search);
+    u.key(VK_ESCAPE);CHECK(u.page==Profiles);
+    u.key('F',true);
+    for(auto ch:std::wstring(L"EnableShaderConstCache"))u.edit(ch);
+    CHECK(u.count==1);
+    bool was=g_cfg.enable_shader_const_cache;
+    u.key(VK_RETURN);
+    CHECK(g_cfg.enable_shader_const_cache!=was && g_cfg.enable_state_cache);
+    u.key(VK_RETURN);CHECK(g_cfg.enable_shader_const_cache==was);
+    u.edit('X');CHECK(u.count==0);
+    auto from=epoch();u.key(VK_RETURN);CHECK(epoch()==from);
+    u.edit(VK_BACK);CHECK(u.count==1);
+    u.key('L',true);CHECK(g_cfg.ui_russian && u.count==1);
+    u.go(Preferences);
+    u.activate(4);u.finish(true);CHECK(u.notice==Notice::FailedImport);
+    from=epoch();
+    u.activate(5);CHECK(u.prompt==Prompt::Reset);u.key(VK_ESCAPE);CHECK(epoch()==from);
+    u.activate(3);u.finish(true);CHECK(u.notice==Notice::Exported);
+    u.activate(0);CHECK(!g_cfg.ui_russian);
+    u.activate(4);u.finish(true);CHECK(u.notice==Notice::Imported && g_cfg.ui_russian);
+    int y=row(2).y+24;
+    from=epoch();
+    u.pointer(trackX,y,true,false);
+    for(int x=trackX;x<=trackX+trackW;x++)u.pointer(x,y,false,false);
+    CHECK(u.preview==100 && epoch()==from);
+    u.pointer(trackX+trackW,y,false,true);CHECK(g_cfg.ui_volume==100 && epoch()==from+1);
+    u.pointer(trackX,y,true,false);u.key(VK_ESCAPE);CHECK(u.drag==None && !u.closing);
+    u.pointer(trackX,y,false,true);CHECK(g_cfg.ui_volume==100);
+    u.key(VK_LEFT,false,true);CHECK(g_cfg.ui_volume==50);
+    u.pointer(trackX,y,true,false);u.pointer(trackX,y,false,true);CHECK(g_cfg.ui_volume==0);
+    u.activate(1);CHECK(!g_cfg.ui_sounds && entries[u.list[2]].conflict(g_cfg));
+    u.activate(5);u.finish(true);CHECK(u.notice==Notice::Reset && g_cfg.ui_volume==25);
+    CHECK(!TurboRestartPending());
+    u.go(Graphics);
+    u.activate(3);CHECK(TurboRestartPending());u.activate(3);CHECK(!TurboRestartPending());
+    u.key('F',true);
+    for(auto ch:std::wstring(L"EnableFastJoin"))u.edit(ch);
+    CHECK(u.count==1 && g_cfg.enable_fast_join);
+    u.activate(0);
+    CHECK(!g_cfg.enable_fast_join && u.conflicts>0);
+    u.activate(0);CHECK(g_cfg.enable_fast_join);
+    u.go(Active);
+    CHECK(u.count==u.enabled && !u.conflicts);
+    auto first=entries[u.list[0]].toggle;
+    int count=u.count;u.activate(0);
+    CHECK(u.count==count-1 && !(g_cfg.*first));
+    CHECK(TurboResetConfig());
+    u.go(Overview);
+    auto nav=side(Network);
+    auto l=fit(1920,1080,96);
+    Input in;
+    // Coordinates in a 1280x720 client over a 1920x1080 back buffer.
+    int mx=(l.x+nav.x+20)*2/3,my=(l.y+nav.y+20)*2/3;
+    in.send({WM_LBUTTONDOWN,int(MAKELONG(mx,my)),false,false});
+    in.send({WM_LBUTTONUP,int(MAKELONG(mx,my)),false,false});
+    in.drain(u,l,1920,1080,1280,720);CHECK(u.page==Network);
+    in.send({WM_MOUSEWHEEL,-120,false,false});
+    in.drain(u,l,1920,1080,1280,720);CHECK(u.offset==6);
+    in.send({WM_KEYDOWN,'F',true,false});
+    in.send({WM_CHAR,L'я',false,false});
+    in.drain(u,l,1920,1080,1280,720);
+    CHECK(u.page==Search && u.query[0]==L'я');
+    for(int i=0;i<10000;i++)in.send({WM_CHAR,L'x',false,false});
+    CHECK(in.write-in.read==64);
+    in.drain(u,l,1920,1080,1280,720);CHECK(wcslen(u.query)==24);
+    u.key(VK_ESCAPE);u.key(VK_ESCAPE);CHECK(u.closing);
+    ClickSound::Wave empty,quiet,loud,close;
+    ClickSound::generate(empty,0,false);ClickSound::generate(quiet,5,false);
+    ClickSound::generate(loud,20,false);ClickSound::generate(close,20,true);
+    int low=0,high=0;
+    for(int i=0;i<882;i++) {
+        CHECK(!empty.pcm[i]);low+=std::abs(quiet.pcm[i]);high+=std::abs(loud.pcm[i]);
+    }
+    CHECK(low>0 && high>3*low && std::memcmp(loud.pcm,close.pcm,sizeof(close.pcm)));
+    CHECK(loud.pcm[0] && close.pcm[0] && quiet.pcm[0]);
+    CHECK(!loud.pcm[881] && !close.pcm[881]);
+    wchar_t real[MAX_PATH]{};
+    std::wcscpy(real,g_moduleDir);
+    // The INI cannot be saved to a nonexistent subdirectory.
+    std::wcscat(g_moduleDir,L"\\missing");
+    u={};u.go(Preferences);
+    from=epoch();u.activate(0);CHECK(u.notice==Notice::FailedSave && epoch()==from);
+    u.activate(3);u.finish(true);CHECK(u.notice==Notice::FailedExport);
+    std::wcscpy(g_moduleDir,real);
+    std::puts("Keyboard, scaled mouse, profiles, confirmation, conflict, import/export/reset, errors, locale and PCM passed");
 }
 
 void screens() {
@@ -212,7 +328,7 @@ int main(int argc,char** argv) {
     CHECK(CreateDirectoryW(temp,nullptr));
     auto n=GetFullPathNameW(temp,MAX_PATH,g_moduleDir,nullptr);CHECK(n && n<MAX_PATH);
     CHECK(TurboReloadConfig());
-    screens();d3d();CHECK(!measureCopy());
+    actions();screens();d3d();CHECK(!measureCopy());
     CoUninitialize();
     std::puts("UI tests passed");
 }

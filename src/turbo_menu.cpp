@@ -90,6 +90,11 @@ struct Overlay {
             if(frames.sample(tick))controls.dirty=true;
         } else if(frames.count || frames.start) frames={};
 
+        if(!controls.dirty && !leaving && !controls.general() && controls.count && tick-lastPaint>=1000 &&
+           controls.prompt==ui::Prompt::No) {
+            wchar_t measured[96]{};
+            if(ui::counter(ui::entries[controls.list[controls.cursor]],measured))controls.dirty=true;
+        }
         if(controls.dirty && (tick-lastPaint>=16 || controls.drag==ui::None || !lastPaint)) {
             ui::View{canvas,controls,frames,g_cfg,TurboRestartPending()}.paint();
             controls.dirty=false;lastPaint=tick;needsUpload=true;

@@ -1,5 +1,6 @@
 #pragma once
 #include "ui_controls.h"
+#include "ui_stats.h"
 
 namespace ui {
 
@@ -121,12 +122,12 @@ struct View {
             c.dot(672,int(y(history.count-1)),4,accent);
         }
         c.box({694,220,1,146},line);
-        auto fps=g_stats.last_avg_fps.load(std::memory_order_relaxed);
-        auto low=g_stats.last_low1_fps.load(std::memory_order_relaxed);
-        c.label({716,211,194,26},tr(L"Average FPS",L"Средний FPS"),Body,muted);
+        auto fps=cfg.log_stats?g_stats.last_avg_fps.load(std::memory_order_relaxed):0;
+        auto low=cfg.log_stats?g_stats.last_low1_fps.load(std::memory_order_relaxed):0;
+        c.label({716,211,194,26},cfg.log_stats?tr(L"Average FPS",L"Средний FPS"):tr(L"Stats are off",L"Статистика отключена"),Body,muted);
         swprintf(value,64,L"%.0f",fps);
         c.label({714,236,196,56},fps>0?value:L"—",Metric);
-        c.label({716,300,194,26},L"1% Low",Body,muted);
+        c.label({716,300,194,26},tr(L"1% low",L"1% худших кадров"),Body,muted);
         swprintf(value,64,L"%.0f FPS",low);
         c.label({716,328,194,35},low>0?value:L"—",Heading);
     }
@@ -257,28 +258,47 @@ struct View {
         auto caution=e.conflict(cfg);
         if(!caution && e.customRequired(cfg))caution=tr(L"Enabling switches to Custom after confirmation.",
             L"После подтверждения будет выбран свой профиль.");
-        c.label({246,548,680,31},caution?caution:meta.key,Small,caution?warn:muted);
+        wchar_t measured[96]{};
+        bool haveCount=!caution && counter(e,measured);
+        c.label({246,548,haveCount?340:680,31},caution?caution:meta.key,Small,caution?warn:muted);
+        if(haveCount)c.label({586,548,340,31},measured,Tag,accent,DT_RIGHT);
     }
     void dialog() {
         auto& e=entries[ui.pending];
         bool custom=ui.prompt==Prompt::Custom;
         c.panelBox({242,201,690,262},panel);
         c.label({278,230,624,42},custom?tr(L"Switch to Custom?",L"Перейти на свой профиль?"):e.title.get(),Heading);
-        c.label({278,285,624,81},custom?tr(
-            L"This option changes visual quality or content. Switch to Custom and enable it?",
-            L"Параметр меняет качество графики или содержимое игры. Сменить профиль и включить параметр?"):
-            e.desc.get(),Body,muted,DT_LEFT,true);
+        if(custom) {
+            c.label({278,279,624,25},e.title.get(),Medium,accent);
+            c.label({278,313,624,62},
+                tr(L"Enabling this setting can affect visuals or content. Change profile and enable it?",
+                   L"Эта настройка может повлиять на графику или контент. Сменить профиль и включить её?"),
+                Body,muted,DT_LEFT,true);
+        } else c.label({278,285,624,81},e.desc.get(),Body,muted,DT_LEFT,true);
         c.panelBox(noBox,fill(Cancel,bg),!ui.confirm?accent:line,9);
         c.label(noBox,tr(L"Cancel",L"Отмена"),Medium,text,DT_CENTER);
         c.panelBox(yesBox,fill(Accept,selected),ui.confirm?accent:line,9);
-        c.label(yesBox,tr(L"Confirm",L"Подтвердить"),Medium,accent,DT_CENTER);
+        const auto* action=custom?tr(L"Switch and enable",L"Сменить и включить"):
+            ui.prompt==Prompt::Export?tr(L"Export",L"Экспортировать"):
+            ui.prompt==Prompt::Import?tr(L"Import",L"Импортировать"):tr(L"Restore defaults",L"Сбросить");
+        c.label(yesBox,action,Medium,accent,DT_CENTER);
     }
     void footer() {
         c.box({242,597,690,1},line);
-        const wchar_t* label=ui.prompt!=Prompt::No ? tr(L"Tab   Select      Enter   Confirm      Esc   Cancel",
-            L"Tab   Выбор      Enter   Подтвердить      Esc   Отмена"):
+        const wchar_t* label=ui.prompt!=Prompt::No ? tr(L"Tab   Select      Enter   Activate      Esc   Cancel",
+            L"Tab   Выбор      Enter   Нажать      Esc   Отмена"):
             tr(L"Tab   Section     Enter   Select     Esc   Back     F11   Close",
                L"Tab   Раздел     Enter   Выбор     Esc   Назад     F11   Закрыть");
+        if(ui.page==Overview && !restart)
+            label=tr(L"Tab   Section      Enter   Select      Alt F11   Profiler      F11   Close",
+                     L"Tab   Раздел      Enter   Выбор      Alt F11   Профилировщик      F11   Закрыть");
+        if(!ui.general() && ui.prompt==Prompt::No) {
+            label=tr(L"Tab   Section     Enter   Select     PgUp / PgDn   Page     Esc   Back",
+                     L"Tab   Раздел     Enter   Выбор     PgUp / PgDn   Страница     Esc   Назад");
+            if(ui.count && slider(entries[ui.list[ui.cursor]]))
+                label=tr(L"Left / Right   Adjust     Shift   Large steps     Esc   Back",
+                         L"Стрелки   Изменить     Shift   Крупный шаг     Esc   Назад");
+        }
         bool note=ui.notice!=Notice::No && ui.now<ui.deadline;
         if(note)label=noticeText[int(ui.notice)].get();
         auto color=note?(ui.notice>=Notice::FailedSave?error:good):muted;

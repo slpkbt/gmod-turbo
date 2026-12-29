@@ -101,6 +101,7 @@ struct Controls {
     void edit(wchar_t ch) {
         if (!typing || prompt!=Prompt::No) return;
         auto n=wcslen(query);
+        if(held!=None || drag!=None)return;
         if(ch==VK_BACK) {
             if(n) query[n-1]=0;
         } else if(ch>=32 && ch<0xD800 && n<std::size(query)-1) {
@@ -126,6 +127,7 @@ struct Controls {
             next.*e.number=e.kind==Kind::Hyper ? int(!next.fastjoin_mode) :
                 std::clamp(value,limit(e.kind,false),limit(e.kind,true));
         } else return;
+        if(e.number && next.*e.number==g_cfg.*e.number)return;
         message(TurboApplyConfig(next));
     }
     void ask(Prompt kind,int id) {
@@ -135,6 +137,7 @@ struct Controls {
     void finish(bool accepted) {
         auto current=prompt;
         prompt=Prompt::No;dirty=true;hover=held=drag=None;
+        typing=page==Search;
         if(!accepted) return;
         if(current==Prompt::Custom) saveValue(pending,0,true);
         if(current==Prompt::Export) message(TurboExportConfig(),Notice::Exported,Notice::FailedExport);
@@ -197,6 +200,10 @@ struct Controls {
     }
     void key(int vk,bool ctrl=false,bool shift=false) {
         if(closing)return;
+        if(drag!=None || held!=None) {
+            if(vk==VK_ESCAPE)cancelPointer();
+            return;
+        }
         if(prompt!=Prompt::No) {
             if(vk==VK_ESCAPE) finish(false);
             else if(vk==VK_LEFT || vk==VK_RIGHT || vk==VK_TAB) {confirm=!confirm;dirty=true;}
@@ -252,6 +259,7 @@ struct Controls {
         if(hover!=id || down || up) {
             hover=id;dirty=true;
             if(id!=None)focus=false;
+            if(id>=0 && id<count && drag==None)cursor=id;
         }
         if(down) {
             held=id;
@@ -267,7 +275,11 @@ struct Controls {
             }
         } else if(up) {
             int old=held;held=None;
-            if(old==id && id!=None) activate(id);
+            if(old==id && id!=None) {
+                if(!general() && id>=0 && id<count && slider(entries[list[id]])) {
+                    cursor=id;focus=true;
+                } else activate(id);
+            }
         }
     }
 };
