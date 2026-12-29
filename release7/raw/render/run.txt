@@ -1,0 +1,4 @@
+zig=0.17.1
+baseline=70c21a32dd7ca7ab706c27cef5d8ed54b5402b01
+map=gm_construct.bsp sha256=4d1c027f2b93fa9100bcc4cb08b1dfdda437cadf4cf7d01d4b515dc2caa5a6a2
+pairs=8 caller mask=0

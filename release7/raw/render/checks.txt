@@ -1,0 +1,26 @@
+baseline geometry=4096 capacity=10023
+candidate geometry=4096 capacity=4096
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+scene checks passed workers=0
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+scene checks passed workers=1
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+assisted projections=0 raster=0
+scene checks passed workers=2
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+assisted projections=0 raster=0
+scene checks passed workers=3
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+assisted projections=14 raster=61
+scene checks passed workers=4
+quality observer, live switch, worker fallback and Custom controls passed
+Scalar/SSE2 equality passed, 1440 views, 1-5 slices, both resolutions, all tails
+assisted projections=10 raster=64
+scene checks passed workers=4
+dump bytes=28200960 byte-for-byte matched sha256=7cf5328fc4953eaa22cc9770f2e0f2e1a37105030d227f6a5f83d8b016772eac
+dump-sse bytes=28200960 byte-for-byte matched sha256=1cb7435fe0214a53ef33d2968ecd6d724d21b745e7cfc756765ff53f742b8ee4

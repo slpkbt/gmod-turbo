@@ -1,0 +1,7 @@
+assisted projections=55 raster=48
+tris=4096 workers=4 avx=1 pixels=1883964 p50=113.30us p95=301.90us project=49.18us join=0.00us
+mode=0 parallel frames=0 bands=0
+tris=4096 workers=4 avx=1 pixels=1883964 p50=62.10us p95=127.00us project=17.34us join=23.17us
+mode=2 parallel frames=1800 bands=1700
+tris=4096 workers=4 avx=1 pixels=1883964 p50=84.80us p95=175.80us project=31.81us join=17.15us
+mode=1 parallel frames=1139 bands=1340
