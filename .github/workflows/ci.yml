@@ -1,32 +1,100 @@
-name: CI Build & PE Audit
+name: Verify Windows release
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
   pull_request:
-    branches: [ main ]
+    branches: [main]
+  workflow_call:
+    inputs:
+      stage:
+        type: boolean
+        default: false
+    outputs:
+      artifact:
+        value: ${{ jobs.build-and-verify.outputs.artifact }}
+      manifest:
+        value: ${{ jobs.build-and-verify.outputs.manifest }}
+
+permissions:
+  contents: read
 
 jobs:
   build-and-verify:
-    runs-on: windows-latest
+    runs-on: windows-2025
+    outputs:
+      artifact: ${{ steps.package.outputs.artifact-id }}
+      manifest: ${{ steps.verify.outputs.manifest }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
 
-      - name: Install Zig
+      - name: Check VERSION and release tag
         shell: pwsh
         run: |
-          winget install --id zig.zig --version 0.17.1 --exact --silent --accept-source-agreements --accept-package-agreements
-          $zigDir = Split-Path (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "zig.exe" | Select-Object -First 1).FullName
-          echo $zigDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($version -cnotmatch '^(0|[1-9][0-9]*)(\.(0|[1-9][0-9]*)){2}(-[a-zA-Z0-9.-]+)?$' -or
+              $version.Length -gt 95 -or ![semver]::TryParse($version, [ref]$null)) {
+            throw 'Expected a release version such as 7.0.1 or 7.1.0-rc.1'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Tag must match v$version exactly"
+          }
 
-      - name: Build Release twice and check the shipped files
+      - name: Install Zig 0.17.1 for Windows x64
+        shell: pwsh
+        run: |
+          $archive = "$env:RUNNER_TEMP\zig.zip"
+          curl.exe -fsSL --retry 2 https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip -o $archive
+          if ($LASTEXITCODE -or (Get-FileHash $archive).Hash -ne 'b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e') {
+            throw 'Zig download or SHA-256 check failed'
+          }
+          tar.exe -xf $archive -C $env:RUNNER_TEMP
+          if ($LASTEXITCODE) { throw 'Zig extraction failed' }
+          "$env:RUNNER_TEMP\zig-x86_64-windows-0.17.1" >> $env:GITHUB_PATH
+
+      - name: Build twice and check the shipped binaries
         shell: pwsh
         run: |
           .\build.ps1
           .\build.ps1 -Offline -OutRoot dist/repeat
           python -m pip install --quiet pefile==2024.8.26
-          if ($LASTEXITCODE) { throw "pefile installation failed" }
+          if ($LASTEXITCODE) { throw 'pefile installation failed' }
           python tests/release_pe.py dist/GModTurbo-x64.zip dist/repeat/GModTurbo-x64.zip
-          if ($LASTEXITCODE) { throw "PE or reproducibility check failed" }
+          if ($LASTEXITCODE) { throw 'PE or reproducibility check failed' }
           .\tests\packaging.ps1
+          .\tests\transaction.ps1
+
+      - name: Verify both update manifests and checksums
+        id: verify
+        shell: pwsh
+        run: |
+          $zip = Get-Item dist/GModTurbo-x64.zip
+          $sha = (Get-FileHash $zip.FullName).Hash.ToLowerInvariant()
+          $version = (Get-Content VERSION -Raw).Trim()
+          $digest = (Get-FileHash dist/turbo-update.json).Hash
+          foreach ($dir in 'dist','dist/repeat') {
+            $manifest = Get-Item "$dir/turbo-update.json"
+            $data = Get-Content $manifest.FullName -Raw | ConvertFrom-Json -AsHashtable
+            if ($manifest.Length -gt 4096 -or (Get-FileHash $manifest.FullName).Hash -cne $digest -or
+                $data.Count -ne 5 -or $data.schema -ne 1 -or $data.target -cne 'win64' -or
+                $data.version -cne $version -or $data.size -ne $zip.Length -or $zip.Length -gt 128MB -or
+                $data.sha256 -cne $sha -or (Get-Content "$dir/$($zip.Name).sha256" -Raw).Trim() -cne "$sha  $($zip.Name)") {
+              throw "Invalid update metadata in $dir"
+            }
+          }
+          "manifest=$digest" >> $env:GITHUB_OUTPUT
+
+      - name: Pass the verified package to the signing job
+        id: package
+        if: inputs.stage
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: windows-x64-${{ github.run_attempt }}
+          path: |
+            dist/GModTurbo-x64.zip
+            dist/GModTurbo-x64.zip.sha256
+          if-no-files-found: error
+          retention-days: 1
+          compression-level: 0

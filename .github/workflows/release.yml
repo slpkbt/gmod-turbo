@@ -1,46 +1,92 @@
-name: Release GModTurbo x64
+name: Prepare signed Windows release
 
 on:
   push:
-    tags:
-      - 'v*'
+    tags: ['v*']
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
 
 jobs:
-  build-and-release:
-    runs-on: windows-latest
+  mode:
+    runs-on: ubuntu-latest
+    permissions: {}
+    outputs:
+      stage: ${{ steps.mode.outputs.stage }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Zig
-        shell: pwsh
+      # v7.0.0 is published manually from the tested installation package.
+      - name: Select verification or draft preparation
+        id: mode
+        env:
+          SIGNING_ENABLED: ${{ github.event_name == 'push' && github.repository == 'slpkbt/gmod-turbo' && github.ref != 'refs/tags/v7.0.0' && secrets.TURBO_SIGNING_KEY != '' }}
         run: |
-          winget install --id zig.zig --version 0.17.1 --exact --silent --accept-source-agreements --accept-package-agreements
-          $zigDir = Split-Path (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages" -Recurse -Filter "zig.exe" | Select-Object -First 1).FullName
-          echo $zigDir | Out-File -FilePath $env:GITHUB_PATH -Encoding utf8 -Append
+          echo "stage=$SIGNING_ENABLED" >> "$GITHUB_OUTPUT"
+          if [ "$SIGNING_ENABLED" != true ]; then
+            echo "Verification only. No release will be created." >> "$GITHUB_STEP_SUMMARY"
+          fi
 
-      - name: Build Release twice and check the shipped files
-        shell: pwsh
-        run: |
-          .\build.ps1
-          .\build.ps1 -Offline -OutRoot dist/repeat
-          python -m pip install --quiet pefile==2024.8.26
-          if ($LASTEXITCODE) { throw "pefile installation failed" }
-          python tests/release_pe.py dist/GModTurbo-x64.zip dist/repeat/GModTurbo-x64.zip
-          if ($LASTEXITCODE) { throw "PE or reproducibility check failed" }
-          .\tests\packaging.ps1
+  verify:
+    needs: mode
+    uses: ./.github/workflows/ci.yml
+    with:
+      stage: ${{ needs.mode.outputs.stage == 'true' }}
 
-      - name: Prepare draft from a version tag
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
+  draft:
+    needs: [mode, verify]
+    if: needs.mode.outputs.stage == 'true'
+    runs-on: windows-2025
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          name: "GModTurbo x64 ${{ github.ref_name }}"
-          draft: true
-          files: |
-            dist/GModTurbo-x64.zip
-            dist/GModTurbo-x64.zip.sha256
-          body_path: release7/CHANGELOG.md
+          persist-credentials: false
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.verify.outputs.artifact }}
+          path: dist
+
+      - name: Check the tag and refuse existing releases
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          if ($env:GITHUB_REF -cne "refs/tags/v$version") { throw 'Tag does not match VERSION' }
+          $tags = gh api --paginate "repos/$env:GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].tag_name'
+          if ($LASTEXITCODE) { throw 'Could not check existing releases' }
+          if ($tags -ccontains $env:GITHUB_REF_NAME) { throw 'This tag already has a release or draft' }
+
+      - name: Sign the verified manifest and check its signature
+        shell: pwsh
+        env:
+          TURBO_SIGNING_KEY: ${{ secrets.TURBO_SIGNING_KEY }}
+          EXPECTED_MANIFEST: ${{ needs.verify.outputs.manifest }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $sha = (Get-FileHash dist/GModTurbo-x64.zip).Hash.ToLowerInvariant()
+          if ((Get-Content dist/GModTurbo-x64.zip.sha256 -Raw).Trim() -cne "$sha  GModTurbo-x64.zip") {
+            throw 'Archive checksum mismatch'
+          }
+          .\scripts\update-manifest.ps1 -OutRoot "$PWD\dist" -Version $version -SignFromEnvironment
+          if ((Get-FileHash dist/turbo-update.json).Hash -cne $env:EXPECTED_MANIFEST -or
+              (Get-Item dist/turbo-update.sig).Length -ne 384) {
+            throw 'Signed manifest differs from the verified build or signature is incomplete'
+          }
+
+      - name: Create a draft with all four release assets
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $version = (Get-Content VERSION -Raw).Trim()
+          $options = @('--draft', '--verify-tag', '--title', "GMod Turbo $version", '--notes-file', 'release7/CHANGELOG.md')
+          if ($version.Contains('-')) { $options += '--prerelease' }
+          $assets = @('dist/GModTurbo-x64.zip', 'dist/GModTurbo-x64.zip.sha256', 'dist/turbo-update.json', 'dist/turbo-update.sig')
+          gh release create $env:GITHUB_REF_NAME @options @assets
+          if ($LASTEXITCODE) { throw 'Draft creation or asset upload failed' }
