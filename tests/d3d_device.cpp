@@ -5,11 +5,19 @@
 #include <cstring>
 #define SUCCEED(expr) do { HRESULT hr=(expr); if (FAILED(hr)) {fprintf(stderr,"%s: %08lx\n",#expr,hr); return 1;} } while(0)
 int main(int argc,char** args) {
-    assert(argc==2);
+    assert(argc==2 || argc==3);
     auto m=LoadLibraryA(args[1]); assert(m);
     auto create=reinterpret_cast<decltype(&Direct3DCreate9)>(GetProcAddress(m,"Direct3DCreate9"));
     assert(create);
-    auto api=create(D3D_SDK_VERSION); assert(api);
+    IDirect3D9* api=nullptr;
+    if (argc==3) {
+        auto ex=reinterpret_cast<decltype(&Direct3DCreate9Ex)>(GetProcAddress(m,"Direct3DCreate9Ex"));
+        assert(ex);
+        IDirect3D9Ex* instance=nullptr;
+        SUCCEED(ex(D3D_SDK_VERSION,&instance));
+        api=instance;
+    } else api=create(D3D_SDK_VERSION);
+    assert(api);
     HWND win=CreateWindowW(L"STATIC",L"D3D9 test",WS_POPUP,0,0,640,480,nullptr,nullptr,GetModuleHandle(nullptr),nullptr);
     assert(win);
     D3DPRESENT_PARAMETERS pp{};

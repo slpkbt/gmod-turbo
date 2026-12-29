@@ -1,3 +1,4 @@
+#include "hotkeys.h"
 #include "config.h"
 #include "visual_policy.h"
 #include "ui_text.h"
@@ -1299,7 +1300,7 @@ bool FastJoin_IsInProgress() {
     uint64_t tAct = g_hud.last_active_tick.load(std::memory_order_relaxed);
     uint64_t latest = std::max(t0, tAct);
     // Keep session alive while downloads are active; expire only after 90s of total inactivity
-    if (latest > 0 && (now - latest) > 90000ULL) {
+    if (latest > 0 && now>=latest && (now - latest) > 90000ULL) {
         g_fastJoinInProgress.store(false, std::memory_order_release);
         return false;
     }
@@ -1571,6 +1572,10 @@ void FastJoin_OnFirstWorldFrame() {
     g_spkFrameStartQpc.store(boundary.QuadPart);
     g_spkFrameSeq.fetch_add(1, std::memory_order_release);
     FinishJoin(true);
+    if (!g_fastJoinSpawnedTick.load(std::memory_order_relaxed)) {
+        g_fastJoinSpawnedTick.store(GetTickCount64(),std::memory_order_release);
+        EnginePatch_RequestApplyCVars();
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2855,10 +2860,8 @@ static const char* kSpawnExtrasScript =
 
 static void TryRunPostSpawnExtras(void* L) {
     if (!L || !g_lua_gettop || !g_lua_settop || !g_luaL_loadstring || !g_lua_pcall || !g_lua_tolstring) return;
-    uint64_t spawnTick = g_fastJoinSpawnedTick.load(std::memory_order_relaxed);
-    if (spawnTick == 0 || FastJoin_IsInProgress()) return;
+    if (!g_worldStartQpc.load(std::memory_order_acquire) || FastJoin_IsInProgress()) return;
     uint64_t nowTick = GetTickCount64();
-    if (!g_worldStartQpc.load()) return;
 
     // 1. One-time install per client lua_State
     if (g_clientPostSpawnExtrasL.load(std::memory_order_relaxed) != L) {
@@ -3188,33 +3191,33 @@ static void Hook_LuaInterface_Cycle(void* pLuaIface) {
         }
     }
 
-    // 2. Main-Thread Hotkeys (F11 = Toggle Control Menu, Shift+F11 = Hot-Reload INI, Ctrl+F11 = Toggle Loading HUD)
-    //    Zero conflict with stock GMod F1-F10 binds (F8=load quick, F10=quit) or Steam F12 screenshot!
-    //    Guarded by foreground window check + 350ms debounce so it never double-fires across Menu/Client states.
-    if (g_cfg.enable_hotkeys) {
+    // Messages preserve short presses. Poll only as a fallback in games
+    // where a window manager or another overlay intercepts WM_KEYDOWN.
+    if (g_cfg.enable_hotkeys && GetCurrentThreadId()==g_mainThreadId) {
+        const auto edge=hotkeys::f11.take();
         static uint32_t s_hotkeyPollDiv = 0;
-        if ((++s_hotkeyPollDiv & 3u) == 0u) {
+        if (edge || (++s_hotkeyPollDiv & 3u) == 0u) {
             bool f11 = (GetAsyncKeyState(VK_F11) & 0x8000) != 0;
-            if (f11 && !g_prevF11Down) {
+            if (edge || (f11 && !g_prevF11Down)) {
                 uint64_t nowMs = GetTickCount64();
-                if (nowMs - g_lastHotkeyTick >= 350) {
+                if (nowMs - g_lastHotkeyTick >= 120) {
                     DWORD fgPid = 0;
                     HWND fg = GetForegroundWindow();
                     if (fg) GetWindowThreadProcessId(fg, &fgPid);
                     if (fgPid == GetCurrentProcessId()) {
                         g_lastHotkeyTick = nowMs;
-                        bool ctrl  = (GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0;
-                        bool shift = (GetAsyncKeyState(VK_SHIFT)   & 0x8000) != 0;
-                        bool alt   = (GetAsyncKeyState(VK_MENU)    & 0x8000) != 0;
-                        if (alt) {
+                        const auto key=edge ? edge : hotkeys::choose(
+                            GetAsyncKeyState(VK_CONTROL)<0, GetAsyncKeyState(VK_SHIFT)<0,
+                            GetAsyncKeyState(VK_MENU)<0);
+                        if (key==hotkeys::Profile) {
                             EnginePatch_StartCombatProfiler();
-                        } else if (ctrl) {
+                        } else if (key==hotkeys::Hud) {
                             bool next = !g_hud.pinned_visible.load(std::memory_order_relaxed);
                             g_hud.pinned_visible.store(next, std::memory_order_relaxed);
                             TurboConsoleMsg(ui::tr("[GMod Turbo 7.0.0] Loading Telemetry HUD pin: %s (auto-shows during Workshop/Lua loading)",
                 "[GMod Turbo 7.0.0] Закрепление панели загрузки %s"),
                                             next ? ui::tr("ON","вкл.") : ui::tr("OFF","выкл."));
-                        } else if (shift) {
+                        } else if (key==hotkeys::Reload) {
                             EnginePatch_OnHotReloadMainThread();
                         } else {
                             TurboMenu_Toggle();
@@ -3608,6 +3611,13 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         g_crcChecked.store(nullptr);
         g_clientFontDedupInstalledL.store(nullptr, std::memory_order_release);
         g_clientSpawnIconInstalledL.store(nullptr, std::memory_order_release);
+        g_clientHudRtInstalledL.store(nullptr, std::memory_order_release);
+        g_lastPushedHudRtFlag = -1;
+        g_lastPushedSkySkipFlag = -1;
+        g_fastJoinGcDeferred=false;
+        g_fastJoinJitDeferred=false;
+        g_joinHotLoops=false;
+        g_fastJoinClientCycles=0;
         g_sqliteWalClientL.store(nullptr, std::memory_order_release);
         g_inGameClientActive.store(false, std::memory_order_release);
         g_lastDisconnectTickMs.store(GetTickCount64(), std::memory_order_release);
@@ -3636,6 +3646,9 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
         FileSystemTurbo_Invalidate();
         WorkshopTurbo_OnDisconnect();
     } else if (isServer) {
+        g_fastJoinSrvGcDeferred=false;
+        g_fastJoinSrvJitDeferred=false;
+        g_fastJoinSrvCycles=0;
         g_serverLuaIface.store(nullptr, std::memory_order_release);
         g_sqliteWalServerL.store(nullptr, std::memory_order_release);
         if (g_cfg.enable_fast_disconnect) {

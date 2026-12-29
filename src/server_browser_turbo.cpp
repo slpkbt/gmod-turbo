@@ -403,7 +403,7 @@ static uint32_t                g_helperSweepGen    = 0;
 static bool                    g_helperSweepDone   = false;
 static uint32_t                g_helperSweepGot    = 0;
 static uint32_t                g_helperSweepSent   = 0;
-static bool                    g_helperIsPrewarm   = false;
+static std::atomic<bool>       g_helperIsPrewarm{false};
 static std::vector<ParsedServer> g_helperPrewarmBuf;
 static uint32_t                g_helperAddrGen     = 0;
 static bool                    g_helperAddrDone    = false;
@@ -697,6 +697,7 @@ static void RunHelperSweep(const std::vector<CachedServerEntry>& targets, uint32
 }
 
 static void ShutdownHelper() {
+    std::lock_guard<std::mutex> lifecycle(g_helperMtx);
     if (g_helperAlive.load(std::memory_order_acquire)) {
         SendHelperCmd(PROBE_CMD_QUIT, 0, nullptr, 0);
     }
@@ -1860,7 +1861,6 @@ static int Lua_StartAddressProbe(void* L) {
     if (g_probeThread.joinable()) {
         g_probeThread.join();
     }
-    ShutdownHelper();
     {
         std::lock_guard<std::mutex> lk(g_probeMtx);
         g_probeResults.clear();

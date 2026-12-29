@@ -104,18 +104,24 @@ using FnPSGPError            = void        (WINAPI*)(void*, UINT, UINT);
 using FnPSGPSampleTexture    = void        (WINAPI*)(void*, UINT, float(*)[4], UINT, float(*)[4]);
 
 static HMODULE              g_realD3D9 = nullptr;
-static FnDirect3DCreate9    g_pDirect3DCreate9 = nullptr;
-static FnDirect3DCreate9Ex  g_pDirect3DCreate9Ex = nullptr;
-static FnD3DPERF_BeginEvent g_pD3DPERF_BeginEvent = nullptr;
-static FnD3DPERF_EndEvent   g_pD3DPERF_EndEvent = nullptr;
-static FnD3DPERF_GetStatus  g_pD3DPERF_GetStatus = nullptr;
-static FnD3DPERF_QueryRepeat g_pD3DPERF_QueryRepeat = nullptr;
-static FnD3DPERF_SetMarker  g_pD3DPERF_SetMarker = nullptr;
-static FnD3DPERF_SetOptions g_pD3DPERF_SetOptions = nullptr;
-static FnD3DPERF_SetRegion  g_pD3DPERF_SetRegion = nullptr;
-static FnShaderValidator    g_pShaderValidator = nullptr;
-static FnPSGPError          g_pPSGPError = nullptr;
-static FnPSGPSampleTexture  g_pPSGPSampleTexture = nullptr;
+struct D3DExports {
+    FnDirect3DCreate9    Direct3DCreate9 = nullptr;
+    FnDirect3DCreate9Ex  Direct3DCreate9Ex = nullptr;
+    FnD3DPERF_BeginEvent D3DPERF_BeginEvent = nullptr;
+    FnD3DPERF_EndEvent   D3DPERF_EndEvent = nullptr;
+    FnD3DPERF_GetStatus  D3DPERF_GetStatus = nullptr;
+    FnD3DPERF_QueryRepeat D3DPERF_QueryRepeat = nullptr;
+    FnD3DPERF_SetMarker  D3DPERF_SetMarker = nullptr;
+    FnD3DPERF_SetOptions D3DPERF_SetOptions = nullptr;
+    FnD3DPERF_SetRegion  D3DPERF_SetRegion = nullptr;
+    FnShaderValidator    ShaderValidator = nullptr;
+    FnPSGPError          PSGPError = nullptr;
+    FnPSGPSampleTexture  PSGPSampleTexture = nullptr;
+};
+static D3DExports nativeApi, dxvkApi;
+static std::atomic<const D3DExports*> published{&nativeApi};
+static std::recursive_mutex factoryLock;
+static bool factoryCreated=false;
 
 static INIT_ONCE g_initOnce = INIT_ONCE_STATIC_INIT;
 
@@ -127,21 +133,46 @@ static bool IsVulkanRuntimePresent() {
     return ok;
 }
 
-static bool LoadD3D9Exports(HMODULE h) {
+static bool LoadD3D9Exports(HMODULE h,D3DExports& table) {
     if (!h) return false;
-    g_pDirect3DCreate9    = reinterpret_cast<FnDirect3DCreate9>(GetProcAddress(h, "Direct3DCreate9"));
-    g_pDirect3DCreate9Ex  = reinterpret_cast<FnDirect3DCreate9Ex>(GetProcAddress(h, "Direct3DCreate9Ex"));
-    g_pD3DPERF_BeginEvent = reinterpret_cast<FnD3DPERF_BeginEvent>(GetProcAddress(h, "D3DPERF_BeginEvent"));
-    g_pD3DPERF_EndEvent   = reinterpret_cast<FnD3DPERF_EndEvent>(GetProcAddress(h, "D3DPERF_EndEvent"));
-    g_pD3DPERF_GetStatus  = reinterpret_cast<FnD3DPERF_GetStatus>(GetProcAddress(h, "D3DPERF_GetStatus"));
-    g_pD3DPERF_QueryRepeat= reinterpret_cast<FnD3DPERF_QueryRepeat>(GetProcAddress(h, "D3DPERF_QueryRepeatFrame"));
-    g_pD3DPERF_SetMarker  = reinterpret_cast<FnD3DPERF_SetMarker>(GetProcAddress(h, "D3DPERF_SetMarker"));
-    g_pD3DPERF_SetOptions = reinterpret_cast<FnD3DPERF_SetOptions>(GetProcAddress(h, "D3DPERF_SetOptions"));
-    g_pD3DPERF_SetRegion  = reinterpret_cast<FnD3DPERF_SetRegion>(GetProcAddress(h, "D3DPERF_SetRegion"));
-    g_pShaderValidator    = reinterpret_cast<FnShaderValidator>(GetProcAddress(h, "Direct3DShaderValidatorCreate9"));
-    g_pPSGPError          = reinterpret_cast<FnPSGPError>(GetProcAddress(h, "PSGPError"));
-    g_pPSGPSampleTexture  = reinterpret_cast<FnPSGPSampleTexture>(GetProcAddress(h, "PSGPSampleTexture"));
-    return g_pDirect3DCreate9 != nullptr;
+    table.Direct3DCreate9    = reinterpret_cast<FnDirect3DCreate9>(GetProcAddress(h, "Direct3DCreate9"));
+    table.Direct3DCreate9Ex  = reinterpret_cast<FnDirect3DCreate9Ex>(GetProcAddress(h, "Direct3DCreate9Ex"));
+    table.D3DPERF_BeginEvent = reinterpret_cast<FnD3DPERF_BeginEvent>(GetProcAddress(h, "D3DPERF_BeginEvent"));
+    table.D3DPERF_EndEvent   = reinterpret_cast<FnD3DPERF_EndEvent>(GetProcAddress(h, "D3DPERF_EndEvent"));
+    table.D3DPERF_GetStatus  = reinterpret_cast<FnD3DPERF_GetStatus>(GetProcAddress(h, "D3DPERF_GetStatus"));
+    table.D3DPERF_QueryRepeat= reinterpret_cast<FnD3DPERF_QueryRepeat>(GetProcAddress(h, "D3DPERF_QueryRepeatFrame"));
+    table.D3DPERF_SetMarker  = reinterpret_cast<FnD3DPERF_SetMarker>(GetProcAddress(h, "D3DPERF_SetMarker"));
+    table.D3DPERF_SetOptions = reinterpret_cast<FnD3DPERF_SetOptions>(GetProcAddress(h, "D3DPERF_SetOptions"));
+    table.D3DPERF_SetRegion  = reinterpret_cast<FnD3DPERF_SetRegion>(GetProcAddress(h, "D3DPERF_SetRegion"));
+    table.ShaderValidator    = reinterpret_cast<FnShaderValidator>(GetProcAddress(h, "Direct3DShaderValidatorCreate9"));
+    table.PSGPError          = reinterpret_cast<FnPSGPError>(GetProcAddress(h, "PSGPError"));
+    table.PSGPSampleTexture  = reinterpret_cast<FnPSGPSampleTexture>(GetProcAddress(h, "PSGPSampleTexture"));
+    if (!table.Direct3DCreate9) return false;
+    published.store(&table,std::memory_order_release);
+    return true;
+}
+
+static bool LoadNativeBackend() {
+    wchar_t sysDir[MAX_PATH]{};
+    auto n=GetSystemDirectoryW(sysDir,MAX_PATH);
+    if (!n || n>=MAX_PATH-10) return false;
+    std::wstring path=std::wstring(sysDir)+L"\\d3d9.dll";
+    auto lib=LoadLibraryW(path.c_str());
+    if (!LoadD3D9Exports(lib,nativeApi)) {
+        if (lib) FreeLibrary(lib);
+        return false;
+    }
+    // Other callers may still be executing a profiling export. Never
+    // unload the previous backend while an old export table is reachable.
+    g_realD3D9=lib;
+    g_stats.dxvk_active.store(false,std::memory_order_release);
+    TurboLog("Loaded native Windows D3D9 backend: %ls", path.c_str());
+    return true;
+}
+static bool RetryNative(UINT version) {
+    if (factoryCreated || version!=D3D_SDK_VERSION || published.load()!=&dxvkApi) return false;
+    TurboLog("DXVK factory unavailable. Retrying on Windows D3D9.");
+    return LoadNativeBackend();
 }
 
 static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
@@ -187,7 +218,7 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
             _snwprintf(dxvkPath, MAX_PATH, L"%s\\d3d9_dxvk.dll", g_moduleDir);
             if (GetFileAttributesW(dxvkPath) != INVALID_FILE_ATTRIBUTES) {
                 g_realD3D9 = LoadLibraryW(dxvkPath);
-                if (g_realD3D9 && LoadD3D9Exports(g_realD3D9)) {
+                if (g_realD3D9 && LoadD3D9Exports(g_realD3D9,dxvkApi)) {
                     g_stats.dxvk_active.store(true, std::memory_order_relaxed);
                     TurboLog("Loaded DXVK Vulkan backend: %ls", dxvkPath);
                 } else {
@@ -201,14 +232,9 @@ static BOOL CALLBACK InitBackendOnce(PINIT_ONCE, PVOID, PVOID*) {
         }
     }
 
-    if (!g_realD3D9) {
-        wchar_t sysDir[MAX_PATH];
-        GetSystemDirectoryW(sysDir, MAX_PATH);
-        wchar_t sysD3D[MAX_PATH];
-        _snwprintf(sysD3D, MAX_PATH, L"%s\\d3d9.dll", sysDir);
-        g_realD3D9 = LoadLibraryW(sysD3D);
-        LoadD3D9Exports(g_realD3D9);
-        TurboLog("Loaded native Windows D3D9 backend: %ls", sysD3D);
+    if (!g_realD3D9 && !LoadNativeBackend()) {
+        TurboLog("D3D9 initialization failed.");
+        return FALSE;
     }
 
     EnginePatch_Init();
@@ -432,7 +458,16 @@ static FnSetPSConstB        g_origSetPSConstB       = nullptr;
 static FnPresentEx          g_origPresentEx         = nullptr;
 static FnResetEx            g_origResetEx           = nullptr;
 
-static HWND g_deviceFocusHwnd = nullptr;
+static std::atomic<HWND> g_deviceFocusHwnd{nullptr};
+// Device hooks may also see a secondary device. All overlay resources
+// and the input queue have one consumer, including across Reset/ResetEx.
+static std::recursive_mutex g_overlayLock;
+static thread_local bool g_overlayBusy=false;
+struct OverlayCall {
+    bool previous;
+    OverlayCall():previous(g_overlayBusy) { g_overlayBusy=true; }
+    ~OverlayCall() { g_overlayBusy=previous; }
+};
 
 // ---------------------------------------------------------------------------
 // Zero-Flicker Borderless Fullscreen Helper (CreateDevice / CreateDeviceEx / Reset / ResetEx)
@@ -508,6 +543,8 @@ static bool PrepareBorderlessPresentParams(HWND focusWnd, const D3DPRESENT_PARAM
 
 static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PARAMETERS* pp) {
     MaterialCommand command(dev);
+    std::lock_guard<std::recursive_mutex> ownership(g_overlayLock);
+    OverlayCall resetting;
     LoadingHud_OnReset();
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
@@ -523,6 +560,8 @@ static HRESULT STDMETHODCALLTYPE Hook_Reset(IDirect3DDevice9* dev, D3DPRESENT_PA
 
 static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESENT_PARAMETERS* pp, D3DDISPLAYMODEEX* mode) {
     MaterialCommand command(dev);
+    std::lock_guard<std::recursive_mutex> ownership(g_overlayLock);
+    OverlayCall resetting;
     LoadingHud_OnReset();
     TurboMenu_OnReset();
     SurfaceTurbo_OnReset();
@@ -536,13 +575,22 @@ static HRESULT STDMETHODCALLTYPE Hook_ResetEx(IDirect3DDevice9Ex* dev, D3DPRESEN
     return g_origResetEx(dev, pp, mode);
 }
 
+static void RenderOverlays(IDirect3DDevice9* dev, HWND wnd) {
+    if (g_overlayBusy) return;
+    std::unique_lock<std::recursive_mutex> ownership(g_overlayLock,std::try_to_lock);
+    if (!ownership.owns_lock()) return;
+    OverlayCall drawing;
+    LoadingHud_Render(dev);
+    const auto focus=g_deviceFocusHwnd.load(std::memory_order_acquire);
+    console::attach(focus); // F11 text input also uses the game window.
+    TurboMenu_Render(dev, wnd ? wnd : focus);
+}
+
 static HRESULT STDMETHODCALLTYPE Hook_Present(IDirect3DDevice9* dev, const RECT* src, const RECT* dst, HWND wnd, const RGNDATA* dirty) {
     MaterialCommand command(dev);
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
-    LoadingHud_Render(dev);
-    console::attach(g_deviceFocusHwnd); // F11 text input also uses the game window.
-    TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
+    RenderOverlays(dev,wnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
     return g_origPresent(dev, src, dst, wnd, dirty);
@@ -552,9 +600,7 @@ static HRESULT STDMETHODCALLTYPE Hook_PresentEx(IDirect3DDevice9Ex* dev, const R
     MaterialCommand command(dev);
     g_calls.flush(g_stats);
     EnginePatch_OnPresent(GetCurrentThreadId());
-    LoadingHud_Render(dev);
-    console::attach(g_deviceFocusHwnd); // F11 text input also uses the game window.
-    TurboMenu_Render(dev, wnd ? wnd : g_deviceFocusHwnd);
+    RenderOverlays(dev,wnd);
     g_cache.InvalidatePerFrameResources();
     frame::Scope timer(frame::Present);
     return g_origPresentEx(dev, src, dst, wnd, dirty, flags);
@@ -1032,9 +1078,12 @@ extern "C" {
 
 IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
     EnsureBackendLoaded();
-    if (!g_pDirect3DCreate9) return nullptr;
-    IDirect3D9* d3d = g_pDirect3DCreate9(SDKVersion);
+    std::lock_guard guard(factoryLock);
+    auto create=published.load()->Direct3DCreate9;
+    IDirect3D9* d3d = create ? create(SDKVersion) : nullptr;
+    if (!d3d && RetryNative(SDKVersion)) d3d=nativeApi.Direct3DCreate9(SDKVersion);
     if (d3d) {
+        factoryCreated=true;
         std::lock_guard<std::mutex> lk(g_vtableMutex);
         PatchVTableSlot(d3d, 16, Hook_CreateDevice, &g_origCreateDevice);
     }
@@ -1043,9 +1092,17 @@ IDirect3D9* WINAPI Direct3DCreate9(UINT SDKVersion) {
 
 HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
     EnsureBackendLoaded();
-    if (!g_pDirect3DCreate9Ex) return D3DERR_NOTAVAILABLE;
-    HRESULT hr = g_pDirect3DCreate9Ex(SDKVersion, ppD3D);
-    if (SUCCEEDED(hr) && ppD3D && *ppD3D) {
+    if (!ppD3D) return D3DERR_INVALIDCALL;
+    std::lock_guard guard(factoryLock);
+    auto create=published.load()->Direct3DCreate9Ex;
+    *ppD3D=nullptr;
+    HRESULT hr = create ? create(SDKVersion,ppD3D) : D3DERR_NOTAVAILABLE;
+    if ((FAILED(hr) || !*ppD3D) && RetryNative(SDKVersion)) {
+        *ppD3D=nullptr;
+        hr=nativeApi.Direct3DCreate9Ex ? nativeApi.Direct3DCreate9Ex(SDKVersion,ppD3D) : D3DERR_NOTAVAILABLE;
+    }
+    if (SUCCEEDED(hr) && *ppD3D) {
+        factoryCreated=true;
         std::lock_guard<std::mutex> lk(g_vtableMutex);
         PatchVTableSlot(*ppD3D, 16, Hook_CreateDevice,   &g_origCreateDevice);
         PatchVTableSlot(*ppD3D, 20, Hook_CreateDeviceEx, &g_origCreateDeviceEx);
@@ -1055,52 +1112,62 @@ HRESULT WINAPI Direct3DCreate9Ex(UINT SDKVersion, IDirect3D9Ex** ppD3D) {
 
 int WINAPI D3DPERF_BeginEvent(D3DCOLOR col, LPCWSTR wszName) {
     EnsureBackendLoaded();
-    return g_pD3DPERF_BeginEvent ? g_pD3DPERF_BeginEvent(col, wszName) : 0;
+    const auto* api=published.load(std::memory_order_acquire);
+    return api->D3DPERF_BeginEvent ? api->D3DPERF_BeginEvent(col, wszName) : 0;
 }
 
 int WINAPI D3DPERF_EndEvent() {
     EnsureBackendLoaded();
-    return g_pD3DPERF_EndEvent ? g_pD3DPERF_EndEvent() : 0;
+    const auto* api=published.load(std::memory_order_acquire);
+    return api->D3DPERF_EndEvent ? api->D3DPERF_EndEvent() : 0;
 }
 
 DWORD WINAPI D3DPERF_GetStatus() {
     EnsureBackendLoaded();
-    return g_pD3DPERF_GetStatus ? g_pD3DPERF_GetStatus() : 0;
+    const auto* api=published.load(std::memory_order_acquire);
+    return api->D3DPERF_GetStatus ? api->D3DPERF_GetStatus() : 0;
 }
 
 BOOL WINAPI D3DPERF_QueryRepeatFrame() {
     EnsureBackendLoaded();
-    return g_pD3DPERF_QueryRepeat ? g_pD3DPERF_QueryRepeat() : FALSE;
+    const auto* api=published.load(std::memory_order_acquire);
+    return api->D3DPERF_QueryRepeat ? api->D3DPERF_QueryRepeat() : FALSE;
 }
 
 void WINAPI D3DPERF_SetMarker(D3DCOLOR col, LPCWSTR wszName) {
     EnsureBackendLoaded();
-    if (g_pD3DPERF_SetMarker) g_pD3DPERF_SetMarker(col, wszName);
+    const auto* api=published.load(std::memory_order_acquire);
+    if (api->D3DPERF_SetMarker) api->D3DPERF_SetMarker(col, wszName);
 }
 
 void WINAPI D3DPERF_SetOptions(DWORD dwOptions) {
     EnsureBackendLoaded();
-    if (g_pD3DPERF_SetOptions) g_pD3DPERF_SetOptions(dwOptions);
+    const auto* api=published.load(std::memory_order_acquire);
+    if (api->D3DPERF_SetOptions) api->D3DPERF_SetOptions(dwOptions);
 }
 
 void WINAPI D3DPERF_SetRegion(D3DCOLOR col, LPCWSTR wszName) {
     EnsureBackendLoaded();
-    if (g_pD3DPERF_SetRegion) g_pD3DPERF_SetRegion(col, wszName);
+    const auto* api=published.load(std::memory_order_acquire);
+    if (api->D3DPERF_SetRegion) api->D3DPERF_SetRegion(col, wszName);
 }
 
 void* WINAPI Direct3DShaderValidatorCreate9() {
     EnsureBackendLoaded();
-    return g_pShaderValidator ? g_pShaderValidator() : nullptr;
+    const auto* api=published.load(std::memory_order_acquire);
+    return api->ShaderValidator ? api->ShaderValidator() : nullptr;
 }
 
 void WINAPI PSGPError(void* p, UINT a, UINT b) {
     EnsureBackendLoaded();
-    if (g_pPSGPError) g_pPSGPError(p, a, b);
+    const auto* api=published.load(std::memory_order_acquire);
+    if (api->PSGPError) api->PSGPError(p, a, b);
 }
 
 void WINAPI PSGPSampleTexture(void* p, UINT a, float (*b)[4], UINT c, float (*d)[4]) {
     EnsureBackendLoaded();
-    if (g_pPSGPSampleTexture) g_pPSGPSampleTexture(p, a, b, c, d);
+    const auto* api=published.load(std::memory_order_acquire);
+    if (api->PSGPSampleTexture) api->PSGPSampleTexture(p, a, b, c, d);
 }
 
 BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID) {

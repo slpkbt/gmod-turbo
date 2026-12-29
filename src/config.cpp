@@ -231,6 +231,13 @@ bool apply(Config c) {
     if (state==Read::Ok) {
         Config check=defaults();
         if (!doc.parse(check)) return false;
+        // Preserve a user's edits since the last load. Comments and unknown
+        // fields can be merged in place, known values require reloading first.
+        if (initialized) {
+            if (check.preset!=active.preset) return false;
+            for (const auto& field:fields)
+                if (field.get(check)!=field.get(active)) return false;
+        }
         if (!doc.entries.contains("general.schema")) {
             auto bak=path()+L".before-v7";
             if (!CopyFileW(path().c_str(),bak.c_str(),TRUE) && GetLastError()!=ERROR_FILE_EXISTS) return false;

@@ -59,6 +59,13 @@ int main(int argc,char** argv) {
     for(int i=0;i<32;i++) assert(TurboSelectPreset(i%2 ? TurboPreset::Quality : TurboPreset::MaxFPS));
     stop=true;
     for(auto& t:readers) t.join();
+    Config external=g_cfg;
+    external.fps_max=333;
+    assert(commitFile(path(),Document{}.encode(external)));
+    auto stale=g_cfg;
+    stale.ui_russian=!stale.ui_russian;
+    assert(!TurboApplyConfig(stale));
+    assert(TurboReloadConfig() && g_cfg.fps_max==333);
     assert(commitFile(path(),"[Interface]\nVolume=oops"));
     assert(!TurboReloadConfig() && g_cfg.preset==TurboPreset::Quality);
     printf("PASS %zu settings, legacy + unknown fields, import/export, locked destination, five readers\n",std::size(fields));

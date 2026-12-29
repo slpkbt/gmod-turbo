@@ -1,3 +1,4 @@
+#include "hotkeys.h"
 #include "config.h"
 #include "console.h"
 #include <commctrl.h>
@@ -1020,6 +1021,11 @@ bool create(HWND owner) {
     return true;
 }
 LRESULT CALLBACK gameProc(HWND h,UINT m,WPARAM k,LPARAM l) {
+    if (k==VK_F11 && (m==WM_KEYDOWN || m==WM_SYSKEYDOWN) &&
+        g_cfg.enable_hotkeys && GetForegroundWindow()==h) {
+        hotkeys::f11.edge(hotkeys::choose(GetKeyState(VK_CONTROL)<0,GetKeyState(VK_SHIFT)<0,
+                                         GetKeyState(VK_MENU)<0 || (l&(1<<29))), (l&(1<<30))!=0);
+    }
     if (TurboMenu_Input(h,m,k,l)) return 0;
     if (visible && m==WM_ACTIVATE && LOWORD(k)!=WA_INACTIVE && HWND(l)==window) {
         visible=false;

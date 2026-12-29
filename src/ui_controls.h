@@ -14,7 +14,7 @@ inline constexpr Label noticeText[]={
     {L"Settings imported",L"Настройки импортированы"},
     {L"Saved to gmod_turbo.profile.ini",L"Сохранено в gmod_turbo.profile.ini"},
     {L"Defaults restored",L"Настройки восстановлены"},
-    {L"Save failed. Check write access to the game folder.",L"Не удалось сохранить. Проверьте доступ к папке игры."},
+    {L"Save failed. Reload the INI or check write access.",L"Ошибка записи. Перечитайте INI или проверьте права."},
     {L"Import failed. Check gmod_turbo.profile.ini.",L"Ошибка импорта. Проверьте gmod_turbo.profile.ini."},
     {L"Export failed. Check write access to the game folder.",L"Ошибка экспорта. Проверьте доступ к папке игры."}
 };
