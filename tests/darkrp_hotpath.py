@@ -243,6 +243,17 @@ assert(loads==1)
 now=11
 hook.Think()
 assert(loads==2 and not hook.Think)
+__gt_warm_set(false)
+assert(not hook.Think)
+RPExtraTeams={{model={'later'}}}
+__gt_warm_set(true)
+assert(hook.Think and __gt_mdlpw_total==1)
+__gt_warm_set(false)
+assert(not hook.Think and __gt_mdlpw_total==0)
+__gt_warm_set(true)
+now=22
+for i=1,12 do if hook.Think then hook.Think() end end
+assert(loads==3 and not hook.Think)
 """)
 print("Model loading waits for spare frames, backs off and drains passed")
 
@@ -277,3 +288,26 @@ for i=1,12 do hook.Think() end
 assert(#loaded==2 and loaded[2]=='mounted.mdl' and not hook.Think)
 """)
 print("Late material refresh, pending packs and missing model skips passed")
+
+profiler=LuaRuntime()
+profiler.execute("""
+local original=function(...) return ... end
+t={Think={example=original}}
+hook={GetTable=function() return t end, Add=function(e,id,cb) t[e][id]=cb end}
+timer={Simple=function(s,fn) done=fn end}
+SysTime=os.clock
+MsgN=function() end
+isfunction=function(v) return type(v)=='function' end
+istable=function(v) return type(v)=='table' end
+before=original
+""")
+profiler.execute(script("kHookProfScript"))
+profiler.execute("""
+assert(before~=t.Think.example)
+assert(select('#',t.Think.example())==0)
+assert(select('#',t.Think.example(nil,1,2,nil,4,nil,5,nil))==8)
+assert(select(7,t.Think.example(1,2,3,4,5,6,7))==7)
+done()
+assert(before==t.Think.example)
+""")
+print("Profiler preserves nils and result count, restores original callback")

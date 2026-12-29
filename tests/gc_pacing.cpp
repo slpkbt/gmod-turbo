@@ -21,5 +21,6 @@ int main() {
     assert(!p.sample(&b,4096,true,450).steps);
     assert(p.sample(&b,6144,true,450).steps==16);
     assert(p.sample(&b, -1, true, 9999).us == 1200);
+    assert(p.sample(&b,-1,true,50).us==50 && p.sample(&b,-1,false,50).us==50);
     assert(!p.sample(nullptr, 0, true, 450).steps);
 }

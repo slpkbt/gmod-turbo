@@ -8,6 +8,7 @@ namespace frame {
 // a telemetry interval but cannot block the renderer or grow the buffer.
 struct Window {
     Distribution samples;
+    Profile profile;
     double fps{}, mean{}, peak{}, draws{}, states{}, constants{};
     DWORD present{};
     bool log{}, clipped{};

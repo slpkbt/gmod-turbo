@@ -8,6 +8,16 @@ int main() {
     Mailbox q;
     Window w;
     q.prepare(w);
+    enabled=true;
+    experiment=1;
+    totals[Project]=24;
+    measured=8;
+    w.profile.finish();
+    assert(!totals[Project] && !measured);
+    experiment=0;
+    measured=9;
+    assert(w.profile.ab==1 && w.profile.totals[Project]==24 && w.profile.measured==8);
+    enabled=false;
     assert(!q.consume([](Window&){assert(false);}));
     for(int i=1;i<=1000;++i) Mailbox::push(w,i);
     assert(q.submit(w));

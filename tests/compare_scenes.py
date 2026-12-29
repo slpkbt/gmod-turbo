@@ -22,7 +22,7 @@ UNITS = {
     **dict.fromkeys(("n", "warm_n", "threads", *LIMITS, *("warm_" + k for k in LIMITS)), "шт."),
     **dict.fromkeys(("seconds", "warm_seconds", "window", "menu_lua", "menu_dom", "wall",
                      "cpu", "map_to_lua", "lua_to_entities", "to_world", "process_to_world",
-                     "input_command"), "с"),
+                     "entities_to_render", "input_command"), "с"),
     **dict.fromkeys(("avg", "low1", "low01"), "FPS"),
     **dict.fromkeys(("p50", "p95", "p99", "p999", "peak", "stdev", "warm_p99", "warm_peak"), "мс"),
     **dict.fromkeys(("peak_wset", "peak_private", "read", "write"), "МиБ"),
@@ -84,7 +84,7 @@ def phase_stats(meta, result, events):
     view["warm_sampled"] = bool(warm)
 
     values.update(map_to_lua=start - request, lua_to_entities=entities - start,
-                  to_world=world - request, process_to_world=times["first_render"][0],
+                  entities_to_render=world - entities, to_world=world - request, process_to_world=times["first_render"][0],
                   lua_heap=result["lua_kib"])
     if "input_command" in times:
         values["input_command"] = times["input_command"][1] - request

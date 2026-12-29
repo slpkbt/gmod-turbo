@@ -2296,12 +2296,13 @@ static void TryStartClientLuaHookProfiler(void* L) {
         "          local di = dgi(fn, 'Sl') "
         "          if di and di.short_src then infos[key] = di.short_src .. ':' .. tostring(di.linedefined or 0) end "
         "        end "
-        "        local wf = function(...) "
-        "          local t0 = sys() "
-        "          local a,b,c,d,e,f = fn(...) "
+        "        local function finish(t0, ...) "
         "          totals[key] = totals[key] + (sys() - t0) "
         "          counts[key] = counts[key] + 1 "
-        "          return a,b,c,d,e,f "
+        "          return ... "
+        "        end "
+        "        local wf = function(...) "
+        "          return finish(sys(), fn(...)) "
         "        end "
         "        wraps[ev][id] = wf "
         "        pcall(hAdd, ev, id, wf) "
@@ -2701,7 +2702,7 @@ static void SpikeCatcher_StartOnce() {
 //   The wrapper re-installs itself if a late addon replaces hook.Call.
 // ---------------------------------------------------------------------------
 static std::atomic<void*> g_clientPostSpawnExtrasL{nullptr};
-static int                g_lastPushedSkySkipFlag = -1;
+static int                g_lastPushedSkySkipFlag = -1, g_lastPushedWarm = -1;
 static uint64_t           g_postSpawnExtrasCheckTick = 0;
 static uint64_t           g_spkLuaHandledId = 0;
 static uint64_t           g_spkSummaryTick = 0;
@@ -2811,6 +2812,9 @@ static const char* kSpawnExtrasScript =
     "  for i = 1, math.min(4, #order) do out[i] = fmt('%s %.1fms', order[i], agg[order[i]] * 1000) end "
     "  return tconcat(out, ', ') "
     "end "
+    "_G.__gt_warm_set = function(enabled) "
+    "if hook.Remove then hook.Remove('Think', '__gt_mdl_prewarm') end "
+    "_G.__gt_mdlpw=enabled "
     "_G.__gt_mdlpw_total, _G.__gt_mdlpw_done = 0, 0 "
     "if _G.__gt_mdlpw ~= false and util and util.PrecacheModel then "
     "  local list, seen = {}, {} "
@@ -2853,6 +2857,8 @@ static const char* kSpawnExtrasScript =
     "    end) "
     "  end "
     "end "
+    "end "
+    "_G.__gt_warm_set(_G.__gt_mdlpw ~= false) "
     "_G.__gt_px_stats = function() "
     "  return fmt('skyboxSkips=%d rewraps=%d modelPrewarm=%d/%d', skipped, rewraps, _G.__gt_mdlpw_done or 0, _G.__gt_mdlpw_total or 0) "
     "end "
@@ -2878,6 +2884,7 @@ static void TryRunPostSpawnExtras(void* L) {
             if (ok && ok[0] == '1') {
                 g_clientPostSpawnExtrasL.store(L, std::memory_order_release);
                 g_lastPushedSkySkipFlag = g_cfg.skip_skybox_lua_pass ? 1 : 0;
+                g_lastPushedWarm = int(g_cfg.enable_model_prewarm);
                 g_postSpawnExtrasCheckTick = nowTick;
                 g_spkSummaryTick = nowTick;
                 TurboLog("LuaTurbo v6.1: Initialized post-spawn extensions (SkyboxSkip=%d) + ModelPrewarm=%d on CLIENT %p.",
@@ -2896,6 +2903,14 @@ static void TryRunPostSpawnExtras(void* L) {
     int wantSky = g_cfg.skip_skybox_lua_pass ? 1 : 0;
     static int lastTiming=-1;
     const int timing=(g_cfg.enable_spike_catcher || frame::enabled.load()) ? 1 : 0;
+    const int warm=int(g_cfg.enable_model_prewarm);
+    if (warm!=g_lastPushedWarm) {
+        const int top=g_lua_gettop(L);
+        if (!g_luaL_loadstring(L,warm ? "if __gt_warm_set then __gt_warm_set(true) end" :
+                                          "if __gt_warm_set then __gt_warm_set(false) end") &&
+            !g_lua_pcall(L,0,0,0)) g_lastPushedWarm=warm;
+        g_lua_settop(L,top);
+    }
     if (wantSky != g_lastPushedSkySkipFlag || lastTiming!=timing) {
         int savedTop = g_lua_gettop(L);
         char update[192];
@@ -3404,6 +3419,7 @@ static std::atomic<bool>   g_consoleDedupHooked{false};
 static std::mutex          g_consoleDedupMtx;
 
 struct ConsoleSpamSlot {
+    char text[256];
     uint64_t hash;
     uint64_t lastMs;
     uint32_t count;
@@ -3462,7 +3478,9 @@ static void Hook_ConsoleColorPrint(void* self, const void* clr, const char* msg)
     }
 
     // Preserve diagnostics, including repeats and distinct lines with a common prefix.
-    if (StrStrIA(msg,"error") || StrStrIA(msg,"failed") || StrStrIA(msg,"warning") || std::strlen(msg)>=256) {
+    if (StrStrIA(msg,"error") || StrStrIA(msg,"failed") || StrStrIA(msg,"warning") || std::strlen(msg)>=256 ||
+        std::strstr(msg,"Ошиб") || std::strstr(msg,"ошиб") || std::strstr(msg,"ОШИБ") ||
+        std::strstr(msg,"редупреж") || std::strstr(msg,"РЕДУПРЕЖ")) {
         g_origConsoleColorPrint(self,clr,msg);
         return;
     }
@@ -3488,7 +3506,7 @@ static void Hook_ConsoleColorPrint(void* self, const void* clr, const char* msg)
             bool drop = false;
             while (g_consoleRingLock.test_and_set(std::memory_order_acquire)) {}
             ConsoleSpamSlot& e = g_consoleRing[slot];
-            if (e.hash == h) {
+            if (e.hash == h && std::memcmp(e.text,msg,len+1)==0) {
                 uint64_t dt = now - e.lastMs;
                 if (noisy && dt < 5000ULL) {
                     e.count++;
@@ -3500,6 +3518,7 @@ static void Hook_ConsoleColorPrint(void* self, const void* clr, const char* msg)
                     e.count = 1;
                 }
             } else {
+                std::memcpy(e.text,msg,len+1);
                 e.hash = h;
                 e.lastMs = now;
                 e.count = 1;
@@ -3849,7 +3868,7 @@ static void CollectFrameReport() {
         frame::Tails tails(w.samples,w.fps);
         g_stats.last_low1_fps.store(tails.low1,std::memory_order_relaxed);
         if (!w.log) return;
-        frame::report(w.samples,double(g_qpcFreq.QuadPart),g_mainThreadId,w.present);
+        frame::report(w.profile,w.samples,double(g_qpcFreq.QuadPart),g_mainThreadId,w.present);
         TurboLog("TAILS | frames=%zu clipped=%d dropped=%llu low01=%.2f p50=%.3f p95=%.3f p99=%.3f p99.9=%.3f over16.67=%zu over33.33=%zu over50=%zu over100=%zu over250=%zu",
                   w.samples.ms.size(),int(w.clipped),g_reports.drops.load(),tails.low01,tails.p50,tails.p95,tails.p99,tails.p999,
                   tails.count[0],tails.count[1],tails.count[2],tails.count[3],tails.count[4]);
@@ -4042,6 +4061,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         if (g_cfg.enable_spike_catcher)
             TurboLog("[Spawn] boundary gap=%.2fms loading=%.2fms firstWorld=%.2fms",
                      dtMs,span.loading*scale,span.play*scale);
+        g_window.profile.finish();
         g_window.samples.ms.clear();
         g_window.clipped=false;
         g_worstFrameMs=0;
@@ -4123,6 +4143,7 @@ void EnginePatch_OnPresent(DWORD renderThreadId) {
         g_window.sequence=frames;
         g_stats.last_avg_fps.store(fps,std::memory_order_relaxed);
         g_stats.last_avg_draws.store(drawsPerFrame,std::memory_order_relaxed);
+        g_window.profile.finish();
         g_reports.submit(g_window);
         g_prevFrames        = frames;
         g_prevDrawCalls     = curDraws;

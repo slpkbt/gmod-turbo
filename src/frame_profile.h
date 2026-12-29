@@ -107,30 +107,63 @@ struct Distribution {
         return sum > 0 ? 1000.0 * n / sum : fallback;
     }
 };
-inline void report(const Distribution& samples, double frequency, DWORD mainId, DWORD presentId) {
-    const unsigned windows = measured.exchange(0);
-    const auto boxes = workerBoxes.exchange(0);
-    const auto count = passes.exchange(0), queued = poseQueued.exchange(0), hits = poseHits.exchange(0);
+// Harvest on the producer at the interval boundary. Formatting and sorting
+// remain on the watcher. A delayed consumer must never read the next AB mode.
+struct Profile {
+    int ab=-1;
+    bool active=false;
+    uint64_t totals[Count]{}, passTicks[PassCount]{};
+    unsigned measured{}, workerBoxes{}, passes{}, poseQueued{}, poseHits{}, depthStarts{}, depthHits{}, projectionHits{}, earlyBoxes{}, depthOverlap{}, depthSplit{}, depthRasterSplit{}, nativeCommands{}, workerCommands{}, packetHits{}, parallelFrames{}, bandFrames{}, propBatches{};
+    void finish() {
+        active=frame::enabled.load(std::memory_order_relaxed);
+        ab=frame::experiment.load(std::memory_order_relaxed);
+        auto drain=[](auto& x){return x.exchange(0,std::memory_order_relaxed);};
+        for(unsigned i=0;i<Count;++i)totals[i]=drain(frame::totals[i]);
+        for(unsigned i=0;i<PassCount;++i)passTicks[i]=drain(frame::passTicks[i]);
+        measured=drain(frame::measured);
+        workerBoxes=drain(frame::workerBoxes);
+        passes=drain(frame::passes);
+        poseQueued=drain(frame::poseQueued);
+        poseHits=drain(frame::poseHits);
+        depthStarts=drain(frame::depthStarts);
+        depthHits=drain(frame::depthHits);
+        projectionHits=drain(frame::projectionHits);
+        earlyBoxes=drain(frame::earlyBoxes);
+        depthOverlap=drain(frame::depthOverlap);
+        depthSplit=drain(frame::depthSplit);
+        depthRasterSplit=drain(frame::depthRasterSplit);
+        nativeCommands=drain(frame::nativeCommands);
+        workerCommands=drain(frame::workerCommands);
+        packetHits=drain(frame::packetHits);
+        parallelFrames=drain(frame::parallelFrames);
+        bandFrames=drain(frame::bandFrames);
+        propBatches=drain(frame::propBatches);
+    }
+};
+inline void report(const Profile& p, const Distribution& samples, double frequency, DWORD mainId, DWORD presentId) {
+    const unsigned windows = p.measured;
+    const auto boxes = p.workerBoxes;
+    const auto count = p.passes, queued = p.poseQueued, hits = p.poseHits;
     double pass[PassCount]{};
     for (int i=0; i<PassCount; ++i) {
-        const auto ticks = passTicks[i].exchange(0, std::memory_order_relaxed);
+        const auto ticks = p.passTicks[i];
         if (windows) pass[i] = ticks * 1000.0 / frequency / windows;
     }
-    if (windows && enabled.load(std::memory_order_relaxed))
+    if (windows && p.active)
         TurboLog("SOURCE | sampled=%u main ms/pass model=%.3f player=%.3f scripted=%.3f bones=%.3f anim=%.3f interp=%.3f think=%.3f shadows=%.3f static=%.3f particles=%.3f | workerPropBoxes=%u passes=%u poseJobs=%u poseHits=%u earlyDepth=%u depthUsed=%u projectUsed=%u earlyBoxes=%u overlappingDepth=%u splitDepth=%u splitRaster=%u nativeCommands=%u workerCommands=%u packetHits=%u",
             windows,pass[Model],pass[Player],pass[Scripted],pass[Bones],pass[Animation],
-            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,depthStarts.exchange(0),depthHits.exchange(0),projectionHits.exchange(0),earlyBoxes.exchange(0),depthOverlap.exchange(0),depthSplit.exchange(0),depthRasterSplit.exchange(0),nativeCommands.exchange(0),workerCommands.exchange(0),packetHits.exchange(0));
+            pass[Interpolation],pass[Think],pass[Shadows],pass[StaticDraw],pass[Particle],boxes,count,queued,hits,p.depthStarts,p.depthHits,p.projectionHits,p.earlyBoxes,p.depthOverlap,p.depthSplit,p.depthRasterSplit,p.nativeCommands,p.workerCommands,p.packetHits);
     double avg[Count]{};
     for (int i = 0; i < Count; ++i) {
-        auto ticks = totals[i].exchange(0, std::memory_order_relaxed);
+        auto ticks = p.totals[i];
         if (!samples.ms.empty()) avg[i] = ticks * 1000.0 / frequency / samples.ms.size();
     }
-    auto projected = parallelFrames.exchange(0, std::memory_order_relaxed);
-    auto bands = bandFrames.exchange(0);
-    auto batches = propBatches.exchange(0);
-    if (enabled.load(std::memory_order_relaxed))
+    auto projected = p.parallelFrames;
+    auto bands = p.bandFrames;
+    auto batches = p.propBatches;
+    if (p.active)
         TurboLog("FRAME | n=%zu main=%lu present=%lu ms p50=%.3f p95=%.3f p99=%.3f | ms/frame cycle=%.4f project=%.4f raster=%.4f join=%.4f props=%.4f present=%.4f parallel=%u bands=%u batches=%u ab=%d gc=%.4f",
             samples.ms.size(), mainId, presentId, samples.percentile(50), samples.percentile(95),
-            samples.percentile(99), avg[Cycle], avg[Project], avg[Raster], avg[Join], avg[Props], avg[Present], projected, bands, batches, experiment.load(), avg[Gc]);
+            samples.percentile(99), avg[Cycle], avg[Project], avg[Raster], avg[Join], avg[Props], avg[Present], projected, bands, batches, p.ab, avg[Gc]);
 }
 }

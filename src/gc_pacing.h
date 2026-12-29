@@ -9,8 +9,8 @@ struct GcPacing {
     struct Plan { int steps, kb, us; };
 
     Plan sample(void* L, int heapKb, bool fast, int limitUs) {
-        const Plan ceiling = fast ? Plan{16, 16, std::clamp(limitUs, 150, 1200)}
-                                  : Plan{2, 8, 150};
+        const Plan ceiling = fast ? Plan{16, 16, std::clamp(limitUs, 50, 1200)}
+                                  : Plan{2, 8, std::clamp(limitUs, 50, 150)};
         if (!L || heapKb <= 0) {
             *this = {};
             return L ? ceiling : Plan{};

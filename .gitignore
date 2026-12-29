@@ -12,3 +12,7 @@ dist/
 # Downloaded DXVK binaries (auto-fetched by build.ps1)
 third_party/dxvk/
 third_party/dxvk-*.tar.gz
+
+__pycache__/
+*.pyc
+*.dpapi
