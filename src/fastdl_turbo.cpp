@@ -205,6 +205,7 @@ static std::string ReadDownloadUrlConVar() {
 struct FastDLTask {
     std::string baseUrl;
     std::string relPath; // e.g. "materials/models/custom/foo.vtf"
+    uint64_t generation;
 };
 
 static std::mutex                  g_dlMtx;
@@ -215,19 +216,21 @@ static ProcessStorage<std::vector<std::thread>> g_dlWorkersStorage;
 static auto& g_dlWorkers = g_dlWorkersStorage.get();
 static std::atomic<bool>           g_dlPoolStarted{false};
 static std::atomic<bool>           g_dlStop{false};
+static std::atomic<uint64_t>       g_dlGeneration{0};
 static std::wstring                g_downloadRoot;
 static constexpr size_t kFastDLQueueLimit = 4096;
 
-static bool QueueFastDL(const std::string& base, const char* path) {
+static bool QueueFastDL(const std::string& base, const char* path, uint64_t generation) {
     // Speculative only. An unqueued request stays with the stock manager.
     if (base.size()>2048) return false;
     try {
         std::lock_guard lock(g_dlMtx);
-        if (!g_dlPoolStarted.load() || g_dlStop.load() || g_dlQueue.size()>=kFastDLQueueLimit) return false;
+        if (!g_dlPoolStarted.load() || g_dlStop.load() || generation!=g_dlGeneration.load() ||
+            g_dlQueue.size()>=kFastDLQueueLimit) return false;
         if (g_dlSeen.size()>=8192) g_dlSeen.clear();
         auto [key,newRequest] = g_dlSeen.insert(base+"|"+path);
         if (!newRequest) return false;
-        try { g_dlQueue.push_back({base,path}); }
+        try { g_dlQueue.push_back({base,path,generation}); }
         catch (...) { g_dlSeen.erase(key); return false; }
         return true;
     } catch (...) { return false; }
@@ -267,6 +270,8 @@ static void FastDLWorkerLoop() {
             g_dlQueue.pop_front();
         }
 
+        const auto current = [&] { return !g_dlStop.load() && task.generation==g_dlGeneration.load(); };
+        if (!current()) continue;
         ParsedUrl pu{};
         if (!ParseHttpBaseUrl(task.baseUrl, pu)) continue;
 
@@ -308,7 +313,8 @@ static void FastDLWorkerLoop() {
         if (!hReq) continue;
 
         bool ok = false;
-        if (g_http.SendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) && g_http.ReceiveResponse(hReq, nullptr)) {
+        if (current() && g_http.SendRequest(hReq, nullptr, 0, nullptr, 0, 0, 0) &&
+            current() && g_http.ReceiveResponse(hReq, nullptr) && current()) {
             DWORD statusCode = 0;
             DWORD scSize = sizeof(statusCode);
             if (g_http.QueryHeaders(hReq, kWinHttpQueryStatusCode | kWinHttpQueryFlagNumber,
@@ -323,9 +329,9 @@ static void FastDLWorkerLoop() {
                     constexpr uint64_t kMaxFileBytes = 64ULL * 1024ULL * 1024ULL;
                     bool writeOk = true;
                     for (;;) {
-                        if (g_dlStop.load()) { writeOk = false; break; }
+                        if (!current()) { writeOk = false; break; }
                         DWORD avail = 0;
-                        if (!g_http.ReadData(hReq, buf.data(), static_cast<DWORD>(buf.size()), &avail)) {
+                        if (!g_http.ReadData(hReq, buf.data(), static_cast<DWORD>(buf.size()), &avail) || !current()) {
                             writeOk = false;
                             break;
                         }
@@ -339,15 +345,15 @@ static void FastDLWorkerLoop() {
                         total += avail;
                     }
                     const bool closed = CloseHandle(hFile)!=FALSE;
-                    if (closed && writeOk && total > 0 && !g_dlStop.load()) {
-                        // The stock downloader may have finished during the HTTP request.
-                        if (MoveFileExW(tmpPath.c_str(), dstPath.c_str(), 0)) {
-                            ok = true;
-                            g_stats.fastdl_prefetched.fetch_add(1, std::memory_order_relaxed);
-                            FileSystemTurbo_Invalidate();
-                        } else {
-                            DeleteFileW(tmpPath.c_str());
-                        }
+                    if (closed && writeOk && total > 0) {
+                        // Serialize only the final rename with cancellation. No
+                        // network call or streamed file write holds this mutex.
+                        std::lock_guard lock(g_dlMtx);
+                        ok = current() && MoveFileExW(tmpPath.c_str(), dstPath.c_str(), 0);
+                    }
+                    if (ok) {
+                        g_stats.fastdl_prefetched.fetch_add(1, std::memory_order_relaxed);
+                        FileSystemTurbo_Invalidate();
                     } else {
                         DeleteFileW(tmpPath.c_str());
                     }
@@ -355,7 +361,6 @@ static void FastDLWorkerLoop() {
             }
         }
         g_http.CloseHandle(hReq);
-        (void)ok;
     }
 
     if (hConn) g_http.CloseHandle(hConn);
@@ -451,12 +456,14 @@ static FnDownloadManager_Update g_origDownloadMgrUpdate = nullptr;
 static std::atomic<bool>        g_fastDlHooked{false};
 static std::mutex               g_fastDlHookMtx;
 static uint64_t                 g_lastDlSweepTick = 0;
+static std::string              g_lastDlSource; // download manager thread only
 
 static void Hook_DownloadManager_Update(void* self) {
     if (self && g_cfg.enable_fast_join && g_cfg.enable_fastdl_parallel) {
         uint64_t now = GetTickCount64();
-        if (now - g_lastDlSweepTick >= 120ULL) {
-            g_lastDlSweepTick = now;
+        const bool sweep = now - g_lastDlSweepTick >= 120ULL;
+        if (sweep || !g_lastDlSource.empty()) {
+            if (sweep) g_lastDlSweepTick = now;
             // Verified CDownloadManager layout in engine.dll (0x191150..0x1911c8):
             //   +0x08: RequestContext** m_queuedRequests
             //   +0x18: int              m_queuedRequests.Count()
@@ -464,8 +471,17 @@ static void Hook_DownloadManager_Update(void* self) {
             auto* mgr = reinterpret_cast<const uint8_t*>(self);
             int qCount = *reinterpret_cast<const int*>(mgr + 0x18);
             const uint8_t* const* qArr = *reinterpret_cast<const uint8_t* const* const*>(mgr + 0x08);
-            if (qCount > 1 && qCount <= 4096 && qArr) {
+            if (qCount <= 0 && !g_lastDlSource.empty()) {
+                // Cancellation can precede client Lua and last less than one sweep.
+                g_lastDlSource.clear();
+                FastDLTurbo_CancelPending();
+            } else if (sweep && qCount > 1 && qCount <= 4096 && qArr) {
                 std::string dlUrl = ReadDownloadUrlConVar();
+                if (dlUrl != g_lastDlSource) {
+                    FastDLTurbo_CancelPending();
+                    g_lastDlSource = dlUrl;
+                }
+                const auto generation = g_dlGeneration.load();
                 if (dlUrl.size() > 8 &&
                     (_strnicmp(dlUrl.c_str(), "http://", 7) == 0 || _strnicmp(dlUrl.c_str(), "https://", 8) == 0)) {
                     if (!EnsureFastDLPool()) return g_origDownloadMgrUpdate(self);
@@ -482,7 +498,7 @@ static void Hook_DownloadManager_Update(void* self) {
                         const char* srvPath = reinterpret_cast<const char*>(req + 0x314);
                         if (!IsSafeRelativeGamePath(srvPath)) continue;
 
-                        if (QueueFastDL(dlUrl,srvPath)) ++added;
+                        if (QueueFastDL(dlUrl,srvPath,generation)) ++added;
                     }
                     if (added > 0) {
                         g_dlCv.notify_all();
@@ -520,6 +536,13 @@ void FastDLTurbo_TryHook() {
         TurboLog("FastDL Turbo v6.0: Hooked engine.dll CDownloadManager::Update (vt[1]=%p -> 8-thread WinHTTP pre-fetcher ready!).",
                  reinterpret_cast<void*>(g_origDownloadMgrUpdate));
     }
+}
+
+void FastDLTurbo_CancelPending() {
+    std::lock_guard lock(g_dlMtx);
+    ++g_dlGeneration;
+    g_dlQueue.clear();
+    g_dlSeen.clear();
 }
 
 void FastDLTurbo_Shutdown() {

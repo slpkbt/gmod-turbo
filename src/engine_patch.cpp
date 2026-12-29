@@ -1441,6 +1441,9 @@ void FastJoin_TouchLuaActivity() {
 
 void FastJoin_OnConnectStart(const char* address) {
     g_startupScanOver.store(true, std::memory_order_release);
+    // Explicit joins can replace an unfinished connection before client Lua
+    // exists. Repeated anonymous Workshop progress callbacks are not joins.
+    if (address && *address) FastDLTurbo_CancelPending();
     if (!g_cfg.enable_fast_join) return;
     if (FastJoin_IsInProgress()) {
         g_hud.last_active_tick.store(GetTickCount64(), std::memory_order_relaxed);
@@ -1452,6 +1455,7 @@ void FastJoin_OnConnectStart(const char* address) {
     // Debounce: don't re-arm connect session more than once every 12s
     if (prev && now - prev < 12000ULL) return;
     if (!g_fastJoinLastPrewarmTick.compare_exchange_strong(prev, now)) return;
+    if (!address || !*address) FastDLTurbo_CancelPending();
 
     g_fastJoinConnectTick.store(now, std::memory_order_release);
     g_fastJoinWorkshopDoneTick.store(0, std::memory_order_relaxed);
@@ -3624,6 +3628,7 @@ static void Hook_CloseLuaInterface(void* pLuaShared, void* pLuaIface) {
     bool isServer = (pLuaIface && pLuaIface == g_serverLuaIface.load(std::memory_order_relaxed));
     bool isMenu   = (pLuaIface && pLuaIface == g_menuLuaIface.load(std::memory_order_relaxed));
     if (isClient) {
+        FastDLTurbo_CancelPending();
         g_worldStartQpc.store(0);
         g_clientPostSpawnExtrasL.store(nullptr);
         g_clientLuaIface.store(nullptr, std::memory_order_release);

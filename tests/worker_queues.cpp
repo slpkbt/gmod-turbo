@@ -116,16 +116,24 @@ static void testLua(const fs::path& root) {
 
 static fs::path download;
 static std::atomic<unsigned> requests{0};
+static std::atomic<bool> waitingForEof{false}, allowEof{false};
+static bool QueueFastDL(const std::string& base, const char* path) {
+    return QueueFastDL(base,path,g_dlGeneration.load());
+}
 static int phase=0;
 static BOOL WINAPI fakeRead(void*,void* dst,DWORD,LPDWORD count) {
     if (!phase++) {
         assert(!fs::exists(download));
         *count=3;
-        std::memcpy(dst,"new",3);
+        std::memcpy(dst,requests==4 ? "old" : "new",3);
         return TRUE;
     }
     phase=0;
     *count=0;
+    if (requests==4) {
+        waitingForEof=true;
+        until([] {return allowEof.load();});
+    }
     if (requests==2) std::ofstream(download,std::ios::binary)<<"winner";
     return requests==1 ? FALSE : TRUE;
 }
@@ -159,14 +167,43 @@ static void testFastDL(const fs::path& root) {
     assert(QueueFastDL(base,"complete.vtf"));
     g_dlWorkers.emplace_back(FastDLWorkerLoop);
     until([]{return invalidations.load()==1;});
-    FastDLTurbo_Shutdown();
-    FastDLTurbo_Shutdown();
     const fs::path dir(g_downloadRoot);
     assert(!fs::exists(dir/"partial.vtf") && requests==3);
     auto bytes=readBytes(dir/"race.vtf");
     assert(std::string(bytes.begin(),bytes.end())=="winner");
     bytes=readBytes(dir/"complete.vtf");
     assert(std::string(bytes.begin(),bytes.end())=="new");
+    const auto old=g_dlGeneration.load();
+    assert(QueueFastDL(base,"repeat.vtf"));
+    assert(QueueFastDL(base,"stale.vtf"));
+    g_dlCv.notify_one();
+    until([]{return waitingForEof.load();});
+    // Reset must not wait for WinHTTP. Neither a delayed sweep nor the
+    // pending EOF may publish work from the previous connection.
+    // A zero-length manager queue must also cancel inside the sweep throttle,
+    // even when the user left before the client Lua close callback existed.
+    struct Manager { void* vt; const uint8_t* const* requests; uint64_t pad; int count; } manager{};
+    static_assert(offsetof(Manager,count)==0x18);
+    g_origDownloadMgrUpdate=[](void* self) { ++static_cast<Manager*>(self)->count; };
+    g_cfg.enable_fast_join=true;
+    g_cfg.enable_fastdl_parallel=true;
+    g_lastDlSource=base;
+    g_lastDlSweepTick=GetTickCount64();
+    Hook_DownloadManager_Update(&manager);
+    assert(manager.count==1 && g_lastDlSource.empty());
+    assert(!QueueFastDL(base,"late.vtf",old));
+    assert(QueueFastDL(base,"repeat.vtf"));
+    assert(QueueFastDL(base,"partial.vtf"));
+    allowEof=true;
+    until([]{return invalidations.load()==3;});
+    assert(!QueueFastDL(base,"repeat.vtf"));
+    FastDLTurbo_Shutdown();
+    FastDLTurbo_Shutdown();
+    assert(!fs::exists(dir/"stale.vtf") && requests==6);
+    for (auto name:{"repeat.vtf","partial.vtf"}) {
+        bytes=readBytes(dir/name);
+        assert(std::string(bytes.begin(),bytes.end())=="new");
+    }
     for (const auto& entry:fs::directory_iterator(dir)) assert(entry.path().extension()==".vtf");
     assert(!QueueFastDL(base,"late.vtf"));
 }
@@ -180,5 +217,5 @@ int main() {
     testStopTransition();
     testLua(root);
     testFastDL(root);
-    puts("Lua limits, fallback, duplicate, failed-write retry, drain, FastDL partial/race/success and stop passed");
+    puts("Lua limits, fallback, duplicate, failed-write retry, drain, FastDL partial/race/success/reconnect and stop passed");
 }

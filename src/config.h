@@ -283,6 +283,7 @@ void WorkshopTurbo_Shutdown();
 
 // Parallel FastDL Pre-Downloader module (v4.4)
 void FastDLTurbo_TryHook();
+void FastDLTurbo_CancelPending();
 void FastDLTurbo_Shutdown();
 
 // VGUI Surface Turbo module (v3.6/v4.1)
