@@ -247,7 +247,10 @@ bool TurboMenu_IsOpen() {
     return requested.load(std::memory_order_acquire)==Visibility::Visible;
 }
 bool TurboMenu_Input(HWND window,UINT msg,WPARAM key,LPARAM flags) {
-    return TurboMenu_IsOpen() && input.message(window,msg,key,flags);
+    // A press intercepted before F11 closed still owns its matching release.
+    bool open=TurboMenu_IsOpen();
+    if(!open && !input.pressWindow && msg!=WM_NCDESTROY)return false;
+    return input.message(window,msg,key,flags,open);
 }
 void TurboMenu_Render(void* device,HWND window) {
     const auto state=requested.load(std::memory_order_acquire);

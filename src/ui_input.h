@@ -53,29 +53,58 @@ struct Input {
     std::atomic<bool> routed{false};
     Event queue[64]{};
     int mouseX=-1,mouseY=-1;
-    bool held=false;
+    bool held=false,missingUp=false;
     bool previous[256]{};
     bool ready=false;
 
+    // WndProc only. The game may already own capture on the same HWND.
+    HWND pressWindow=nullptr;
+    bool ownCapture=false;
+
     void send(Event e) {
         auto w=write.load(std::memory_order_relaxed);
-        if (w-read.load(std::memory_order_acquire)>=std::size(queue)) return;
+        // Reserve room for the matching release/cancel, even under key repeat.
+        if (w-read.load(std::memory_order_acquire)>=std::size(queue)-(pressWindow?1:0)) return;
         queue[w%std::size(queue)]=e;
         write.store(w+1,std::memory_order_release);
     }
-    __declspec(noinline) bool message(HWND h,UINT m,WPARAM k,LPARAM l) {
-        if(m==WM_NCDESTROY) {routed.store(false);return false;}
-        routed.store(true,std::memory_order_relaxed);
-        if(m==WM_KILLFOCUS) {
-            send({m,0,false,false});return false;
+    void endPress(UINT reason,LPARAM pos=0) {
+        HWND h=pressWindow;
+        bool release=ownCapture && reason!=WM_CAPTURECHANGED && GetCapture()==h;
+        // ReleaseCapture synchronously re-enters WndProc with WM_CAPTURECHANGED.
+        pressWindow=nullptr;ownCapture=false;
+        send({reason,int(pos),false,false});
+        if(release)ReleaseCapture();
+    }
+    __declspec(noinline) bool message(HWND h,UINT m,WPARAM k,LPARAM l,bool open) {
+        if(m==WM_NCDESTROY)routed.store(false);
+        else if(open)routed.store(true,std::memory_order_relaxed);
+        if(pressWindow && pressWindow==h) {
+            if(m==WM_LBUTTONUP) {
+                endPress(open?WM_LBUTTONUP:WM_CANCELMODE,l);
+                return true;
+            }
+            // GetKeyState follows this thread's queue. Cancel before dispatching
+            // the first key if the button went up without an observed release.
+            bool lost=(m==WM_MOUSEMOVE && !(k&MK_LBUTTON)) ||
+                      (m==WM_KEYDOWN && GetKeyState(VK_LBUTTON)>=0);
+            if(lost || m==WM_CAPTURECHANGED || m==WM_CANCELMODE || m==WM_KILLFOCUS ||
+               m==WM_NCDESTROY || m==WM_LBUTTONDOWN || m==WM_LBUTTONDBLCLK)
+                endPress(m==WM_CAPTURECHANGED?WM_CAPTURECHANGED:WM_CANCELMODE);
         }
+        if(!open)return false;
         if(m==WM_MOUSEWHEEL) {
             send({m,GET_WHEEL_DELTA_WPARAM(k),false,false});return true;
         }
-        if(m==WM_LBUTTONDOWN || m==WM_LBUTTONDBLCLK || m==WM_LBUTTONUP) {
+        if(m==WM_LBUTTONDOWN || m==WM_LBUTTONDBLCLK) {
             CURSORINFO ci{};ci.cbSize=sizeof(ci);
-            if(!GetCursorInfo(&ci) || !(ci.flags&CURSOR_SHOWING)) return false;
-            send({UINT(m==WM_LBUTTONUP?WM_LBUTTONUP:WM_LBUTTONDOWN),int(l),false,false});
+            if(!h || h!=GetForegroundWindow() || !GetCursorInfo(&ci) || !(ci.flags&CURSOR_SHOWING))return false;
+            HWND prior=GetCapture();
+            if(prior && prior!=h)return false;
+            if(!prior)SetCapture(h);
+            ownCapture=!prior && GetCapture()==h;
+            pressWindow=h;
+            send({WM_LBUTTONDOWN,int(l),false,false});
             return true;
         }
         if(m!=WM_KEYDOWN && m!=WM_KEYUP && m!=WM_CHAR)return false;
@@ -91,7 +120,7 @@ struct Input {
     }
     void reset(Controls& u) {
         read.store(write.load(std::memory_order_acquire),std::memory_order_release);
-        held=ready=false;mouseX=mouseY=-1;u.cancelPointer();
+        held=ready=missingUp=false;mouseX=mouseY=-1;u.cancelPointer();
     }
 
     static int scaled(int a,int extent,int target) { return MulDiv(a,target,extent); }
@@ -105,8 +134,10 @@ struct Input {
             if(e.msg==WM_KEYDOWN)u.key(e.key,e.ctrl,e.shift);
             if(e.msg==WM_CHAR && !e.ctrl)u.edit(wchar_t(e.key));
             if(e.msg==WM_MOUSEWHEEL && e.key)u.step(e.key>0?-1:1);
-            if(e.msg==WM_KILLFOCUS) {u.cancelPointer();held=false;}
+            if(e.msg==WM_CANCELMODE || e.msg==WM_CAPTURECHANGED) {u.cancelPointer();held=missingUp=false;}
             if(e.msg==WM_LBUTTONDOWN || e.msg==WM_LBUTTONUP) {
+                if(e.msg==WM_LBUTTONUP && !held)continue;
+                missingUp=false;
                 held=e.msg==WM_LBUTTONDOWN;
                 mouseX=layout.localX(scaled(short(LOWORD(e.key)),clientW,w));
                 mouseY=layout.localY(scaled(short(HIWORD(e.key)),clientH,h));
@@ -166,6 +197,14 @@ struct Input {
         if(GetCursorInfo(&ci) && (ci.flags&CURSOR_SHOWING) && GetCursorPos(&pt) && ScreenToClient(h,&pt)) {
             int x=layout.localX(scaled(pt.x,r.right,w)),y=layout.localY(scaled(pt.y,r.bottom,height));
             bool pressed=(GetAsyncKeyState(VK_LBUTTON)&0x8000)!=0;
+            // Physical state can lead the window queue by a frame. Freeze the
+            // preview first, then cancel a lost release without committing it.
+            if(relay && held && !pressed) {
+                if(missingUp) {u.cancelPointer();held=false;}
+                missingUp=true;
+                return;
+            }
+            missingUp=false;
             if(!ready && !relay) held=pressed;
             if(mouseX!=x || mouseY!=y || (!relay && pressed!=held)) {
                 bool change=!relay && pressed!=held;

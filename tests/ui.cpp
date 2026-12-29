@@ -1,5 +1,27 @@
 // Offscreen integration test. No game, user INI, foreground window or system audio.
 #define TURBO_UI_TEST
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+
+// Only ui::Input sees these stand-ins. No real mouse, capture or focus changes.
+namespace ui {
+struct MouseFixture {
+    HWND foreground=nullptr,capture=nullptr;
+    POINT pos{};
+    bool visible=true,pressed=false,deny=false;
+    int sets=0,releases=0;
+} mouse;
+auto GetForegroundWindow=[] {return mouse.foreground;};
+auto GetCapture=[] {return mouse.capture;};
+auto SetCapture=[](HWND h){++mouse.sets;if(!mouse.deny)mouse.capture=h;};
+void ReleaseCapture();
+auto GetCursorInfo=[](CURSORINFO* c){c->flags=mouse.visible?CURSOR_SHOWING:0;return true;};
+auto GetCursorPos=[](POINT* p){*p=mouse.pos;return true;};
+auto ScreenToClient=[](HWND,POINT*){return true;};
+auto GetClientRect=[](HWND,RECT* r){*r={0,0,1920,1080};return true;};
+auto GetAsyncKeyState=[](int vk){return vk==VK_LBUTTON && mouse.pressed?-32768:0;};
+auto GetKeyState=GetAsyncKeyState;
+}
 #include "../src/turbo_menu.cpp"
 #include <wincodec.h>
 #include <vector>
@@ -12,6 +34,13 @@ void TurboLog(const char*,...) {}
 
 #define CHECK(x) do{if(!(x)){std::printf("FAILED line %d: %s\n",__LINE__,#x);std::fflush(stdout);std::exit(2);}}while(false)
 #define HR(x) do{HRESULT hres=(x);if(FAILED(hres)){std::printf("HRESULT %08lx line %d: %s\n",hres,__LINE__,#x);std::exit(3);}}while(false)
+
+void ui::ReleaseCapture() {
+    auto h=mouse.capture;
+    CHECK(h);
+    mouse.capture=nullptr;++mouse.releases;
+    CHECK(!TurboMenu_Input(h,WM_CAPTURECHANGED,0,0));
+}
 
 namespace {
 const char* directory;
@@ -186,6 +215,91 @@ void actions() {
     u.activate(3);u.finish(true);CHECK(u.notice==Notice::FailedExport);
     std::wcscpy(g_moduleDir,real);
     std::puts("Keyboard, scaled mouse, profiles, confirmation, conflict, import/export/reset, errors, locale and PCM passed");
+}
+
+void mouseRelay() {
+    using namespace ui;
+    auto h=reinterpret_cast<HWND>(1);
+    auto other=reinterpret_cast<HWND>(2);
+    auto layout=fit(1920,1080,96);
+    auto& u=overlay.controls;
+    auto poll=[&]{input.poll(u,h,layout,1920,1080);};
+    auto send=[&](UINT m,WPARAM k=0){return TurboMenu_Input(h,m,k,MAKELPARAM(mouse.pos.x,mouse.pos.y));};
+    mouse.foreground=h;
+    mouse.pos={layout.x+trackX,layout.y+row(2).y+24};
+    CHECK(!send(WM_LBUTTONDOWN,MK_LBUTTON));
+    TurboMenu_Toggle();
+    CHECK(overlay.update(true,0));
+    u.go(Preferences);
+    CHECK(!send(WM_LBUTTONUP) && !mouse.sets);
+    mouse.visible=false;
+    CHECK(!send(WM_LBUTTONDOWN,MK_LBUTTON) && !mouse.sets);
+    mouse.visible=true;
+    CHECK(!send(WM_LBUTTONUP));
+    auto begin=[&](UINT m=WM_LBUTTONDOWN) {
+        mouse.pressed=true;
+        mouse.pos.x=layout.x+trackX;
+        CHECK(send(m,MK_LBUTTON));
+        poll();
+        CHECK(input.held && u.drag==2 && u.preview==0);
+    };
+    auto cancelled=[&] {
+        poll();
+        CHECK(!input.held && u.held==None && u.drag==None);
+    };
+    begin();
+    CHECK(mouse.capture==h && mouse.sets==1);
+    mouse.pos.x=2000;mouse.pressed=false;
+    poll(); // physical release slightly ahead of the queued Windows message
+    CHECK(u.preview==0);
+    mouse.visible=false;
+    CHECK(send(WM_LBUTTONUP) && !mouse.capture && mouse.releases==1);
+    mouse.visible=true;
+    cancelled();
+    CHECK(g_cfg.ui_volume==100 && !send(WM_LBUTTONUP));
+    auto epoch=g_configEpoch.load();
+    begin(WM_LBUTTONDBLCLK);
+    mouse.capture=other;
+    CHECK(!send(WM_CAPTURECHANGED) && mouse.capture==other && mouse.releases==1);
+    cancelled();
+    CHECK(!send(WM_LBUTTONDOWN,MK_LBUTTON) && !send(WM_LBUTTONUP));
+    mouse.capture=h; // existing engine capture
+    begin();
+    CHECK(!send(WM_CANCELMODE) && mouse.capture==h && mouse.releases==1);
+    cancelled();
+    mouse.capture=nullptr;
+    for(UINT msg:{WM_CANCELMODE,WM_KILLFOCUS,WM_NCDESTROY}) {
+        begin();
+        for(int i=0;i<100;++i)input.send({WM_CHAR,'x',false,false});
+        CHECK(!send(msg) && !mouse.capture);
+        cancelled();
+    }
+    mouse.deny=true;
+    begin();
+    mouse.pos.x+=trackW;mouse.pressed=false;
+    poll();cancelled();
+    CHECK(!mouse.capture && g_configEpoch.load()==epoch);
+    CHECK(send(WM_LBUTTONUP));poll();
+    CHECK(g_configEpoch.load()==epoch);
+    mouse.deny=false;
+    begin();
+    mouse.pressed=false;
+    CHECK(send(WM_KEYDOWN,VK_TAB) && !mouse.capture);
+    cancelled();
+    CHECK(u.page!=Preferences);
+    u.go(Preferences);
+    begin();
+    mouse.pressed=false;
+    CHECK(!send(WM_MOUSEMOVE) && !mouse.capture);
+    cancelled();
+    begin();
+    TurboMenu_Toggle();
+    CHECK(send(WM_LBUTTONUP) && !mouse.capture && !send(WM_LBUTTONUP));
+    TurboMenu_Shutdown();
+    CHECK(!input.held && u.drag==None && g_configEpoch.load()==epoch);
+    mouse={};
+    CHECK(TurboResetConfig());
+    std::puts("Mouse relay: paired capture, outside release, lost button, cancel, overflow and closed F11 passed");
 }
 
 void catalog() {
@@ -504,7 +618,7 @@ int main(int argc,char** argv) {
     CHECK(CreateDirectoryW(temp,nullptr));
     auto n=GetFullPathNameW(temp,MAX_PATH,g_moduleDir,nullptr);CHECK(n && n<MAX_PATH);
     CHECK(TurboReloadConfig());
-    actions();catalog();screens();d3d();CHECK(!measureCopy());
+    actions();mouseRelay();catalog();screens();d3d();CHECK(!measureCopy());
     CoUninitialize();
     std::puts("UI tests passed");
 }
